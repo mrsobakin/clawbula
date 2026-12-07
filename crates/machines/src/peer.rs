@@ -24,8 +24,8 @@ use crate::path::Way;
 use crate::path::kernel::{Advice, Core, Effect, Ev, Facts};
 #[cfg(verus_keep_ghost)]
 use crate::path::kernel::{
-    Budget, aimed, at_of, calm, full, heard, is_send, lands, le, lt, newer, opt, out_ok, prober,
-    promoted, quiet, replied, roamed, spaced, token_of, way_of,
+    Budget, aimed, at_of, calm, full, heard, is_send, lands, le, lt, newer, opt, out_ok,
+    probe_size, prober, promoted, quiet, replied, roamed, spaced, token_of, way_of,
 };
 use crate::path::{self, Addr, Heur, PeerPath, Random};
 #[cfg(verus_keep_ghost)]
@@ -215,7 +215,7 @@ pub(crate) open spec fn kstep<F: Fn(Addr) -> bool>(
     } else {
         c1.lane() == c0.lane()
     }
-    &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev))
+    &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev), probe_size(ev))
     &&& c1.epoch_of() == c0.epoch_of() || newer(c1.epoch_of(), c0.epoch_of()) || (ev is Handshake
         && c0.way() == Way::None)
     &&& ev is Tick ==> calm(c0.budget(view), c1.budget(view), Seq::empty(), effs)
@@ -2590,7 +2590,7 @@ pub(crate) open spec fn path_kept<F: Fn(Addr) -> bool>(f: Fed, s: Facts, allowed
             } else {
                 c1.lane() == c0.lane()
             }
-            &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev))
+            &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev), probe_size(ev))
             &&& c1.epoch_of() == c0.epoch_of() || newer(c1.epoch_of(), c0.epoch_of()) || (
             ev is Handshake && c0.way() == Way::None)
             &&& expired matches Some(r) ==> {

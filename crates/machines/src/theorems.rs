@@ -89,8 +89,8 @@ use crate::book::{
 };
 #[cfg(verus_keep_ghost)]
 use crate::path::kernel::{
-    Core, Effect, Ev, Facts, aimed, at_of, full, lands, newer, prober, promoted, roamed, spaced,
-    way_of,
+    Core, Effect, Ev, Facts, aimed, at_of, full, lands, newer, probe_size, prober, promoted,
+    roamed, spaced, way_of,
 };
 #[cfg(verus_keep_ghost)]
 use crate::path::{Addr, RouteTag, Way};
@@ -189,11 +189,12 @@ pub(crate) proof fn peer_learns<A, C, F: Fn(Addr) -> bool>(
 ///   on, the live source, the move mark, and the epoch) as
 ///   it was.
 /// - Answer spacing (`spaced`): every probe reply goes back to the probe's
-///   source, at least `REPLY_GAP` after the last answer to that path.
-///   Spacing is measured on the advice clock (`Advice::nanos`, the node's
-///   monotonic clock in production): the kernel trusts it only to be what
-///   the reply's `at` stamp records, so the guarantee is relative to that
-///   clock.
+///   source at the probe's size, at least `REPLY_GAP` after the last recorded
+///   answer to that path in the probe's size class (`small`: at most
+///   `PROBE_SMALL`, or larger). Spacing is measured on the advice clock
+///   (`Advice::nanos`, the node's monotonic clock in production): the kernel
+///   trusts it only to be what the reply's `at` stamp records, so the
+///   guarantee is relative to that clock.
 /// - Epoch monotonicity: every path sub-step, ticks included (which may
 ///   move more than once), leaves our decision epoch or makes it serially
 ///   newer, but a handshake adopting the peer's epoch while we have no path
@@ -229,7 +230,7 @@ pub(crate) proof fn peer_roams<A, C, F: Fn(Addr) -> bool>(
                     } else {
                         c1.lane() == c0.lane()
                     }
-                    &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev))
+                    &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev), probe_size(ev))
                     &&& c1.epoch_of() == c0.epoch_of() || newer(c1.epoch_of(), c0.epoch_of()) || (
                     ev is Handshake && c0.way() == Way::None)
                 },
@@ -246,7 +247,7 @@ pub(crate) proof fn peer_roams<A, C, F: Fn(Addr) -> bool>(
             } else {
                 c1.lane() == c0.lane()
             }
-            &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev))
+            &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev), probe_size(ev))
             &&& c1.epoch_of() == c0.epoch_of() || newer(c1.epoch_of(), c0.epoch_of()) || (
             ev is Handshake && c0.way() == Way::None)
         },

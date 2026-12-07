@@ -34,19 +34,40 @@ pub struct Info<T> {
     /// The size of the reply that set `proven_at` (the smaller of the probe
     /// and its reply): a path is promoted to only at full size.
     pub size: u16,
-    /// When we last answered a probe from this address, on the advice's
-    /// nanosecond clock (0: never): answers are spaced by [`REPLY_GAP`].
-    pub replied: u64,
+    /// When we last answered a small probe (at most `PROBE_SMALL`) from this
+    /// address, on the advice's nanosecond clock (0: never).
+    pub replied_small: u64,
+    /// When we last answered a larger probe from this address (0: never).
+    pub replied_big: u64,
 }
 
-/// The least spacing of our answers to probes from one address, in
-/// nanoseconds (150 ms): a replayed or raced probe flood earns at most one
-/// answer per gap per address.
+/// The least spacing of our answers to probes from one address within one
+/// size class (small or big, split at `PROBE_SMALL`), in nanoseconds
+/// (150 ms): a replayed or raced probe flood earns at most one answer per gap
+/// per address and class, while a climb's full-size step two right after its
+/// small step one is still answered.
 pub const REPLY_GAP: u64 = 150_000_000;
 
 /// The entry `entry`-style operations insert.
 pub(crate) open spec fn blank<T>() -> Info<T> {
-    Info { proven_at: None, reflexive_at: None, failures: 0, retry_at: None, size: 0, replied: 0 }
+    Info {
+        proven_at: None,
+        reflexive_at: None,
+        failures: 0,
+        retry_at: None,
+        size: 0,
+        replied_small: 0,
+        replied_big: 0,
+    }
+}
+
+/// `p` with an answer to a `small` (else big) probe recorded at `at`.
+pub(crate) open spec fn answered<T>(p: Info<T>, at: u64, small: bool) -> Info<T> {
+    if small {
+        Info { replied_small: at, ..p }
+    } else {
+        Info { replied_big: at, ..p }
+    }
 }
 
 /// `a`'s entry, or the blank one an insertion would start from.
@@ -124,7 +145,8 @@ impl<T: Copy> PathTable<T> {
                 failures: 0,
                 retry_at: None,
                 size: 0,
-                replied: 0,
+                replied_small: 0,
+                replied_big: 0,
             },
         }
     }
@@ -163,19 +185,25 @@ impl<T: Copy> PathTable<T> {
         self.info(a).size
     }
 
-    /// Records an answer to a probe from `a` at `at` (nanoseconds).
-    pub(crate) fn answer(&mut self, a: Addr, at: u64)
+    /// Records an answer to a `small` (else big) probe from `a` at `at`
+    /// (nanoseconds).
+    pub(crate) fn answer(&mut self, a: Addr, at: u64, small: bool)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
-            final(self).m() == old(self).m().insert(a, Info { replied: at, ..info(old(self).m(), a) }),
+            final(self).m() == old(self).m().insert(a, answered(info(old(self).m(), a), at, small)),
             proven(final(self).m()) == proven(old(self).m()),
     {
         let p = self.info(&a);
-        self.t.put(a, Info { replied: at, ..p });
+        let q = if small {
+            Info { replied_small: at, ..p }
+        } else {
+            Info { replied_big: at, ..p }
+        };
+        self.t.put(a, q);
         proof {
-            lemma_proven_insert(old(self).m(), a, Info { replied: at, ..p });
+            lemma_proven_insert(old(self).m(), a, q);
         }
     }
 
@@ -555,7 +583,8 @@ impl Paths {
                     failures: 0,
                     retry_at: None,
                     size: 0,
-                    replied: 0,
+                    replied_small: 0,
+                    replied_big: 0,
                 };
                 self.t.v.insert(i, (k, blank));
                 i

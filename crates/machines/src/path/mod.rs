@@ -46,7 +46,7 @@ pub use discovery::{
 pub use gates::{
     EPOCHS, Gates, RouteTag, UNCONFIRMED_MAX, Verdict, Way, epoch12, mint, roam_verdict, serial_gt,
 };
-pub use kernel::{Change, MAX_PATHS, RELAY_FULL};
+pub use kernel::{Change, MAX_PATHS, PROBE_SMALL, RELAY_FULL};
 pub use keys::{Class, Key, RELAY_KEY};
 pub use liveness::{DEATH, QUIET_SUSPECT, SUSPECT};
 pub use paths::{PathInfo, Paths, REPLY_GAP};
@@ -65,10 +65,6 @@ pub const RTT: Duration = Duration::from_millis(330);
 /// minimum MTU of 1,280 B even over a relay hop ([`RELAY_FULL`]). Control
 /// traffic (tests, book frames) stays within it.
 pub const FULL_MIN: u16 = RELAY_FULL;
-
-/// The size of a discovery probe (the first step of make-before-break; a
-/// path proven only this big is probed again at full size before a move).
-pub const PROBE_SMALL: u16 = UNCONFIRMED_MAX as u16;
 
 /// How long after a reply a direct path's NAT flow is taken to be still open
 /// (typical NAT UDP timeouts are ~30 s). Only such a path is probed at full

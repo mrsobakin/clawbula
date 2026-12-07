@@ -661,6 +661,43 @@ fn lan_b() -> Remote {
     Remote::Direct(lan(B))
 }
 
+// ---- promotion ----------------------------------------------------------
+
+/// Make-before-break on a fast path (1 ms a hop): the leader, on a relay,
+/// learns the follower's LAN from a punch request and proves it small, then
+/// at full size. Answers are spaced per size class, so the step-two probe
+/// right after step one is answered on its first attempt and the leader
+/// promotes within a few ms, with no probe retry.
+#[test]
+fn a_fast_path_promotes_without_a_probe_retry() {
+    let mut w = World::new(Setup {
+        start: Start::Relay,
+        ..Setup::default()
+    });
+    let t0 = w.now;
+    w.handle(
+        A,
+        Event::PunchRequest {
+            cands: Candidates::new(&[lan(B)]),
+        },
+    );
+    let (mut probes, mut replies) = (Vec::new(), Vec::new());
+    while w.p[A].m.remote() != lan_b() && !w.flight.is_empty() {
+        let p = w.flight[0];
+        match p.kind {
+            Kind::Probe { size, .. } if p.to == B && p.dst == lan_b() => probes.push(size),
+            Kind::Reply { size, .. } if p.to == A && p.src == lan_b() => replies.push(size),
+            _ => {}
+        }
+        w.deliver(0);
+    }
+    assert_eq!(w.p[A].m.remote(), lan_b(), "promoted");
+    assert_eq!(probes, [PROBE_SMALL, FULL_MIN], "no retry");
+    assert_eq!(replies, [PROBE_SMALL, FULL_MIN], "step two answered");
+    let took = w.now.duration_since(t0);
+    assert!(took < Duration::from_millis(10), "{took:?}");
+}
+
 // ---- roaming, reflection, and crossing scenarios ------------------------
 
 /// The leader's NAT rebinds while the follower fails over to a relay.

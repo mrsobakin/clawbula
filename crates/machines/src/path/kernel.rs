@@ -29,7 +29,8 @@
 //! - **Side-lane isolation:** probes and replies never touch the roaming
 //!   state (sources, epoch, marks) but by a deliberate promotion.
 //! - **Answer spacing:** a probe is answered only if the last answer
-//!   to its path is [`REPLY_GAP`] old on the advice clock.
+//!   to its path in its size class ([`small`] or not) is [`REPLY_GAP`] old
+//!   on the advice clock.
 //! - **Calm ticks:** `Core::budget` (ordered lexicographically) never grows on
 //!   a tick, and shrinks whenever a tick emits any send.
 //! - **Dead-remote expiry:** a tick starting past the running challenge's
@@ -72,6 +73,17 @@ pub const MAX_PATHS: usize = 32;
 /// to it: an unconfirmed address may be a victim's, so its liveness
 /// is checked with small probes only.
 pub const UNCONFIRMED_PROBE: u16 = 64;
+
+/// The size of a discovery probe (the first step of make-before-break; a
+/// path proven only this big is probed again at full size before a move).
+pub const PROBE_SMALL: u16 = UNCONFIRMED_PROBE;
+
+/// Whether a probe of `size` is in the small answer-spacing class: answers
+/// to one path are spaced per class, so a climb's full-size step two is
+/// answered right after its small step one.
+pub open spec fn small(size: u16) -> bool {
+    size <= PROBE_SMALL
+}
 
 /// The largest session packet (its UDP payload) a relay path must carry: with
 /// the relay hop's overhead, an IPv6 header and a UDP header it fits the IPv6
@@ -633,9 +645,14 @@ impl<T: Copy> Core<T> {
         info(self.disc.paths.m(), a).size
     }
 
-    /// When we last answered a probe from `a` (0: never).
-    pub closed spec fn replied_of(&self, a: Addr) -> u64 {
-        info(self.disc.paths.m(), a).replied
+    /// When we last answered a `small` (else big) probe from `a` (0: never).
+    pub closed spec fn replied_of(&self, a: Addr, small: bool) -> u64 {
+        let p = info(self.disc.paths.m(), a);
+        if small {
+            p.replied_small
+        } else {
+            p.replied_big
+        }
     }
 
     pub closed spec fn epoch_of(&self) -> u16 {
@@ -2225,8 +2242,8 @@ impl<T: Copy> Core<T> {
     }
 
     /// A probe from the peer: answer it (at most once per [`REPLY_GAP`] per
-    /// path), remember a direct source as reflexive, and probe back if it
-    /// outranks the remote.
+    /// path and size class), remember a direct source as reflexive, and probe
+    /// back if it outranks the remote.
     #[allow(clippy::too_many_arguments)]
     fn on_probe<A: Advice<T>, F: Fn(Addr) -> bool>(
         &mut self,
@@ -2253,7 +2270,7 @@ impl<T: Copy> Core<T> {
             ),
             final(self).way() != old(self).way() ==> promoted(*old(self), *final(self), v),
             final(self).way() == old(self).way() ==> final(self).lane() == old(self).lane(),
-            spaced(*old(self), old(out)@, final(out)@, from),
+            spaced(*old(self), old(out)@, final(out)@, from, size),
     {
         let ghost o0 = (*out)@;
         let s = match from {
@@ -2279,8 +2296,9 @@ impl<T: Copy> Core<T> {
     }
 
     /// Answers a probe from `s` (an allowed path) at most once per
-    /// [`REPLY_GAP`] per path, sends the remote a keepalive if it probed us
-    /// after our network change, and remembers a direct `s` as reflexive.
+    /// [`REPLY_GAP`] per path and size class, sends the remote a keepalive if
+    /// it probed us after our network change, and remembers a direct `s` as
+    /// reflexive.
     fn reply_to<A: Advice<T>, F: Fn(Addr) -> bool>(
         &mut self,
         s: Addr,
@@ -2296,7 +2314,7 @@ impl<T: Copy> Core<T> {
         ensures
             final(self).inv(),
             out_ok(old(out)@, final(out)@, *allowed),
-            spaced(*old(self), old(out)@, final(out)@, Some(s)),
+            spaced(*old(self), old(out)@, final(out)@, Some(s), size),
             final(self).frame(old(self)),
             final(self).route == old(self).route,
             final(self).life == old(self).life,
@@ -2305,10 +2323,16 @@ impl<T: Copy> Core<T> {
     {
         let ghost o0 = (*out)@;
         let n = adv.nanos();
-        let last = self.disc.paths.info(&s).replied;
+        let small = size <= PROBE_SMALL;
+        let p = self.disc.paths.info(&s);
+        let last = if small {
+            p.replied_small
+        } else {
+            p.replied_big
+        };
         let room = last == 0 || (last <= u64::MAX - REPLY_GAP && n >= last + REPLY_GAP);
         if room && n > 0 {
-            self.disc.paths.answer(s, n);
+            self.disc.paths.answer(s, n, small);
             emit(out, Effect::Reply { to: s, token, size, at: n }, allowed);
         }
         let ghost o1 = (*out)@;
@@ -2733,16 +2757,25 @@ impl<T: Copy> Core<T> {
     }
 }
 
-/// Every reply in `n` past `o` answers a probe from `from`, spaced at least
-/// [`REPLY_GAP`] after the last answer to that path in `c` (answer spacing).
-pub open spec fn spaced<T: Copy>(c: Core<T>, o: Seq<Effect>, n: Seq<Effect>, from: Option<Addr>) -> bool {
+/// Every reply in `n` past `o` answers a probe of `size` from `from` at that
+/// size, spaced at least [`REPLY_GAP`] after the last answer to that path in
+/// `c` within the probe's size class (answer spacing).
+pub open spec fn spaced<T: Copy>(
+    c: Core<T>,
+    o: Seq<Effect>,
+    n: Seq<Effect>,
+    from: Option<Addr>,
+    size: u16,
+) -> bool {
     forall|i: int|
         o.len() <= i < n.len() && #[trigger] n[i] is Reply ==> {
             let to = n[i]->Reply_to;
             let at = n[i]->Reply_at;
+            let last = c.replied_of(to, small(size));
             &&& from == Some(to)
+            &&& n[i]->Reply_size == size
             &&& at > 0
-            &&& c.replied_of(to) == 0 || at >= c.replied_of(to) + REPLY_GAP
+            &&& last == 0 || at >= last + REPLY_GAP
         }
 }
 
@@ -3609,6 +3642,14 @@ pub open spec fn prober(ev: Ev) -> Option<Addr> {
     }
 }
 
+/// The size of a probe event.
+pub open spec fn probe_size(ev: Ev) -> u16 {
+    match ev {
+        Ev::Probe { size, .. } => size,
+        _ => 0,
+    }
+}
+
 /// What a step on `ev` guarantees but the tick's expiry and calmness (see
 /// [`Core::step`], which states each clause).
 #[verifier::prophetic]
@@ -3646,7 +3687,7 @@ pub open spec fn core_step<T: Copy, F: Fn(Addr) -> bool>(
     } else {
         c1.lane() == c0.lane()
     }
-    &&& ev is Probe ==> spaced(c0, o0, o1, prober(ev))
+    &&& ev is Probe ==> spaced(c0, o0, o1, prober(ev), probe_size(ev))
 }
 
 impl<T: Copy> Core<T> {
@@ -3668,7 +3709,7 @@ impl<T: Copy> Core<T> {
             c1.lane() == c0.lane(),
             c1.budget(view) == c0.budget(view),
             forall|a: Addr| #[trigger] c1.size_of(a) == c0.size_of(a),
-            forall|a: Addr| #[trigger] c1.replied_of(a) == c0.replied_of(a),
+            forall|a: Addr, small: bool| #[trigger] c1.replied_of(a, small) == c0.replied_of(a, small),
             forall|a: Addr, t: u128| #[trigger] c1.carries(a, t) == c0.carries(a, t),
     {
         assert(c1.rest() == c0.rest());
@@ -3697,7 +3738,7 @@ impl<T: Copy> Core<T> {
             assert(roamed(c0l, c1, ev->Rx_from, ev->Rx_tag, ev->Rx_first_ack, allowed));
         }
         if ev is Probe {
-            assert(spaced(c0l, o0, o1, prober(ev)));
+            assert(spaced(c0l, o0, o1, prober(ev), probe_size(ev)));
         }
     }
 
@@ -3962,8 +4003,9 @@ impl<T: Copy> Core<T> {
             } else {
                 final(self).lane() == old(self).lane()
             },
-            // Answer spacing: answers to a path are spaced by `REPLY_GAP`.
-            ev is Probe ==> spaced(*old(self), old(out)@, final(out)@, prober(ev)),
+            // Answer spacing: answers to a path are spaced by `REPLY_GAP`
+            // per size class.
+            ev is Probe ==> spaced(*old(self), old(out)@, final(out)@, prober(ev), probe_size(ev)),
             // Calm: on a tick the budget never grows, and shrinks if anything is sent.
             ev is Tick ==> calm(
                 old(self).budget(view@.to_set()),

@@ -49,7 +49,7 @@ The protocol has two layers:
 | `RELAY_OVERHEAD` | 49 | Hop header (16) + relay prefix (17) + hop tag (16) |
 | `RELAY_FULL` | 1183 | Largest inner session packet a relay path must carry (fits 1280 B IPv6 MTU) |
 | `UNCONFIRMED_MAX` | 64 | Largest self-initiated packet sent to an unconfirmed remote (`PROBE_SMALL`) |
-| `REPLY_GAP` | 150 ms | Minimum per-path probe reply spacing, follow/reflect keepalive spacing, and `P`-bit poll answer spacing |
+| `REPLY_GAP` | 150 ms | Minimum probe reply spacing per path and size class (at most `PROBE_SMALL`, or larger), follow/reflect keepalive spacing, and `P`-bit poll answer spacing |
 | `MAX_BOOK_BODY` | 990 | Largest address book sync message body |
 
 ### 1.4 Out of Scope / Local Policy
@@ -627,13 +627,14 @@ Follows are never deferred or rate-limited (flap holds steer only local promotio
 Every relay is a path of its own (`Remote::Relay`), probed, failed over to, and promoted from just like a direct path.
 
 - **`PathProbe`**: carries a fresh random 16-byte token, `ack = 0`, zero-padded to the requested wire size. Sent directly to a candidate address or through the probed relay, on the primary session (or the event session if the peer already holds it).
-- **Answering a probe**: if the arrival path `s` (direct UDP source or relay hop) is allowed, the receiver answers with `PathProbeReply`, echoing the same 16-byte token and `ack = 0`, zero-padded to the probe's wire size, back along `s`. Answers to a given path are spaced by at least `REPLY_GAP` = 150 ms (and subject to `REPLY_RATE`, recommended 16/s, burst 32). A direct probe's source is recorded as a reflexive candidate, and the receiver MAY probe back.
+- **Answering a probe**: if the arrival path `s` (direct UDP source or relay hop) is allowed, the receiver answers with `PathProbeReply`, echoing the same 16-byte token and `ack = 0`, zero-padded to the probe's wire size, back along `s`. Answers to a given path are spaced by at least `REPLY_GAP` = 150 ms per size class (small: at most `PROBE_SMALL` = 64 B; big: any larger probe), and overall probe/test answers per peer are subject to `REPLY_RATE` (recommended 16/s, burst 32). A direct probe's source is recorded as a reflexive candidate, and the receiver MAY probe back.
 - **Proof soundness**: a reply proves a path **only if its arrival path equals the exact probed path**, at `min(probe_size, reply_size)`. A matching token from another path still resolves an active liveness challenge of the probed remote (proving forward reachability), but proves nothing else.
 - **Two-step make-before-break**:
   - Discovery probes and probes to cold direct paths use `PROBE_SMALL` = 64 B so flow-opening datagrams stay small.
   - A full-size probe is sent to a direct path only within `FLOW_WARM` = 25 s of a reply on that path; relays are always warm.
   - The full size is `max(largest session packet sent in the last 15 to 30 s, FULL_MIN)` with `FULL_MIN` = 1183 B, capped at `RELAY_FULL` = 1183 B for relay paths (so a relay's full size is always 1183 B). The floor keeps every promoted path able to carry control traffic: the largest `TestReply` and book message stay within 1183 B at any padding.
   - Promotions and failovers move **only** to paths proven at full size.
+  - Step two (the full-size probe of a path proven small) MAY be sent as soon as step one's reply arrives: answers are spaced per size class, so the receiver answers it even within `REPLY_GAP` of its answer to step one, and a fast path promotes in about two RTTs with no probe retry.
 - **Candidate filtering**: addresses learned only on the peer's word (handshake `cands` or `Punch`) MUST satisfy `usable_candidate` (not loopback, link-local, multicast, broadcast, or unspecified). Actual packet sources satisfy `possible_source` (not multicast, broadcast, or unspecified), which admits loopback and link-local sources.
 - **Path death and failover**: unanswered outbound data makes the remote suspect after `clamp(3 * RTT, 1 s..=3 s)` (`SUSPECT`), or `QUIET_SUSPECT` = 12.5 s for a quiet peer (one that answered a challenge with no peer data since). A challenge probes the remote at full size (or 64 B if unconfirmed) while setting `P = 1`, retrying at thirds until `clamp(10 * RTT, 3 s..=7 s)` (`DEATH`). If the peer is heard elsewhere during the challenge, the tunnel reverts there instead; on deadline expiry, the remote is declared dead and the tunnel fails over to the best path proven at full size during the challenge, or `None` (triggering a rehandshake).
 

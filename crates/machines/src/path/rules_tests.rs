@@ -1281,27 +1281,41 @@ fn a_probe_from_elsewhere_moves_nothing() {
     assert!(!t.m.challenging());
 }
 
-/// Answer spacing: answers to one path are spaced by [`REPLY_GAP`], so a
-/// replayed or raced probe flood earns at most one answer per gap.
+/// Answer spacing: answers to one path are spaced by [`REPLY_GAP`] per size
+/// class (at most [`PROBE_SMALL`], or larger), so a replayed or raced probe
+/// flood earns at most one answer per gap and class, while a climb's
+/// full-size step two right after its small step one is answered.
 #[test]
 fn answers_to_a_path_are_spaced() {
     let mut t = T::new();
-    let replies = |out: &[Action], to: Remote| {
-        (out.iter())
-            .filter(|a| matches!(a, Action::ProbeReply { to: t, .. } if *t == to))
-            .count()
-    };
-    t.at(1000);
-    assert_eq!(replies(&t.probe_from(d(X), 1, 64), d(X)), 1);
-    t.at(1100);
-    assert_eq!(
-        replies(&t.probe_from(d(X), 2, 64), d(X)),
-        0,
-        "within the gap"
-    );
-    assert_eq!(replies(&t.probe_from(d(Y), 3, 64), d(Y)), 1, "another path");
-    t.at(1150);
-    assert_eq!(replies(&t.probe_from(d(X), 4, 64), d(X)), 1, "past the gap");
+    let gap = REPLY_GAP / 1_000_000;
+    let big = PROBE_SMALL + 1;
+    // (ms, path, probe size, answered, why)
+    let steps = [
+        (1000, X, PROBE_SMALL, true, "first small"),
+        (1000, X, big, true, "first big: another class"),
+        (1000, X, 1400, false, "big within the gap"),
+        (1000, X, 1, false, "small within the gap"),
+        (1000 + gap - 1, X, 32, false, "small within the gap"),
+        (1000 + gap - 1, X, 1400, false, "big within the gap"),
+        (1000 + gap - 1, Y, 1400, true, "another path"),
+        (1000 + gap - 1, Y, 32, true, "another path"),
+        (1000 + gap, X, 1400, true, "big past the gap"),
+        (1000 + gap, X, big, false, "big gap again"),
+        (1000 + gap + 1, X, 32, true, "small past the gap"),
+        (1000 + gap + 1, X, 1, false, "small gap again"),
+    ];
+    for (i, (ms, a, size, answered, why)) in steps.into_iter().enumerate() {
+        t.at(ms);
+        let replies: Vec<u16> = (t.probe_from(d(a), i as u8, size).iter())
+            .filter_map(|x| match x {
+                Action::ProbeReply { to, size, .. } if *to == d(a) => Some(*size),
+                _ => None,
+            })
+            .collect();
+        let want: &[u16] = if answered { &[size] } else { &[] };
+        assert_eq!(replies, want, "{why} ({ms} ms, {a}, {size} B)");
+    }
 }
 
 #[test]
