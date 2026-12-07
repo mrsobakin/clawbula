@@ -77,7 +77,13 @@ scenario_main() {
 	sleep 2
 	ctr_reset lighthouse relayed_in
 	sleep 3
-	check "the lighthouse carries no data any more" ctr_le lighthouse relayed_in 0
+	# Both sides send 20 big pings/s each (~240 packets in 3 s). The
+	# lighthouse's own tunnels to a and b still remember the 1,309-byte
+	# relayed ping size, so a liveness challenge on either tunnel can send
+	# a probe/reply that matches NEB_BIG (at most 4 packets total).
+	check "the lighthouse carries no data any more" ctr_le lighthouse relayed_in 4
+	check "a's tunnel to b is direct" status_ok a 'peer("b")["relay"] is None'
+	check "b's tunnel to a is direct" status_ok b 'peer("a")["relay"] is None'
 	local sw_a sw_b
 	# A side moves by its own decision (path switched) or follows the
 	# peer's packets (path roamed with the peer).
