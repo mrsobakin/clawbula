@@ -828,3 +828,233 @@ fn keyless_packets_follow_their_predecessor() {
         vec![Out::Plain(a), Out::Plain(b), Out::Plain(icmp)]
     );
 }
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n as u64) as usize
+    }
+
+    fn one_in(&mut self, n: usize) -> bool {
+        self.below(n) == 0
+    }
+}
+
+struct Flow {
+    v6: bool,
+    tcp: bool,
+    sport: u16,
+    tos: u8,
+    df: bool,
+    id: u16,
+    seq: u32,
+    mss: usize,
+    ts: Option<u8>,
+}
+
+impl Flow {
+    fn packet(&mut self, flags: u8, pay: &[u8]) -> Vec<u8> {
+        let ip = if self.v6 { 40 } else { 20 };
+        let l4 = match (self.tcp, self.ts) {
+            (false, _) => 8,
+            (true, None) => 20,
+            (true, Some(_)) => 32,
+        };
+        let mut p = vec![0u8; ip + l4 + pay.len()];
+        let proto = if self.tcp { 6 } else { 17 };
+        if self.v6 {
+            p[0] = 0x60 | self.tos >> 4;
+            p[1] = self.tos << 4;
+            p[4..6].copy_from_slice(&((l4 + pay.len()) as u16).to_be_bytes());
+            p[6] = proto;
+            p[7] = 64;
+            p[8] = 0xfd;
+            p[23] = 1;
+            p[24] = 0xfd;
+            p[39] = 2;
+        } else {
+            p[0] = 0x45;
+            p[1] = self.tos;
+            let n = p.len() as u16;
+            p[2..4].copy_from_slice(&n.to_be_bytes());
+            // `resegment` normalizes IP ID to 0 when DF is set.
+            let id = if self.df { 0 } else { self.id };
+            p[4..6].copy_from_slice(&id.to_be_bytes());
+            p[6] = if self.df { 0x40 } else { 0 };
+            p[8] = 64;
+            p[9] = proto;
+            p[12..16].copy_from_slice(&[10, 0, 0, 1]);
+            p[16..20].copy_from_slice(&[10, 0, 0, 2]);
+        }
+        p[ip..ip + 2].copy_from_slice(&self.sport.to_be_bytes());
+        p[ip + 2..ip + 4].copy_from_slice(&2000u16.to_be_bytes());
+        if self.tcp {
+            p[ip + 4..ip + 8].copy_from_slice(&self.seq.to_be_bytes());
+            p[ip + 8..ip + 12].copy_from_slice(&12345u32.to_be_bytes());
+            p[ip + 12] = ((l4 / 4) as u8) << 4;
+            p[ip + 13] = flags;
+            p[ip + 14..ip + 16].copy_from_slice(&0xffffu16.to_be_bytes());
+            if let Some(ts) = self.ts {
+                p[ip + 20..ip + 32].copy_from_slice(&[1, 1, 8, 10, 0, 0, 0, ts, 0, 0, 0, 1]);
+            }
+            let syn_fin = (flags & (SYN | FIN) != 0) as u32;
+            self.seq = self.seq.wrapping_add(pay.len() as u32 + syn_fin);
+        } else {
+            p[ip + 4..ip + 6].copy_from_slice(&((8 + pay.len()) as u16).to_be_bytes());
+        }
+        p[ip + l4..].copy_from_slice(pay);
+        if self.v6 {
+            set_transport_checksum(&mut p);
+        } else {
+            fix4(&mut p);
+        }
+        self.id = self.id.wrapping_add(1);
+        p
+    }
+}
+
+/// Coalesced random batches resegment back to the exact input packets,
+/// preserving per-flow order (except pure ACKs, which may overtake data).
+#[test]
+fn fuzz_coalesce_resegments_to_the_input() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let (mut coalesced, mut keyed_batches) = (0, 0);
+    for _ in 0..600 {
+        let mut h = H::new(!rng.one_in(8), !rng.one_in(8));
+        let mut flows: Vec<Flow> = (0..1 + rng.below(4))
+            .map(|i| Flow {
+                v6: rng.one_in(2),
+                tcp: !rng.one_in(3),
+                sport: 1000 + (i as u16 % 3),
+                tos: [0, 0, 1, 2, 0x20][rng.below(5)],
+                df: !rng.one_in(3),
+                id: rng.next() as u16,
+                seq: if rng.one_in(4) {
+                    u32::MAX - rng.below(3000) as u32
+                } else {
+                    rng.next() as u32
+                },
+                mss: [1, 100, 300, 536, 1200, 1448, 9000][rng.below(7)],
+                ts: rng.one_in(3).then(|| rng.next() as u8),
+            })
+            .collect();
+        // Unperturbed bursts reach the segment and byte caps.
+        let calm = rng.one_in(6);
+        let mut sent: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
+        for _ in 0..rng.below(80) {
+            let i = rng.below(flows.len());
+            let f = &mut flows[i];
+            if !calm {
+                match rng.below(30) {
+                    0 => f.tos = [0, 1, 2, 0x20][rng.below(4)],
+                    1 => f.ts = f.ts.map(|t| t.wrapping_add(1)),
+                    2 => f.id = rng.next() as u16,
+                    3 => f.seq = rng.next() as u32,
+                    _ => {}
+                }
+            }
+            let len = match rng.below(20) {
+                _ if calm => f.mss,
+                0 => 0,
+                1 | 2 => rng.below(f.mss),
+                3 => f.mss + 1 + rng.below(100),
+                _ => f.mss,
+            };
+            let b = rng.next() as u8;
+            let pay: Vec<u8> = (0..len).map(|j| b ^ j as u8).collect();
+            let flags = match rng.below(20) {
+                _ if calm => ACK,
+                0 => [SYN, FIN | ACK, SYN | ACK, CWR | ACK, 0x04, 0x20 | ACK][rng.below(6)],
+                1 | 2 => ACK | PSH,
+                3 => ACK | ECE,
+                _ => ACK,
+            };
+            let mut p = f.packet(flags, &pay);
+            let mut flow = Some(i);
+            if !calm && rng.one_in(15) {
+                flow = None;
+                let ip = if f.v6 { 40 } else { 20 };
+                match rng.below(5) {
+                    0 if !f.v6 => p[0] = 0x46,
+                    0 => p[6] = 0,
+                    1 if !f.v6 => p[6] |= 0x20,
+                    1 => p[6] = 1,
+                    2 => p.truncate(rng.below(ip + 8)),
+                    3 => p.truncate(p.len() - 1),
+                    _ => p = (0..rng.below(64)).map(|_| rng.next() as u8).collect(),
+                }
+            }
+            sent.push((p, flow));
+        }
+
+        let mut arrival: Vec<usize> = (0..sent.len()).collect();
+        let keyed = rng.one_in(2);
+        if keyed {
+            for k in 1..arrival.len() {
+                if rng.one_in(3) {
+                    arrival.swap(k - 1, k);
+                }
+            }
+        }
+        for &k in &arrival {
+            if keyed {
+                h.commit_key(&sent[k].0, 1, k as u64);
+            } else {
+                h.commit(&sent[k].0);
+            }
+        }
+        let out: Vec<Vec<u8>> = h
+            .flush()
+            .iter()
+            .flat_map(|o| match o {
+                Out::Plain(p) => vec![p.clone()],
+                o => {
+                    coalesced += 1;
+                    resegment(o)
+                }
+            })
+            .collect();
+        keyed_batches += keyed as usize;
+
+        let pure_ack = |p: &[u8], i: usize| {
+            let f = &flows[i];
+            let ip = if f.v6 { 40 } else { 20 };
+            let hdr = ip + 20 + 12 * f.ts.is_some() as usize;
+            f.tcp && p.len() == hdr && p[ip + 13] & !(PSH | ECE) == ACK
+        };
+        let order = |pkts: &[&[u8]]| {
+            let mut v: Vec<(usize, usize)> = pkts
+                .iter()
+                .filter_map(|p| {
+                    let k = sent.iter().position(|(s, _)| s == p).unwrap();
+                    match sent[k].1 {
+                        Some(i) if pure_ack(p, i) => None,
+                        Some(i) => Some((i, k)),
+                        None => Some((flows.len(), k)),
+                    }
+                })
+                .collect();
+            v.sort_by_key(|&(flow, _)| flow);
+            v
+        };
+        let want: Vec<&[u8]> = sent.iter().map(|(p, _)| p.as_slice()).collect();
+        let got: Vec<&[u8]> = out.iter().map(Vec::as_slice).collect();
+        let (mut w, mut g) = (want.clone(), got.clone());
+        w.sort();
+        g.sort();
+        assert_eq!(g, w, "same packets out as in");
+        assert_eq!(order(&got), order(&want), "per-flow order");
+    }
+    assert!(
+        coalesced > 3000 && keyed_batches > 250,
+        "{coalesced} {keyed_batches}"
+    );
+}
