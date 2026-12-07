@@ -391,8 +391,12 @@ impl Firewall {
             return Err(DropReason::NoMatchingRule);
         }
 
-        // Track every accepted flow: a conntrack lookup is cheaper than the rules.
-        self.add_conn(now, key, packet.protocol);
+        // Track accepted flows: conntrack is cheaper than rules. If the table
+        // is full, pass the packet untracked rather than dropping—otherwise a
+        // flooding peer could block new flows for everyone.
+        if !self.add_conn(now, key, packet.protocol) {
+            tracing::trace!(?key, "conntrack full, flow not tracked");
+        }
         Ok(())
     }
 
@@ -425,11 +429,11 @@ impl Firewall {
 
         {
             let mut shard = self.conntrack.shard(key).lock();
-            let Some(c) = shard.get_mut(key) else {
+            let Some(c) = shard.map.get_mut(key) else {
                 return false;
             };
             if c.expires <= now {
-                shard.remove(key);
+                shard.map.remove(key);
                 return false;
             }
             c.expires = now + self.timeout_for(proto);
@@ -441,11 +445,11 @@ impl Firewall {
         true
     }
 
-    fn add_conn(&self, now: Instant, key: FlowKey, proto: u8) {
+    fn add_conn(&self, now: Instant, key: FlowKey, proto: u8) -> bool {
         let conn = Conn {
             expires: now + self.timeout_for(proto),
         };
-        self.conntrack.shard(&key).lock().insert(key, conn);
+        self.conntrack.insert(now, key, conn)
     }
 
     /// Drops expired entries and returns how many; call about once a second

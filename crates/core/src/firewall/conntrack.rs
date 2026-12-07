@@ -14,6 +14,10 @@ use crate::time::Instant;
 /// Must be a power of two.
 pub(crate) const SHARDS: usize = 64;
 
+/// Max live entries per shard (max load of 4096 buckets; 229,376 flows total,
+/// ~42 MiB worst case).
+pub(crate) const SHARD_CAP: usize = 3584;
+
 /// Conntrack key: the peer id and a packet's addresses, ports, protocol and
 /// fragment flag packed into integers, hashed once for the shard pick, the
 /// shard map and the per-thread cache. The peer is part of the key so a flow
@@ -112,39 +116,83 @@ pub(crate) struct Conn {
     pub expires: Instant,
 }
 
-type ShardMap = HashMap<FlowKey, Conn, KeyBuild>;
+pub(crate) struct Shard {
+    pub map: HashMap<FlowKey, Conn, KeyBuild>,
+    /// Lower bound on the earliest expiry in `map` (refreshes and removals do
+    /// not advance it).
+    oldest: Instant,
+}
+
+impl Shard {
+    fn purge(&mut self, now: Instant) -> usize {
+        if now < self.oldest {
+            return 0;
+        }
+        let before = self.map.len();
+        let mut oldest = Instant::from_nanos(u64::MAX);
+        self.map.retain(|_, c| {
+            let keep = c.expires > now;
+            if keep {
+                oldest = oldest.min(c.expires);
+            }
+            keep
+        });
+        self.oldest = oldest;
+        before - self.map.len()
+    }
+}
 
 /// One cache line per shard lock so shards don't false-share.
 #[repr(align(64))]
-struct Shard(Mutex<ShardMap>);
+struct PaddedShard(Mutex<Shard>);
 
 pub(crate) struct Conntrack {
-    shards: Box<[Shard]>,
+    shards: Box<[PaddedShard]>,
 }
 
 impl Conntrack {
     pub fn new() -> Conntrack {
         Conntrack {
             shards: (0..SHARDS)
-                .map(|_| Shard(Mutex::new(ShardMap::default())))
+                .map(|_| {
+                    PaddedShard(Mutex::new(Shard {
+                        map: HashMap::default(),
+                        oldest: Instant::from_nanos(u64::MAX),
+                    }))
+                })
                 .collect(),
         }
     }
 
     #[inline]
-    pub fn shard(&self, key: &FlowKey) -> &Mutex<ShardMap> {
+    pub fn shard(&self, key: &FlowKey) -> &Mutex<Shard> {
         &self.shards[key.shard()].0
+    }
+
+    /// Tracks `key`, purging expired entries if the shard is full. Returns
+    /// `false` if [`SHARD_CAP`] live entries remain.
+    pub fn insert(&self, now: Instant, key: FlowKey, conn: Conn) -> bool {
+        let mut s = self.shard(&key).lock();
+        if s.map.len() >= SHARD_CAP && !s.map.contains_key(&key) {
+            s.purge(now);
+            if s.map.len() >= SHARD_CAP {
+                return false;
+            }
+        }
+        s.oldest = s.oldest.min(conn.expires);
+        s.map.insert(key, conn);
+        true
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.0.lock().len()).sum()
+        self.shards.iter().map(|s| s.0.lock().map.len()).sum()
     }
 
     #[cfg(test)]
     pub fn clear(&self) {
         for s in self.shards.iter() {
-            s.0.lock().clear();
+            s.0.lock().map.clear();
         }
     }
 
@@ -152,14 +200,12 @@ impl Conntrack {
     pub fn purge_expired(&self, now: Instant) -> usize {
         let mut removed = 0;
         for s in self.shards.iter() {
-            let mut m = s.0.lock();
-            let before = m.len();
-            m.retain(|_, c| c.expires > now);
-            removed += before - m.len();
+            let mut s = s.0.lock();
+            removed += s.purge(now);
             // Give memory back after a burst of short lived flows.
-            let len = m.len();
-            if m.capacity() > 64 && len < m.capacity() / 8 {
-                m.shrink_to(len * 2);
+            let (len, cap) = (s.map.len(), s.map.capacity());
+            if cap > 64 && len < cap / 8 {
+                s.map.shrink_to(len * 2);
             }
         }
         removed

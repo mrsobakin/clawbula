@@ -1452,6 +1452,40 @@ fn conntrack_expiry_and_purge() {
 }
 
 #[test]
+fn conntrack_is_capped() {
+    use super::conntrack::{SHARD_CAP, SHARDS};
+    let t0 = Instant::now();
+    let my = ["10.0.0.1/24"];
+    let peer = TestPeer::new(&my, "p", &["10.0.0.2/24"], &[], &[], "");
+    let mut fw = fw_for(&my, &[]); // udp 1m
+    add(&mut fw, true, PROTO_ANY, 0, 0, &["any"], "", "", "", "").unwrap();
+    let i = peer.info();
+    let max = SHARDS * SHARD_CAP;
+
+    let flows: Vec<_> = (0..5u16)
+        .flat_map(|l| (0..=u16::MAX).map(move |r| (l, r)))
+        .map(|(l, r)| pkt("10.0.0.1", "10.0.0.2", l, r, IP_PROTOCOL_UDP))
+        .collect();
+    for p in &flows {
+        assert_eq!(fw.check(t0, p, true, &i, None), Ok(()));
+    }
+    assert_eq!(fw.conntrack_len(), max);
+
+    let (first, last) = (&flows[0], &flows[flows.len() - 1]);
+    assert_eq!(fw.check(t0, first, false, &i, None), Ok(()), "tracked");
+    assert_eq!(
+        fw.check(t0, last, false, &i, None),
+        Err(DropReason::NoMatchingRule),
+        "untracked"
+    );
+
+    let t = t0 + MIN;
+    assert_eq!(fw.check(t, last, true, &i, None), Ok(()));
+    assert_eq!(fw.conntrack_len(), max - SHARD_CAP + 1);
+    assert_eq!(fw.check(t, last, false, &i, None), Ok(()), "tracked");
+}
+
+#[test]
 fn conntrack_cache() {
     let t0 = Instant::now();
     let my = ["10.0.0.1/24"];
