@@ -11,7 +11,7 @@ use std::time::Duration;
 use super::RuntimeSettings;
 use super::path::{
     Action, Addrs, Allow, Class, Event, Note, PeerPath, Random, Remote, Snapshot, Token, Why,
-    class_of,
+    class_of, epoch12, serial_gt,
 };
 use super::peer_io::{Brought, Decided};
 use super::send::Msg;
@@ -38,19 +38,22 @@ pub(crate) struct PathInputs {
     settings: Arc<RuntimeSettings>,
     local_nets: Arc<Vec<IpNet>>,
     remote_allow: Arc<RemoteAllowList>,
+    /// The relays that may carry the peer's tunnel ([`Node::relays_for`]).
+    relays: Vec<IpAddr>,
 }
 
 impl PathInputs {
-    pub(crate) fn new(node: &Node) -> PathInputs {
+    /// The inputs for the peer of `any` (none before its first session).
+    pub(crate) fn new(node: &Node, any: Option<&Session>) -> PathInputs {
         PathInputs {
             settings: node.settings.clone(),
             local_nets: node.local_nets.load_full(),
             remote_allow: node.remote_allow.clone(),
+            relays: any.map_or_else(Vec::new, |hi| node.relays_for(&hi.vpn_addrs)),
         }
     }
 
-    /// The path machine's view of `hi`'s peer at `now` (relays in backoff
-    /// past `now` are unavailable).
+    /// The path machine's view of `hi`'s peer at `now`.
     pub(crate) fn snapshot(
         &self,
         node: &Node,
@@ -58,14 +61,7 @@ impl PathInputs {
         now: Instant,
     ) -> super::path::PathFacts<'_> {
         let s = &self.settings;
-        #[cfg(test)]
-        let hub = s.am_lighthouse
-            || node
-                .tweaks
-                .no_rounds
-                .load(std::sync::atomic::Ordering::Relaxed);
-        #[cfg(not(test))]
-        let hub = s.am_lighthouse;
+        let hub = s.am_lighthouse || node.no_rounds();
         let (cs, (mine, peer)) = (&hi.cs, hi.roles);
         let leads = (mine, cs.my_cert.public_key()) < (peer, cs.peer_cert.certificate.public_key());
         #[cfg(test)]
@@ -81,15 +77,29 @@ impl PathInputs {
         super::path::PathFacts {
             hub,
             leads,
-            relay: node.find_relay(hi, now).is_some(),
+            relays: &self.relays,
             candidates: Addrs::of(hi.remotes.copy_addrs()),
             dead_since: t.dead_since(),
             last_peer_data: t.last_peer_data(),
+            big: t.big(now),
             last_tx: t.last_tx(),
             last_rx: t.last_rx(),
             local: &self.local_nets,
             allow,
         }
+    }
+}
+
+impl Node {
+    /// Whether a test disabled discovery rounds (never outside tests).
+    fn no_rounds(&self) -> bool {
+        #[cfg(test)]
+        return self
+            .tweaks
+            .no_rounds
+            .load(std::sync::atomic::Ordering::Relaxed);
+        #[cfg(not(test))]
+        false
     }
 }
 
@@ -111,7 +121,7 @@ impl Random for NodeRandom {
 fn class_of_remote(remote: Remote, local: &[IpNet]) -> Option<Class> {
     match remote {
         Remote::None => None,
-        Remote::Relay => Some(Class::Relay),
+        Remote::Relay(_) => Some(Class::Relay),
         Remote::Direct(a) => Some(class_of(a, local)),
     }
 }
@@ -128,11 +138,7 @@ impl Node {
         ev: Event,
     ) {
         #[cfg(test)]
-        if let Event::Reply {
-            from: Some(from),
-            token,
-        } = ev
-        {
+        if let Event::Reply { from, token, .. } = ev {
             let obs = crate::wiretap::PathObs::Reply { token, from };
             crate::wiretap::path(hi.vpn_addrs[0], obs);
         }
@@ -182,17 +188,18 @@ impl Node {
         // Send on the snapshot's primary session if present, else `hi` if the peer has it.
         use clawbula_machines::node::session;
         match a {
-            Action::Probe { to, token } => {
+            // Side-lane packets of exactly the size the machine asks for (a
+            // small probe opens a flow within `obfs::FIRST_MAX_LEN`).
+            Action::Probe { to, token, size } => {
                 let s = d.snap(hi);
-                // Probes usually open a new flow to the candidate.
-                let msg = Msg::first(Inner::PathProbe, &token);
+                let msg = Msg::sized(Inner::PathProbe, &token, size);
                 if let Some(on) = session(s.primary.as_deref(), hi, d.peer_has) {
                     self.send_to(now, on, &s, Some(to), msg, buf, out);
                 }
             }
-            Action::ProbeReply { to, token } => {
+            Action::ProbeReply { to, token, size } => {
                 let s = d.snap(hi);
-                let msg = Msg::new(Inner::PathProbeReply, &token);
+                let msg = Msg::sized(Inner::PathProbeReply, &token, size);
                 if let Some(on) = session(s.primary.as_deref(), hi, d.peer_has) {
                     self.send_to(now, on, &s, Some(to), msg, buf, out);
                 }
@@ -203,24 +210,24 @@ impl Node {
             },
             // Handled by the peer machine forwarding to the session machine.
             Action::Rehandshake => {}
-            // Send keepalive on the primary session so the peer follows our path clock.
+            // Send keepalive on the primary session so the peer follows our
+            // route word.
             Action::Keepalive => {
                 let s = d.snap(hi);
                 if let Some(on) = session(s.primary.as_deref(), hi, d.peer_has) {
-                    self.send_keepalive(now, on, &s, d.heard, buf, out);
+                    self.send_keepalive(now, on, &s, buf, out);
                 }
             }
             Action::Wake => self.queue_path(now, hi),
-            Action::WantRelay => self.relay_refresh(now, hi, true),
             Action::Note(n) => self.path_note(now, hi, n),
         }
     }
 
     fn path_note(&self, now: Now, hi: &Session, n: Note) {
         match n {
-            Note::Probing { candidates } => {
+            Note::Probing { targets } => {
                 inc(&self.stats.path_probe_rounds);
-                tracing::debug!(peer = %hi.peer(), remote = ?hi.remote(), candidates = %List(candidates.list()), "probing paths");
+                tracing::debug!(peer = %hi.peer(), remote = %hi.remote(), targets = %List(&targets), "probing paths");
             }
             Note::Moved { from, to, why } => {
                 let class = self.current_class(hi);
@@ -230,10 +237,14 @@ impl Node {
                         tracing::info!(peer = %hi.peer(), %from, %to, path = %class, ?why, "path switched");
                     }
                     Why::Death => {
-                        if to == Remote::Relay {
+                        if matches!(to, Remote::Relay(_)) {
                             inc(&self.stats.relay_fallbacks);
                         }
                         tracing::info!(peer = %hi.peer(), %from, %to, path = %class, "path died, switched");
+                    }
+                    Why::Revert => {
+                        inc(&self.stats.path_switches);
+                        tracing::info!(peer = %hi.peer(), %from, %to, path = %class, "path unanswered, reverted");
                     }
                     Why::Roam => {
                         inc(&self.stats.path_switches);
@@ -291,8 +302,11 @@ impl Node {
         hi: &Session,
         out: &mut dyn Transmit,
     ) {
-        // Keep relay tunnels warm while challenging a suspect remote so fallback is immediate.
-        self.relay_refresh(now, hi, hi.with_path(|m| m.challenging()) == Some(true));
+        // Keep relay tunnels warm while challenging a suspect remote so a
+        // relay path can be proven and failed over to at once.
+        if hi.with_path(|m| m.challenging()) == Some(true) {
+            self.relay_refresh(now, hi);
+        }
         self.path_event(Some(&mut *ctl), now, hi, out, Event::Tick);
         if let Some(w) = hi.with_path(|m| m.next_wake()).flatten() {
             ctl.cm
@@ -302,17 +316,32 @@ impl Node {
         }
     }
 
-    /// Handles a data-path packet that passed [`super::path::Gates::rx_needed`].
-    #[cold]
-    pub(crate) fn path_rx(
-        &self,
-        now: Now,
-        hi: &Session,
-        from: Option<SocketAddr>,
-        clock: crate::wire::Clock,
-        out: &mut dyn Transmit,
-    ) {
-        self.path_event(None, now, hi, out, Event::Rx { from, clock });
+    /// Our path decision epoch toward `vpn` (0 without a session), sent in
+    /// handshake payloads so a new session starts from it. Reads the
+    /// published snapshot: no peer lock.
+    pub(crate) fn path_epoch(&self, vpn: IpAddr) -> u16 {
+        self.hostmap
+            .by_vpn_addr(vpn)
+            .map_or(0, |h| h.path.load().tag().epoch)
+    }
+
+    /// Epoch to echo in message 2 for a handshake carrying `peer`: `peer` if
+    /// serially newer than ours or if we have no path, else ours (matching the
+    /// path kernel's adoption rule so a pathless initiator does not adopt a
+    /// stale epoch). A concurrent local move only advances ours further, which
+    /// the initiator follows on our first packet.
+    pub(crate) fn answer_epoch(&self, vpn: IpAddr, peer: u16) -> u16 {
+        let peer = epoch12(peer);
+        let Some(h) = self.hostmap.by_vpn_addr(vpn) else {
+            return peer;
+        };
+        let snap = h.path.load();
+        let ours = snap.tag().epoch;
+        if snap.remote() == Remote::None || serial_gt(peer, ours) {
+            peer
+        } else {
+            ours
+        }
     }
 
     /// Triggers a promotion check on traffic when `snap` indicates one is due.

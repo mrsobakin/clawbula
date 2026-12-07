@@ -104,6 +104,18 @@ pub fn usable_candidate(ip: IpAddr) -> bool {
     }
 }
 
+/// Returns whether `ip` can be a packet's source at all, so a path to it can
+/// work (excludes unspecified, multicast, and broadcast addresses). Unlike
+/// [`usable_candidate`], which filters the addresses we probe on a peer's
+/// word, it admits loopback and link-local ones: a handshake or a packet
+/// really came from there (a lighthouse on the same host, say).
+pub fn possible_source(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => !(a.is_multicast() || a.is_broadcast() || a.is_unspecified()),
+        IpAddr::V6(a) => !(a.is_multicast() || a.is_unspecified()),
+    }
+}
+
 /// Returns whether `addr` is canonical IPv6 (IPv4-mapped addresses return false).
 pub fn is_v6(addr: SocketAddr) -> bool {
     addr.ip().to_canonical().is_ipv6()

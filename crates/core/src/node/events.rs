@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use super::path::Remote;
 use super::session::Session;
 use super::{Control, Node};
 use crate::logging::{Dur, List};
@@ -31,13 +32,10 @@ impl Unreachable {
 }
 
 impl Node {
-    fn relay_of(&self, hi: &Session) -> String {
-        match hi.relay_state.relay_addrs().first() {
-            Some(r) => match self.hostmap.by_vpn_addr(*r) {
-                Some(rh) => rh.peer().to_string(),
-                None => r.to_string(),
-            },
-            None => "none".to_string(),
+    fn relay_name(&self, r: std::net::IpAddr) -> String {
+        match self.hostmap.by_vpn_addr(r) {
+            Some(rh) => rh.peer().to_string(),
+            None => r.to_string(),
         }
     }
 
@@ -56,8 +54,11 @@ impl Node {
             "tunnel up"
         };
         match hi.remote() {
-            Some(remote) => tracing::info!(peer = %hi.peer(), %path, %remote, "{msg}"),
-            None => tracing::info!(peer = %hi.peer(), %path, via = %self.relay_of(hi), "{msg}"),
+            Remote::Direct(remote) => tracing::info!(peer = %hi.peer(), %path, %remote, "{msg}"),
+            Remote::Relay(r) => {
+                tracing::info!(peer = %hi.peer(), %path, via = %self.relay_name(r), "{msg}")
+            }
+            Remote::None => tracing::info!(peer = %hi.peer(), %path, via = "none", "{msg}"),
         }
         if fallback_psk {
             tracing::info!(

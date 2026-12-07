@@ -2,8 +2,11 @@
 //!
 //! Probe rounds test peer candidates; a reply carrying our token from the
 //! probed address proves reachability and lets the leader promote to a
-//! strictly higher-ranked path. Probes also open NAT mappings after local
-//! network changes and in response to peer punch requests.
+//! strictly higher-ranked path, once a full-size probe made the round trip
+//! (make-before-break: a small discovery probe, then a full-size one).
+//! Probes also open NAT mappings after local network changes and in response
+//! to peer punch requests. Relays are paths too: a recovery probes every
+//! relay, so a failover finds one already proven.
 //!
 //! The steps themselves (and what they may send) live in the verified
 //! [`kernel`](super::kernel); these functions only advise them on which
@@ -12,6 +15,8 @@
 use core::net::IpAddr;
 use core::net::SocketAddr;
 use core::time::Duration;
+
+use alloc::vec::Vec;
 
 use super::kernel::Core;
 use super::*;
@@ -92,13 +97,15 @@ pub(super) fn addr_order(a: &SocketAddr, b: &SocketAddr) -> core::cmp::Ordering 
 /// attempt's token matches).
 #[derive(Debug, Clone, Copy)]
 pub struct Sent {
-    pub to: SocketAddr,
+    pub to: Remote,
     /// True if a reply to this probe resolves the active remote challenge
     /// (either the challenge's own probe or a post-challenge probe to the same
     /// remote sent by a network change).
     pub challenge: bool,
     pub at: Instant,
     pub after_move: bool,
+    /// The probe's size.
+    pub size: u16,
 }
 
 /// Known peer candidates: view candidates, peer-advertised candidates, and
@@ -125,13 +132,19 @@ pub(super) fn fresh(now: Instant, at: Instant) -> bool {
     now < at + PROOF_TTL
 }
 
-/// Whether `a` was proven within [`PROOF_TTL`].
-pub(super) fn proven(c: &Core<Instant>, now: Instant, a: SocketAddr) -> bool {
-    c.paths().proof(a).is_some_and(|t| fresh(now, t))
+/// Whether path `a` was proven within [`PROOF_TTL`].
+pub(super) fn proven(c: &Core<Instant>, now: Instant, a: Addr) -> bool {
+    c.paths()
+        .of(a)
+        .and_then(|p| p.proven_at)
+        .is_some_and(|t| fresh(now, t))
 }
 
-pub(super) fn backed_off(c: &Core<Instant>, now: Instant, a: SocketAddr) -> bool {
-    c.paths().retry(a).is_some_and(|t| now < t)
+pub(super) fn backed_off(c: &Core<Instant>, now: Instant, a: Addr) -> bool {
+    c.paths()
+        .of(a)
+        .and_then(|p| p.retry_at)
+        .is_some_and(|t| now < t)
 }
 
 pub(super) fn spacing(rtt: Duration) -> Duration {
@@ -146,44 +159,93 @@ pub(super) fn in_use(now: Instant, v: &Snapshot) -> bool {
         .any(|t| now < t + IDLE_PUNCH_AFTER)
 }
 
-/// Returns the highest-ranked address proven within [`PROOF_TTL`] matching
-/// `keep`, breaking ties by address set order.
+/// Returns the highest-ranked path proven within [`PROOF_TTL`] matching
+/// `keep` (called with the path and the size it was proven at): by class
+/// (relays last), then not on hold for flapping, then the lowest measured
+/// RTT, then path order.
 pub(super) fn best(
     c: &Core<Instant>,
     now: Instant,
     v: &Snapshot,
-    keep: impl Fn(SocketAddr) -> bool,
-) -> Option<(Key, SocketAddr)> {
-    let mut best: Option<(Key, SocketAddr)> = None;
-    for (a, t) in c.paths().proofs() {
-        if !keep(a) || !fresh(now, t) {
+    heur: &Heur,
+    keep: impl Fn(Addr, u16) -> bool,
+) -> Option<(Key, Addr)> {
+    // Class first, then not on hold, then the lowest RTT.
+    type Rank = (Key, bool, core::cmp::Reverse<u64>);
+    let mut best: Option<(Rank, Addr)> = None;
+    for (a, p) in c.paths().entries() {
+        let Some(t) = p.proven_at else { continue };
+        if !keep(a, p.size) || !fresh(now, t) {
             continue;
         }
-        let k = Key(v.class(a), is_v6(a));
-        if best.is_none_or(|(bk, _)| k > bk) {
-            best = Some((k, a));
+        let Some(k) = key_of(Way::of_addr(a), v) else {
+            continue;
+        };
+        let rank = (
+            k,
+            !heur.held(c, a, now),
+            core::cmp::Reverse(heur.rtt_of(a).unwrap_or(u64::MAX)),
+        );
+        if best.is_none_or(|(b, _)| rank > b) {
+            best = Some((rank, a));
         }
     }
-    best
+    best.map(|((k, _, _), a)| (k, a))
 }
 
-/// Returns the candidates a promotion round will probe, in address order.
-pub(super) fn round_targets(c: &Core<Instant>, now: Instant, v: &Snapshot) -> Addrs {
+/// Returns the paths a promotion round will probe: unproven direct
+/// candidates outranking the remote (in address order), and with no path
+/// at all every relay too.
+pub(super) fn round_targets(
+    c: &Core<Instant>,
+    now: Instant,
+    v: &Snapshot,
+    heur: &Heur,
+) -> Vec<Addr> {
     let current = key(c, v);
     let mut out = Addrs::default();
     for a in reachable(c, v).iter() {
-        if !v.allowed(a) || !usable_candidate(a.ip()) || c.in_flight(Addr::of(a)) {
+        let k = Addr::of(a);
+        if !v.allowed(a) || !usable_candidate(a.ip()) || c.in_flight(k) {
             continue;
         }
         // Bypass backoff when we have no path at all.
-        if c.remote() != Way::None && backed_off(c, now, a) {
+        if c.remote() != Way::None && backed_off(c, now, k) {
             continue;
         }
-        if !proven(c, now, a) && key_of(Way::Direct(Addr::of(a)), v) > current {
+        if !proven(c, now, k) && key_of(Way::Direct(k), v) > current {
             out.insert(a);
         }
     }
-    capped(out, v)
+    let mut targets: Vec<Addr> = capped(out, v).iter().map(Addr::of).collect();
+    if c.remote() == Way::None {
+        for &ip in v.relays {
+            let r = Addr::relay(ip);
+            if !c.in_flight(r) && !proven(c, now, r) && !heur.held(c, r, now) {
+                targets.push(r);
+            }
+        }
+    }
+    targets
+}
+
+/// The paths a recovery probes: every reachable direct candidate that is a
+/// [`usable_candidate`] (capped; as for a round, no loopback or link-local
+/// address is probed on anyone's word) and every relay but the remote.
+pub(super) fn recover_targets(c: &Core<Instant>, v: &Snapshot) -> Vec<Addr> {
+    let reach = reachable(c, v);
+    let usable = reach.iter().filter(|a| usable_candidate(a.ip())).collect();
+    let mut targets: Vec<Addr> = capped(Addrs::sorted(usable), v)
+        .iter()
+        .map(Addr::of)
+        .collect();
+    for &ip in v.relays {
+        let r = Addr::relay(ip);
+        if c.remote().at() != Some(r) {
+            targets.push(r);
+        }
+    }
+    targets
 }
 
 /// Caps `addrs` to at most [`MAX_CANDIDATES`] highest-ranked entries.
@@ -206,17 +268,24 @@ pub(super) fn trim(c: &Core<Instant>, max: usize) -> Vec<Addr> {
 }
 
 /// The path entries a prune drops: all but the active remote, fresh proofs,
-/// in-flight probes, current candidates, and reflexive sources (trimmed to
-/// the [`MAX_CANDIDATES`] most recent first).
+/// in-flight probes, current candidates, relays, and reflexive sources
+/// (trimmed to the [`MAX_CANDIDATES`] most recent first).
 pub(super) fn prune(c: &Core<Instant>, now: Instant, v: &Snapshot) -> Vec<Addr> {
-    let mut keep = candidates(c, v);
-    if let Way::Direct(r) = c.remote() {
-        keep.insert(r.socket());
-    }
-    keep.union(&c.probes().out());
+    let keep = candidates(c, v);
     c.paths()
-        .iter()
-        .filter(|&(a, p)| !(keep.contains(a) || p.reflexive_at.is_some() || proven(c, now, a)))
-        .map(|(a, _)| Addr::of(a))
+        .entries()
+        .filter(|&(a, p)| {
+            let kept = if a.is_relay() {
+                v.relays.contains(&a.relay_ip())
+            } else {
+                keep.contains(a.socket())
+            };
+            !(kept
+                || c.remote().at() == Some(a)
+                || c.probes().of(a).is_some()
+                || p.reflexive_at.is_some()
+                || proven(c, now, a))
+        })
+        .map(|(a, _)| a)
         .collect()
 }

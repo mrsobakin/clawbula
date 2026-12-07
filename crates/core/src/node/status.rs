@@ -114,10 +114,10 @@ impl Node {
         };
         handshakes.sort_by_key(|h| h.vpn_addr);
 
-        // Deduplicate multi-address peers by their shared `relay_state` Arc.
+        // Deduplicate multi-address peers by their shared path.
         let primaries = self.hostmap.primaries();
         let all = self.hostmap.all();
-        let peer_key = |s: &Session| Arc::as_ptr(&s.relay_state) as usize;
+        let peer_key = |s: &Session| Arc::as_ptr(&s.path) as usize;
         let mut sessions: HashMap<usize, (usize, Instant)> = HashMap::new();
         for s in &all {
             let e = sessions.entry(peer_key(s)).or_insert((0, s.created));
@@ -167,13 +167,8 @@ impl Node {
         lighthouses: &[IpAddr],
     ) -> PeerStatus {
         let cert = &s.cs.peer_cert;
-        let remote = s.remote();
-        let relay = match remote {
-            Some(_) => None,
-            None => self
-                .find_relay(s, now.mono)
-                .and_then(|via| via.hop(now.mono).map(|h| h.vpn_addrs[0])),
-        };
+        let remote = s.remote().addr();
+        let relay = s.remote().relay();
         let traffic = s.traffic.get();
         PeerStatus {
             name: cert.certificate.name().to_string(),

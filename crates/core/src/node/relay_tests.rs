@@ -92,11 +92,12 @@ fn kick(sim: &mut Sim, from: usize, to: usize, secs: u64) {
     sim.advance(Duration::from_secs(secs), ms(100));
 }
 
+/// The relay `from`'s tunnel to `to` takes, if relayed through a usable hop.
 fn relayed_via(sim: &Sim, from: usize, to: usize) -> Option<Vec<IpAddr>> {
     let h = sim.node(from).tunnel(sim.nodes[to].vpn)?;
-    let hi = sim.node(from).hostmap.by_vpn_addr(sim.nodes[to].vpn)?;
-    let usable = sim.node(from).find_relay(&hi, sim.now.mono).is_some();
-    (h.current_remote.is_none() && usable).then_some(h.current_relays_to_me)
+    let relay = h.current_relay?;
+    let usable = sim.node(from).relay_hop(relay, sim.now.mono).is_some();
+    usable.then_some(vec![relay])
 }
 
 #[test]
@@ -296,6 +297,69 @@ fn dead_direct_path_falls_back_to_the_relay() {
     assert_eq!(handshakes(&sim, a), hs);
 }
 
+/// With two relays, the death of the one carrying a relayed tunnel fails
+/// it over to the other (proven at full size during the challenge), with
+/// no new session with the peer.
+#[test]
+fn a_dead_relay_fails_over_to_the_other() {
+    const R2: &str = "10.0.0.51";
+    let mut sim = Sim::new();
+    let ca = Ca::new(sim.now);
+    let (mr, _) = ca.host("r", &[&format!("{R}/24")], &[], &[]);
+    let (mr2, _) = ca.host("r2", &[&format!("{R2}/24")], &[], &[]);
+    let (ma, _) = ca.host("a", &[&format!("{A}/24")], &[], &[]);
+    let (mb, _) = ca.host("b", &[&format!("{B}/24")], &[], &[]);
+    let (addr_r, addr_r2) = (sim.alloc_addr(), sim.alloc_addr());
+    let statics = [(ip(R), addr_r), (ip(R2), addr_r2)];
+    let yr = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
+    let y = node_cfg(&statics, &[ip(R), ip(R2)], "");
+    sim.add_node_at("r", &yr, mr, addr_r);
+    sim.add_node_at("r2", &yr, mr2, addr_r2);
+    let a = sim.add_node("a", &y, ma);
+    let b = sim.add_node("b", &y, mb);
+    cut_direct(&mut sim, a, b);
+    sim.tick();
+    kick(&mut sim, a, b, 5);
+    assert!(sim.ping_pong(a, b, 1, 2));
+    let first = relayed_via(&sim, a, b).expect("relayed")[0];
+    assert_eq!(relayed_via(&sim, b, a), Some(vec![first]));
+    let (dead, other) = if first == ip(R) {
+        (addr_r, ip(R2))
+    } else {
+        (addr_r2, ip(R))
+    };
+    let session = |sim: &Sim| sim.node(a).tunnel(ip(B)).map(|t| t.local_index);
+    let before = session(&sim);
+    let (pa, pb) = (sim.nodes[a].addr, sim.nodes[b].addr);
+    sim.drop_fn = Some(Box::new(move |d| {
+        d.src == dead
+            || d.dst == dead
+            || (d.src == pa && d.dst == pb)
+            || (d.src == pb && d.dst == pa)
+    }));
+    let died = sim.now.mono;
+    let moved = |sim: &Sim| {
+        relayed_via(sim, a, b) == Some(vec![other]) && relayed_via(sim, b, a) == Some(vec![other])
+    };
+    for i in 0..200u16 {
+        sim.send_tun(a, &udp_packet(ip(A), ip(B), 30, i, b"a->b"));
+        sim.send_tun(b, &udp_packet(ip(B), ip(A), i, 30, b"b->a"));
+        sim.advance(ms(100), ms(100));
+        if moved(&sim) {
+            break;
+        }
+    }
+    assert!(moved(&sim), "both on the other relay");
+    let took = sim.now.mono - died;
+    assert!(
+        took <= super::path::SUSPECT.1 + super::path::DEATH.1 + Duration::from_secs(2),
+        "failed over in {took:?}"
+    );
+    assert!(sim.ping_pong(a, b, 3, 4));
+    assert!(sim.ping_pong(b, a, 5, 6));
+    assert_eq!(session(&sim), before, "the same session");
+}
+
 #[test]
 fn tunnel_to_the_relay_closed_and_made_again() {
     let Net {
@@ -361,42 +425,58 @@ fn direct_tunnel_falls_back_without_a_handshake() {
     assert!(made <= 2, "{made} handshakes");
 }
 
+/// A relay that cannot reach the destination drops the packet and sends
+/// nothing back (it keeps no state and makes no tunnels); the sender's path
+/// machine finds the dead path by itself and leaves the relay, and the
+/// tunnel recovers once the relay reaches the destination again.
 #[test]
-fn unreachable_notice() {
+fn an_unreachable_destination_is_dropped_silently() {
     let Net {
         mut sim, a, b, r, ..
     } = relay_net(Opts::default());
     kick(&mut sim, a, b, 5);
     assert!(sim.ping_pong(a, b, 1, 2));
     // Drop B->R so B does not immediately re-establish its tunnel to R.
-    let (pb, pr) = (sim.nodes[b].addr, sim.nodes[r].addr);
+    let (pa, pb, pr) = (sim.nodes[a].addr, sim.nodes[b].addr, sim.nodes[r].addr);
     sim.with_node(r, |n, now, out| n.close_tunnel(now, ip(B), out));
-    let (pa, pb2) = (sim.nodes[a].addr, pb);
+    let r_to_a = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let seen = r_to_a.clone();
     sim.drop_fn = Some(Box::new(move |d| {
-        (d.src == pa && d.dst == pb2)
-            || (d.src == pb2 && d.dst == pa)
-            || (d.src == pb && d.dst == pr)
+        if d.src == pr && d.dst == pa {
+            seen.set(seen.get() + 1);
+        }
+        (d.src == pa && d.dst == pb) || (d.src == pb && d.dst == pa) || (d.src == pb && d.dst == pr)
     }));
     let p = udp_packet(ip(A), ip(B), 1, 2, b"into the void");
+    let dropped = sim.node(r).stats.relay_drops.load(Ordering::Relaxed);
     sim.send_tun(a, &p);
     sim.advance(ms(100), ms(10));
-    assert!(sim.node(r).stats.relay_notices.load(Ordering::Relaxed) >= 1);
-    let held = sim
-        .node(a)
-        .hostmap
-        .by_vpn_addr(ip(B))
-        .unwrap()
-        .relay_state
-        .load()
-        .held_until(ip(R));
-    assert!(held.is_some(), "a holds R back for b");
+    assert!(sim.node(r).stats.relay_drops.load(Ordering::Relaxed) > dropped);
+    assert_eq!(r_to_a.get(), 0, "nothing back to the sender");
     assert!(
-        sim.node(a)
-            .tunnel(ip(B))
-            .unwrap()
-            .current_relays_to_me
-            .contains(&ip(R))
+        sim.node(r).pending_handshake(ip(B)).is_none(),
+        "no tunnel made towards the destination"
     );
+    assert_eq!(
+        sim.node(a).tunnel(ip(B)).unwrap().current_relay,
+        Some(ip(R)),
+        "a stays on R until its path machine moves"
+    );
+    // With data unanswered, a's path machine leaves R by itself.
+    let mut left = false;
+    for i in 0..300u16 {
+        sim.send_tun(a, &udp_packet(ip(A), ip(B), 1, 3 + i, b"into the void"));
+        sim.advance(ms(100), ms(100));
+        if sim
+            .node(a)
+            .tunnel(ip(B))
+            .is_none_or(|t| t.current_relay != Some(ip(R)))
+        {
+            left = true;
+            break;
+        }
+    }
+    assert!(left, "a left R on its own");
     cut_direct(&mut sim, a, b);
     assert!(recover(&mut sim, a, b, 60).is_some(), "relayed again");
 }
@@ -788,6 +868,87 @@ fn a_follow_the_peer_never_hears_is_found() {
     assert!(new <= 1, "{new} new sessions");
     assert_eq!(remote(sim, a, b), None, "a on the relay");
     assert!(relayed_via(sim, a, b).is_some());
+}
+
+/// Epoch sync: when a pathless initiator with a newer epoch rehandshakes, the
+/// responder adopts and echoes that epoch so the two agree and the responder
+/// follows the initiator's new address on its first packet (`Roam0RTT`).
+#[test]
+fn a_pathless_initiator_is_followed_on_its_first_packet() {
+    crate::random::seed(Some(7));
+    let Net {
+        mut sim, a, b, r, ..
+    } = relay_net(Opts::default());
+    sim.drop_fn = None;
+    kick(&mut sim, a, b, 5);
+    let (pa, pb, pr) = (sim.nodes[a].addr, sim.nodes[b].addr, sim.nodes[r].addr);
+    assert_eq!(sim.node(a).tunnel(ip(B)).unwrap().current_remote, Some(pb));
+    assert_eq!(sim.node(b).tunnel(ip(A)).unwrap().current_remote, Some(pa));
+    let epoch = |sim: &Sim, x: usize, peer: &str| {
+        sim.node(x)
+            .hostmap
+            .by_vpn_addr(ip(peer))
+            .map(|h| h.path.load().tag().epoch)
+    };
+    let e0 = epoch(&sim, b, A);
+    assert_eq!(epoch(&sim, a, B), e0);
+    // Drop A's non-handshake direct packets to B, then all packets to B and
+    // the relay once A moves to it, so A mints an unheard epoch and goes pathless.
+    let na = sim.node(a).clone();
+    let relayed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let was = relayed.clone();
+    sim.drop_fn = Some(Box::new(move |d| {
+        if na.tunnel(ip(B)).is_some_and(|t| t.current_relay.is_some()) {
+            was.set(true);
+        }
+        let to = d.dst == pb || (d.dst == pr && was.get());
+        d.src == pa && to && (was.get() || !crate::wiretap::is_handshake(&d.data))
+    }));
+    let (mut minted, mut pathless) = (None, false);
+    for i in 0..600u16 {
+        sim.send_tun(a, &udp_packet(ip(A), ip(B), 30, i, b"a->b"));
+        sim.advance(ms(100), ms(100));
+        let t = sim.node(a).tunnel(ip(B));
+        if minted.is_none() && t.as_ref().is_some_and(|t| t.current_relay.is_some()) {
+            minted = epoch(&sim, a, B);
+        }
+        if minted.is_some()
+            && t.is_some_and(|t| t.current_remote.is_none() && t.current_relay.is_none())
+        {
+            pathless = true;
+            break;
+        }
+    }
+    assert!(pathless, "A failed over to the relay, then had no path");
+    let e1 = minted.unwrap();
+    assert_ne!(Some(e1), e0, "A minted an epoch");
+    assert_eq!(epoch(&sim, b, A), e0, "unheard by B");
+    // A rebinds and rehandshakes from its new address.
+    let y: std::net::SocketAddr = "192.0.2.77:5000".parse().unwrap();
+    sim.nodes[a].addr = y;
+    sim.drop_fn = None;
+    let hs = handshakes(&sim, a);
+    let mut done = false;
+    for i in 0..300u16 {
+        sim.advance(ms(100), ms(100));
+        if handshakes(&sim, a) > hs {
+            // A's first packet on the new session.
+            sim.send_tun(a, &udp_packet(ip(A), ip(B), 31, i, b"first"));
+            done = true;
+            break;
+        }
+        sim.send_tun(a, &udp_packet(ip(A), ip(B), 30, i, b"a->b"));
+    }
+    crate::random::seed(None);
+    assert!(done, "A rehandshook");
+    assert_eq!(epoch(&sim, a, B), Some(e1), "A kept its epoch");
+    assert_eq!(epoch(&sim, b, A), Some(e1), "B adopted it");
+    let ta = sim.node(a).tunnel(ip(B)).unwrap();
+    let tb = sim.node(b).tunnel(ip(A)).unwrap();
+    match ta.current_relay {
+        Some(relay) => assert_eq!(tb.current_relay, Some(relay), "B followed A at once"),
+        None => assert_eq!(tb.current_remote, Some(y), "B followed A at once"),
+    }
 }
 
 #[test]

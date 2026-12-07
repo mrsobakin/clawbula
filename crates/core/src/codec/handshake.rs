@@ -2,9 +2,10 @@
 //! and 2 (in message 2):
 //!
 //! ```text
-//! payload 1: | index (4) | role (1) | stamp (8) | cert_len (2) | cert (n)
-//!            | cands | ek1_len (2) | ek1 | padding
-//! payload 2: | index (4) | role (1) | cert_len (2) | cert (n) | cands | padding
+//! payload 1: | index (4) | role (1) | epoch (2) | stamp (8) | cert_len (2)
+//!            | cert (n) | cands | ek1_len (2) | ek1 | padding
+//! payload 2: | index (4) | role (1) | epoch (2) | cert_len (2) | cert (n)
+//!            | cands | padding
 //! cands:     | count (1) | count * ( fam (1: 4 | 6) | addr (4 | 16) | port (2) )
 //! ```
 //!
@@ -12,6 +13,9 @@
 //! `stamp` is the initiator's Unix nanosecond timestamp (strictly increasing
 //! per static key for replay protection, see `node::replay`); `role` is the
 //! sender's [`RolePreference`] (`clawbula_machines::path::View::leads`);
+//! `epoch` is the sender's path decision epoch (low 12 bits; the high 4 are
+//! sent as zero and ignored), so a new session starts from the peer's
+//! latest decision;
 //! `cert` is the full DER certificate, whose public key the receiver checks
 //! against the Noise static key; `cands` lists up to [`MAX_CANDS`] underlay
 //! addresses; `ek1` is the first part of the initiator's ML-KEM encapsulation
@@ -22,7 +26,7 @@
 use std::net::SocketAddr;
 
 use crate::node::path::MAX_CANDIDATES as MAX_CANDS;
-use crate::node::path::RolePreference;
+use crate::node::path::{RolePreference, epoch12};
 use crate::wire::{EK1_LEN_LEN, EK1_MAX, EK1_MIN, HS_PAYLOAD_FIXED, HS_STAMP_LEN};
 
 /// The encoded length of a candidate: tagged address ([`super::put_addr`])
@@ -30,6 +34,9 @@ use crate::wire::{EK1_LEN_LEN, EK1_MAX, EK1_MIN, HS_PAYLOAD_FIXED, HS_STAMP_LEN}
 pub fn cand_len(a: &SocketAddr) -> usize {
     super::addr_len(a.ip().to_canonical()).saturating_add(2)
 }
+
+/// The longest [`cand_len`]: an IPv6 candidate.
+pub const CAND_MAX_LEN: usize = 1 + 16 + 2;
 
 /// Fixed bytes of payload 1 ([`HS_PAYLOAD_FIXED`] plus the stamp and `ek1_len`).
 const MSG1_FIXED: usize = HS_PAYLOAD_FIXED + HS_STAMP_LEN + EK1_LEN_LEN;
@@ -59,6 +66,8 @@ pub struct HandshakePayload {
     /// Message 1's stamp; `None` in message 2.
     pub time: Option<u64>,
     pub role: RolePreference,
+    /// The sender's path decision epoch (12 bits).
+    pub epoch: u16,
     pub cert: Vec<u8>,
     pub cands: Vec<SocketAddr>,
     /// Payload 1's part of the initiator's ML-KEM key; empty in payload 2.
@@ -70,6 +79,7 @@ impl HandshakePayload {
         index: u32,
         time: u64,
         role: RolePreference,
+        epoch: u16,
         cert: Vec<u8>,
         cands: Vec<SocketAddr>,
         ek1: Vec<u8>,
@@ -78,6 +88,7 @@ impl HandshakePayload {
             index,
             time: Some(time),
             role,
+            epoch: epoch12(epoch),
             cert,
             cands,
             ek1,
@@ -87,6 +98,7 @@ impl HandshakePayload {
     pub fn msg2(
         index: u32,
         role: RolePreference,
+        epoch: u16,
         cert: Vec<u8>,
         cands: Vec<SocketAddr>,
     ) -> HandshakePayload {
@@ -94,6 +106,7 @@ impl HandshakePayload {
             index,
             time: None,
             role,
+            epoch: epoch12(epoch),
             cert,
             cands,
             ek1: Vec::new(),
@@ -124,6 +137,7 @@ impl HandshakePayload {
         out.reserve(self.encoded_len().saturating_add(pad));
         out.extend_from_slice(&self.index.to_be_bytes());
         out.push(self.role as u8);
+        out.extend_from_slice(&epoch12(self.epoch).to_be_bytes());
         if let Some(t) = self.time {
             out.extend_from_slice(&t.to_be_bytes());
         }
@@ -166,6 +180,8 @@ impl HandshakePayload {
             2 => RolePreference::Follow,
             _ => return Err(PayloadError::BadRole),
         };
+        let (epoch, b) = b.split_first_chunk().ok_or(Truncated)?;
+        let epoch = epoch12(u16::from_be_bytes(*epoch));
         let (time, b) = match stamped {
             true => {
                 let (t, b) = b.split_first_chunk().ok_or(Truncated)?;
@@ -196,6 +212,7 @@ impl HandshakePayload {
             index,
             time,
             role,
+            epoch,
             cert: cert.to_vec(),
             cands,
             ek1,

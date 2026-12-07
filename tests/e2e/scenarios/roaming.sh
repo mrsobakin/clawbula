@@ -9,7 +9,7 @@
 #            request from the new address, on which b roams (no NAT here, so
 #            at once; behind one, b's own test request answering a's punch
 #            request one punch delay later gets in, and b roams on a's
-#            reply). The dead peer timer would take 15 s and more.
+#            reply). The dead peer timer would take 20 s and more.
 source "$E2E_DIR/lib/topo.sh"
 ROLES=(lighthouse a b)
 

@@ -32,13 +32,12 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::net::SocketAddr;
 use core::time::Duration;
 
 use vstd::prelude::*;
 
 use crate::Instant;
-use crate::path::{Candidates, Random};
+use crate::path::{Candidates, Random, Remote};
 use crate::time::jitter_range;
 
 // Ghost code only: erased from ordinary builds.
@@ -57,7 +56,7 @@ use theorems::*;
 /// Passive keepalive delay after receiving authenticated data without sending
 /// anything back, scaled by `1 ± KEEPALIVE_JITTER` per mille.
 pub const KEEPALIVE_TIMEOUT: Duration = Duration::from_nanos(KEEPALIVE_NS);
-pub const REKEY_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REKEY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Dead-peer timeout: if outbound data goes unacknowledged for this long,
 /// trigger a new handshake.
 pub const DEAD_PEER_TIMEOUT: Duration = Duration::from_nanos(DEAD_PEER_NS);
@@ -80,6 +79,9 @@ const _: () = assert!(
 
 /// Minimum possible jittered passive keepalive delay.
 pub const KEEPALIVE_EARLIEST: Duration = jitter_range(KEEPALIVE_TIMEOUT, KEEPALIVE_JITTER).0;
+
+/// Maximum possible jittered passive keepalive delay.
+pub const KEEPALIVE_LATEST: Duration = jitter_range(KEEPALIVE_TIMEOUT, KEEPALIVE_JITTER).1;
 
 // The verified jitter bounds are the jitter ranges.
 const _: () = {
@@ -112,7 +114,7 @@ broadcast use prefixes;
 // ---- timing constants (nanoseconds) ---------------------------------------
 
 pub const KEEPALIVE_NS: u64 = 10_000_000_000;
-pub const DEAD_PEER_NS: u64 = 15_000_000_000;
+pub const DEAD_PEER_NS: u64 = 20_000_000_000;
 pub const UNCONFIRMED_NS: u64 = DEAD_PEER_NS;
 pub const CHECK_INTERVAL_NS: u64 = 5_000_000_000;
 pub const FIRST_CHECK_NS: u64 = 1_000_000_000;
@@ -344,15 +346,18 @@ impl Timing {
 /// `from` and `cands` are generic only so the verifier treats them as opaque:
 /// the tunnel never reads them (they are for [`crate::peer`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Facts<A = Option<SocketAddr>, C = Candidates> {
+pub struct Facts<A = Remote, C = Candidates> {
     pub id: u32,
     /// True if we initiated the session (the peer already holds it via message 2).
     pub initiator: bool,
     pub created: Instant,
-    /// Source address of the handshake (`None` if relayed), for [`crate::peer`].
+    /// The path the handshake arrived on (direct or through a relay;
+    /// `Remote::None` if unknown), for [`crate::peer`].
     pub from: A,
     /// Address candidates the peer advertised in the handshake, for [`crate::peer`].
     pub cands: C,
+    /// The peer's path decision epoch from the handshake, for [`crate::peer`].
+    pub epoch: u16,
     pub last_rx: Option<Instant>,
     pub expires: Option<Instant>,
     /// True if the session's send counter is exhausted.
@@ -366,7 +371,7 @@ pub struct Facts<A = Option<SocketAddr>, C = Candidates> {
 /// Everything a [`Tunnel`] step reads from outside the machine: the facts of
 /// every session it holds or is handed, and the peer's data-path timers.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Snapshot<A = Option<SocketAddr>, C = Candidates> {
+pub struct Snapshot<A = Remote, C = Candidates> {
     pub sessions: Vec<Facts<A, C>>,
     pub dead_since: Option<Instant>,
     pub keepalive_since: Option<Instant>,
@@ -2511,8 +2516,9 @@ impl Facts {
         id: 0,
         initiator: false,
         created: Instant::from_nanos(0),
-        from: None,
+        from: Remote::None,
         cands: Candidates::EMPTY,
+        epoch: 0,
         last_rx: None,
         expires: Some(Instant::from_nanos(0)),
         spent: true,
@@ -2692,8 +2698,9 @@ mod tests {
                 id,
                 initiator: f.initiator,
                 created: f.created.unwrap(),
-                from: None,
+                from: Remote::None,
                 cands: Candidates::EMPTY,
+                epoch: 0,
                 last_rx: f.rx,
                 expires: f.expires,
                 spent: f.spent,
@@ -2704,7 +2711,7 @@ mod tests {
                 dead_since: self.dead_since.or(*self.dead.borrow()),
                 keepalive_since: *self.keepalive.borrow(),
                 last_tx: *self.tx.borrow(),
-                ..Snapshot::default()
+                last_peer_rx: None,
             }
         }
     }

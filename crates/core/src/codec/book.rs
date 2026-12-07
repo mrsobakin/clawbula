@@ -147,6 +147,9 @@ fn put_key(out: &mut Vec<u8>, keyless: bool, addr: IpAddr, nb: i64, fp8: &[u8; 8
 
 // ---- book_block ------------------------------------------------------------
 
+/// A `book_block` naming no CA (sent where packets must stay small).
+pub const EMPTY_BLOCK: [u8; 1] = [0];
+
 /// Appends a `book_block` of `cas` (at most [`MAX_BLOCK_CAS`]; extra ones
 /// are left out).
 pub fn encode_block(out: &mut Vec<u8>, cas: &[(CaId, Digest)]) {

@@ -13,7 +13,7 @@ first four bytes repeat). To classify them the checker unmasks the index as
 the receiver does, with the receivers' public keys (--keys; `openssl` does
 the AES): an index that repeats within one direction is a session's
 (session packets), a one-off of 400..1100 bytes is a handshake message 1
-datagram (a head or a tail; checked to be 933..1100), a one-off shorter
+datagram (a head or a tail; checked to be 935..1100), a one-off shorter
 datagram junk. Message 2 is
 the first two packets (p1, p2) of a new index, answering the head and tail
 the other way just before.
@@ -36,8 +36,8 @@ MSG1_MIN, MSG1_MAX = 400, 1100
 # Heads, tails and certificate requests (`wire::HS_FLOOR`, `wire::HS_MAX`),
 # and the least a head and its tail add up to (`handshake::MSG1_PAIR_MIN`):
 # what keeps message 2 (`p1` + `p2`) from amplifying.
-HS_FLOOR, HS_MAX = 933, 1100
-HS_PAIR_MIN = 2033
+HS_FLOOR, HS_MAX = 935, 1100
+HS_PAIR_MIN = 2034
 assert MSG1_MAX == HS_MAX
 # Junk datagrams are shorter than MSG1_MIN (`obfs::Junk::MAX_SIZE`).
 JUNK_MAX = MSG1_MIN - 1
@@ -284,10 +284,10 @@ def main():
         f"every message 1 datagram is {HS_FLOOR}..{HS_MAX} bytes ({min(lens, default=0)}..{max(lens, default=0)})",
     )
     # Heads, tails and certificate requests are drawn uniform over at most
-    # the HS_MAX - HS_FLOOR + 1 = 168 lengths (a head over fewer when its
+    # the HS_MAX - HS_FLOOR + 1 = 166 lengths (a head over fewer when its
     # certificate is long, a tail over what its head leaves), so their
     # distinct lengths saturate. Half the count expected of draws over all
-    # 168 leaves room for both without passing a constant length.
+    # 166 leaves room for both without passing a constant length.
     span = HS_MAX - HS_FLOOR + 1
     spread = 0.5 * expected_distinct(span, len(lens))
     check(

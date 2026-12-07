@@ -316,14 +316,14 @@ fn rekey_during_a_move_old_session_moves_nothing() {
     let new: SocketAddr = "192.0.2.77:5000".parse().unwrap();
     sim.nodes[b].addr = new;
     let end = sim.now.mono + std::time::Duration::from_secs(15);
-    while sim.now.mono < end && primary(&sim, a, b).remote() != Some(new) {
+    while sim.now.mono < end && primary(&sim, a, b).remote().addr() != Some(new) {
         sim.ping_pong(b, a, 2, 1);
         sim.advance(
             std::time::Duration::from_millis(100),
             std::time::Duration::from_millis(100),
         );
     }
-    assert_eq!(primary(&sim, a, b).remote(), Some(new));
+    assert_eq!(primary(&sim, a, b).remote().addr(), Some(new));
     sim.nodes[a].tun_rx.clear();
     assert_eq!(late.src, old_addr);
     let idx = sim.node(a).unmask_index(&mut late.data.clone());
@@ -335,7 +335,11 @@ fn rekey_during_a_move_old_session_moves_nothing() {
         usize::from(alive),
         "the late packet is delivered while its session lives"
     );
-    assert_eq!(primary(&sim, a, b).remote(), Some(new), "but moves nothing");
+    assert_eq!(
+        primary(&sim, a, b).remote().addr(),
+        Some(new),
+        "but moves nothing"
+    );
     assert!(sim.ping_pong(b, a, 2, 1));
 }
 
@@ -360,7 +364,7 @@ fn peer_rebinding_during_our_rekey_is_followed() {
     let pb = udp_packet(ip("10.0.0.2"), ip("10.0.0.1"), 2, 1, b"after rebind");
     sim.send_tun(b, &pb);
     assert_eq!(
-        primary(&sim, a, b).remote(),
+        primary(&sim, a, b).remote().addr(),
         Some(new),
         "a follows b at once"
     );
@@ -379,7 +383,7 @@ fn raced_old_session_packet_does_not_roam() {
     sim.queue.push_back(late);
     sim.run();
     assert_eq!(sim.nodes[a].take_tun().len(), 1, "delivered once");
-    assert_eq!(primary(&sim, a, b).remote(), Some(sim.nodes[b].addr));
+    assert_eq!(primary(&sim, a, b).remote().addr(), Some(sim.nodes[b].addr));
     assert!(sim.ping_pong(a, b, 5, 6));
 }
 
@@ -404,10 +408,10 @@ fn a_non_roaming_packet_does_not_stop_earlier_data_roaming() {
         let msg = Msg::new(Inner::Punch, &[]);
         n.send_to(now, &hi, &hi.path.load(), None, msg, &mut buf, out);
     });
-    assert_ne!(primary(&sim, a, b).remote(), Some(new));
+    assert_ne!(primary(&sim, a, b).remote().addr(), Some(new));
     sim.queue.extend(held);
     sim.run();
-    assert_eq!(primary(&sim, a, b).remote(), Some(new));
+    assert_eq!(primary(&sim, a, b).remote().addr(), Some(new));
 }
 
 #[test]
@@ -646,7 +650,7 @@ fn replayed_message_1_gets_no_response() {
     assert_eq!(stat(&sim, b, |s| &s.handshakes_replayed), 2);
     assert_eq!(sim.node(b).tunnels_by_index().len(), sessions);
     assert_eq!(sim.node(b).with_control(|c| c.hs.replay.last(&key)), last);
-    assert_eq!(primary(&sim, b, a).remote(), Some(sim.nodes[a].addr));
+    assert_eq!(primary(&sim, b, a).remote().addr(), Some(sim.nodes[a].addr));
     assert!(sim.ping_pong(a, b, 3, 4));
 
     let (mut sim, a, b) = pair("");
@@ -815,7 +819,7 @@ fn forged_message_1_is_refused_and_changes_nothing() {
             forged.psks.primary(),
             &b_key,
             0x1234,
-            (future, crate::node::path::RolePreference::Either),
+            (future, crate::node::path::RolePreference::Either, 0),
             &[],
             Pad::Random,
         )
@@ -835,7 +839,7 @@ fn forged_message_1_is_refused_and_changes_nothing() {
     }
     assert_eq!(sim.node(b).tunnels_by_index().len(), sessions);
     assert!(Arc::ptr_eq(&primary(&sim, b, a), &old_b));
-    assert_eq!(old_b.remote(), Some(sim.nodes[a].addr));
+    assert_eq!(old_b.remote().addr(), Some(sim.nodes[a].addr));
     assert_eq!(
         sim.node(b).with_control(|c| c.hs.replay.last(&a_key)),
         replay_before
@@ -1230,6 +1234,7 @@ fn an_invalid_ml_kem_key_is_refused_at_the_node() {
     let hello = (
         sim.now.unix_nanos,
         crate::node::path::RolePreference::Either,
+        0,
     );
     let (_, head, tail) = Initiator::new_with(
         &a_cred,

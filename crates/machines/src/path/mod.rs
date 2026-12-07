@@ -4,9 +4,13 @@
 //! All safety- and calmness-relevant state lives in the verified
 //! `kernel::Core`. The heuristics (`discovery`, `liveness`, `route`) advise it
 //! through the untrusted `kernel::Advice` trait: regardless of their answers,
-//! every step probes only allowed addresses, moves only to allowed known
-//! remotes, proves only the source of a matching reply, never follows an
-//! unechoed packet as leader, and never grows its calm budget on ticks.
+//! every step probes only allowed paths, moves only to allowed known
+//! remotes, proves only the source of a matching reply, follows the
+//! decision-epoch roaming gate (`gates`), and never grows its calm budget on
+//! ticks.
+//!
+//! Every relay is a path of its own ([`Remote::Relay`]): probed, failed over
+//! to, and promoted from like a direct address.
 
 use alloc::format;
 use alloc::string::String;
@@ -31,28 +35,56 @@ mod recent;
 mod route;
 mod table;
 
-pub use addr::Addr;
-pub use addrs::{Addrs, class_of, is_v6, usable_candidate};
+pub use addr::{Addr, RELAY_TIER};
+pub use addrs::{Addrs, class_of, is_v6, possible_source, usable_candidate};
 pub use api::*;
 pub use body::*;
 pub use discovery::{
     BACKOFF, BACKOFF_MAX, CHECK_INTERVAL, CLIMB_BACK, IDLE_PUNCH_AFTER, MAX_CANDIDATES,
     MAX_PUNCHES, PROOF_TTL, PUNCH_WINDOW, Sent, sort_addrs,
 };
-pub use gates::{Clock, Gates, Way};
-pub use kernel::{Change, MAX_PATHS};
+pub use gates::{
+    EPOCHS, Gates, RouteTag, UNCONFIRMED_MAX, Verdict, Way, epoch12, mint, roam_verdict, serial_gt,
+};
+pub use kernel::{Change, MAX_PATHS, RELAY_FULL};
 pub use keys::{Class, Key, RELAY_KEY};
-pub use liveness::{DEATH, QUIET, SUSPECT};
-pub use paths::{PathInfo, Paths};
+pub use liveness::{DEATH, QUIET_SUSPECT, SUSPECT};
+pub use paths::{PathInfo, Paths, REPLY_GAP};
 pub use probes::{MAX_PROBES, PROBE_TRIES, Probe, ProbeList};
 pub use recent::{Limit, Limits};
 pub use route::{MAX_MOVES, MOVE_WINDOW};
 
-/// Active liveness challenge for the current direct remote.
+/// Active liveness challenge for the current remote.
 pub type Challenge = kernel::Challenge<Instant>;
 
 /// Default RTT assumed before any probe reply is measured.
 pub const RTT: Duration = Duration::from_millis(330);
+
+/// The size a path must carry to be promoted to when the tunnel sent
+/// nothing recently (`Snapshot::big` is 0): the largest session packet that
+/// fits the IPv6 minimum MTU of 1,280 B even over a relay hop
+/// ([`RELAY_FULL`]).
+pub const FULL_FALLBACK: u16 = RELAY_FULL;
+
+/// The size of a discovery probe (the first step of make-before-break; a
+/// path proven only this big is probed again at full size before a move).
+pub const PROBE_SMALL: u16 = UNCONFIRMED_MAX as u16;
+
+/// How long after a reply a direct path's NAT flow is taken to be still open
+/// (typical NAT UDP timeouts are ~30 s). Only such a path is probed at full
+/// size: a probe that may open a flow stays [`PROBE_SMALL`], since some
+/// carriers drop flows whose first datagram is large.
+pub const FLOW_WARM: Duration = Duration::from_secs(25);
+// A climb's step two (a full-size probe of a path proven small) only follows
+// a proof within `PROOF_TTL`, so it is always on a warm flow.
+const _: () = assert!(discovery::PROOF_TTL.as_millis() < FLOW_WARM.as_millis());
+
+/// How long a strike puts a path on hold, doubled per strike up to
+/// [`HOLD_MAX`] (flap memory); strikes are forgotten [`FORGET`] after a
+/// hold ends.
+pub const HOLD_BASE: Duration = Duration::from_secs(15);
+pub const HOLD_MAX: Duration = Duration::from_secs(60);
+pub const FORGET: Duration = Duration::from_secs(30);
 
 use discovery::*;
 use kernel::{Advice, Core, Effect, Ev, Facts, Suspicion};
@@ -69,12 +101,19 @@ pub struct PeerPath {
     pub(crate) heur: Heur,
 }
 
-/// What only the heuristics read: the measured RTT and the rate limits.
+/// What only the heuristics read: the measured RTTs, flap memory, and the
+/// rate limits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Heur {
     /// Most recent RTT sample from a genuine probe reply, in nanoseconds;
     /// sets probe spacing and challenge deadlines.
     rtt: Option<u64>,
+    /// The latest RTT sample per path (nanoseconds), at most [`MAX_PATHS`]:
+    /// breaks ties between paths of one class (relays above all).
+    rtts: Vec<(Addr, u64)>,
+    /// Flap memory per path: strikes and the time of the last (nanoseconds),
+    /// at most [`MAX_PATHS`].
+    flaps: Vec<(Addr, u8, u64)>,
     pub(super) limits: Limits,
 }
 
@@ -83,7 +122,7 @@ impl Heur {
     /// callers).
     #[cfg(verus_keep_ghost)]
     pub(crate) fn empty() -> Heur {
-        Heur { rtt: None, limits: Limits::empty() }
+        Heur { rtt: None, rtts: Vec::new(), flaps: Vec::new(), limits: Limits::empty() }
     }
 }
 
@@ -108,71 +147,107 @@ fn actions(effects: Vec<Effect>, out: &mut Vec<Action>) {
 
 pub(crate) fn action_of(e: Effect) -> Action {
     match e {
-        Effect::Probe { to, token } => Action::Probe {
-            to: to.socket(),
+        Effect::Probe { to, token, size } => Action::Probe {
+            to: to.remote(),
             token: token_bytes(token),
+            size,
         },
-        Effect::Reply { to, token } => Action::ProbeReply {
-            to: to.socket(),
+        Effect::Reply {
+            to, token, size, ..
+        } => Action::ProbeReply {
+            to: to.remote(),
             token: token_bytes(token),
+            size,
         },
         Effect::Punch(r) => Action::Punch(r),
         Effect::Rehandshake => Action::Rehandshake,
         Effect::Keepalive => Action::Keepalive,
-        Effect::WantRelay => Action::WantRelay,
         Effect::Wake => Action::Wake,
         Effect::Probing(c) => Action::Note(Note::Probing {
-            candidates: Addrs::sorted(c.into_iter().map(Addr::socket).collect()),
+            targets: c.into_iter().map(Addr::remote).collect(),
         }),
         Effect::Moved { from, to, why } => Action::Note(Note::Moved {
             from: from.remote(),
             to: to.remote(),
             why,
         }),
-        Effect::Challenging(r) => Action::Note(Note::Challenging { remote: r.socket() }),
+        Effect::Challenging(r) => Action::Note(Note::Challenging { remote: r.remote() }),
         Effect::Ignored => Action::Note(Note::Ignored),
         Effect::WrongAddr { from, probed } => Action::Note(Note::ReplyWrongAddr {
-            from: from.socket(),
-            probed: probed.socket(),
+            from: from.remote(),
+            probed: probed.remote(),
         }),
     }
 }
 
 pub(crate) fn ev_of(ev: Event) -> Ev {
-    let addr = |a: Option<SocketAddr>| a.map(Addr::of);
+    let addr = Addr::of_remote;
     let cands = |c: Candidates| c.iter().map(Addr::of).collect();
     match ev {
-        Event::Rx { from, clock } => Ev::Rx {
+        Event::Rx {
+            from,
+            tag,
+            first_ack,
+        } => Ev::Rx {
             from: addr(from),
-            clock,
+            tag,
+            first_ack,
         },
-        Event::Probe { from, token } => Ev::Probe {
+        Event::Probe { from, token, size } => Ev::Probe {
             from: addr(from),
             token: token_of(token),
+            size,
         },
-        Event::Reply { from, token } => Ev::Reply {
+        Event::Reply { from, token, size } => Ev::Reply {
             from: addr(from),
             token: token_of(token),
+            size,
         },
         Event::Handshake {
             from,
             message2,
             cands: c,
             dead,
+            epoch,
         } => Ev::Handshake {
             from: addr(from),
             message2,
             cands: cands(c),
             dead,
+            epoch,
         },
         Event::PunchRequest { cands: c } => Ev::PunchRequest { cands: cands(c) },
         Event::NetworkChange => Ev::NetworkChange,
         Event::OwnCandidates => Ev::OwnCandidates,
         Event::IdleResume => Ev::IdleResume,
         Event::TrafficCheck => Ev::TrafficCheck,
-        Event::RelayDown => Ev::RelayDown,
         Event::Tick => Ev::Tick,
     }
+}
+
+/// Whether `a`'s flow is open: a relay's always is (its hop is a live
+/// tunnel), a direct path's if it answered within [`FLOW_WARM`].
+fn warm(c: &Core<Instant>, now: Instant, a: Addr) -> bool {
+    a.is_relay()
+        || c.paths()
+            .of(a)
+            .and_then(|p| p.proven_at)
+            .is_some_and(|t| now.saturating_duration_since(t) < FLOW_WARM)
+}
+
+/// Whether `a` was proven smaller than its full size (`need`, capped for a
+/// relay: [`kernel::need_for`]) on a still [`warm`] flow. Only such a proof
+/// is followed by a full-size probe (a cold one is renewed small first).
+fn warm_small(c: &Core<Instant>, now: Instant, a: Addr, need: u16) -> bool {
+    c.paths().of(a).is_some_and(|p| {
+        p.size < kernel::need_for(need, a) && p.proven_at.is_some() && warm(c, now, a)
+    })
+}
+
+/// The full size a path must carry (`Facts::need`): the largest recent
+/// packet, or [`FULL_FALLBACK`] if none.
+pub fn need_of(v: &Snapshot) -> u16 {
+    if v.big == 0 { FULL_FALLBACK } else { v.big }
 }
 
 /// The facts the kernel decides on at `now`: the snapshot's (with an address
@@ -182,12 +257,23 @@ pub(crate) fn facts_of(v: &Snapshot, core: Option<&Core<Instant>>, now: Instant)
     Facts {
         hub: v.hub,
         leads: v.leads,
-        relay: v.relay,
         dead: v.dead_since.is_some(),
         late: core
             .and_then(Core::challenge)
             .is_some_and(|ch| now >= ch.deadline),
         may_punch: v.allow.witness().map(|ip| Addr::of(SocketAddr::new(ip, 0))),
+        need: need_of(v),
+    }
+}
+
+/// The path policy: relay paths are always allowed, direct ones as the
+/// snapshot's [`Allow`] says and only if a packet can come from there at
+/// all ([`possible_source`]: not multicast, broadcast, or unspecified).
+/// Discovery is stricter: it probes only [`usable_candidate`]s.
+pub(crate) fn allows(v: &Snapshot, a: Addr) -> bool {
+    a.is_relay() || {
+        let s = a.socket();
+        v.allowed(s) && possible_source(s.ip())
     }
 }
 
@@ -211,25 +297,109 @@ impl<R: Random> Adv<'_, '_, R> {
     }
 }
 
+impl Heur {
+    /// When `a`'s hold ends (nanoseconds; 0: not held).
+    fn hold_until(&self, a: Addr) -> u64 {
+        self.flaps
+            .iter()
+            .find(|(b, _, _)| *b == a)
+            .map_or(0, |&(_, strikes, at)| at.saturating_add(hold(strikes)))
+    }
+
+    /// Whether `a` is on hold at `now` and has not been proven since its
+    /// last strike (a path that flapped and does not answer).
+    fn held(&self, c: &Core<Instant>, a: Addr, now: Instant) -> bool {
+        let until = self.hold_until(a);
+        let struck = self
+            .flaps
+            .iter()
+            .find(|(b, _, _)| *b == a)
+            .map_or(0, |&(_, _, at)| at);
+        let answered = c
+            .paths()
+            .of(a)
+            .and_then(|p| p.proven_at)
+            .is_some_and(|t| t.as_nanos() > struck);
+        now.as_nanos() < until && !answered
+    }
+
+    fn strike(&mut self, a: Addr, now: Instant) {
+        let now = now.as_nanos();
+        let forget = u64::try_from(FORGET.as_nanos()).unwrap_or(u64::MAX);
+        match self.flaps.iter_mut().find(|(b, _, _)| *b == a) {
+            Some((_, strikes, at)) => {
+                let until = at.saturating_add(hold(*strikes));
+                *strikes = if now > until.saturating_add(forget) {
+                    1
+                } else {
+                    strikes.saturating_add(1)
+                };
+                *at = now;
+            }
+            None => {
+                if self.flaps.len() >= MAX_PATHS {
+                    // Forget the oldest strike.
+                    if let Some(i) = (0..self.flaps.len()).min_by_key(|&i| self.flaps[i].2) {
+                        self.flaps.swap_remove(i);
+                    }
+                }
+                self.flaps.push((a, 1, now));
+            }
+        }
+    }
+
+    fn sample(&mut self, a: Addr, rtt: u64) {
+        match self.rtts.iter_mut().find(|(b, _)| *b == a) {
+            Some((_, r)) => *r = rtt,
+            None => {
+                if self.rtts.len() >= MAX_PATHS {
+                    self.rtts.remove(0);
+                }
+                self.rtts.push((a, rtt));
+            }
+        }
+    }
+
+    /// The latest RTT sample of path `a` (nanoseconds).
+    pub fn rtt_of(&self, a: Addr) -> Option<u64> {
+        self.rtts.iter().find(|(b, _)| *b == a).map(|&(_, r)| r)
+    }
+}
+
+/// The hold of a path after `strikes` strikes (nanoseconds).
+fn hold(strikes: u8) -> u64 {
+    if strikes == 0 {
+        return 0;
+    }
+    let d = HOLD_BASE
+        .saturating_mul(1u32 << u32::from(strikes - 1).min(8))
+        .min(HOLD_MAX);
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
 impl<R: Random> Advice<Instant> for Adv<'_, '_, R> {
     fn now(&self) -> Instant {
         self.now
+    }
+
+    fn nanos(&self) -> u64 {
+        self.now.as_nanos()
     }
 
     fn token(&mut self) -> u128 {
         token_of(self.rng.token())
     }
 
-    fn usable(&self, a: Addr) -> bool {
-        usable_candidate(a.socket().ip())
+    fn held(&self, c: &Core<Instant>, a: Addr) -> bool {
+        self.heur.held(c, a, self.now)
     }
 
     fn public(&self, a: Addr) -> bool {
-        self.v.class(a.socket()) == Class::Public
+        !a.is_relay() && self.v.class(a.socket()) == Class::Public
     }
 
     fn on_link(&self, a: Addr) -> bool {
-        self.v.class(a.socket()) == Class::OnLink
+        !a.is_relay() && self.v.class(a.socket()) == Class::OnLink
     }
 
     fn below(&self, to: Way, from: Way) -> bool {
@@ -240,37 +410,54 @@ impl<R: Random> Advice<Instant> for Adv<'_, '_, R> {
         key(c, self.v).map(|k| k.0)
     }
 
+    /// Only a path proven at its full size is a failover target: one proven
+    /// small would be refused by the kernel, shadowing a full-size one below
+    /// it.
     fn best(&self, c: &Core<Instant>, except: Way) -> Option<Addr> {
-        best(c, self.now, self.v, |a| Way::Direct(Addr::of(a)) != except).map(|(_, a)| Addr::of(a))
+        let need = need_of(self.v);
+        best(c, self.now, self.v, &self.heur, |a, size| {
+            Way::of_addr(a) != except && size >= kernel::need_for(need, a)
+        })
+        .map(|(_, a)| a)
     }
 
     fn climb(&mut self, c: &Core<Instant>) -> Option<Addr> {
-        climb_to(c, self.now, self.v, &mut self.heur.limits)
+        climb_to(c, self.now, self.v, &mut self.heur)
     }
 
     fn probe_back(&self, c: &Core<Instant>, s: Addr) -> bool {
         // Backed-off addresses are skipped unless we have no remote at all.
-        let a = s.socket();
-        let backed_off = backed_off(c, self.now, a) && c.remote() != Way::None;
-        !backed_off && !proven(c, self.now, a) && key_of(Way::Direct(s), self.v) > key(c, self.v)
+        let backed_off = backed_off(c, self.now, s) && c.remote() != Way::None;
+        !backed_off && !proven(c, self.now, s) && key_of(Way::of_addr(s), self.v) > key(c, self.v)
     }
 
     fn hint(&self, c: &Core<Instant>, a: Addr) -> bool {
-        !proven(c, self.now, a.socket()) && key_of(Way::Direct(a), self.v) > key(c, self.v)
+        !proven(c, self.now, a) && key_of(Way::of_addr(a), self.v) > key(c, self.v)
     }
 
     fn round_targets(&self, c: &Core<Instant>) -> Vec<Addr> {
-        round_targets(c, self.now, self.v)
-            .iter()
-            .map(Addr::of)
-            .collect()
+        round_targets(c, self.now, self.v, &self.heur)
     }
 
     fn recover_targets(&self, c: &Core<Instant>) -> Vec<Addr> {
-        capped(reachable(c, self.v), self.v)
-            .iter()
-            .map(Addr::of)
-            .collect()
+        recover_targets(c, self.v)
+    }
+
+    fn usable(&self, a: Addr) -> bool {
+        a.is_relay() || usable_candidate(a.socket().ip())
+    }
+
+    fn size(&self, c: &Core<Instant>, a: Addr) -> u16 {
+        let need = kernel::need_for(need_of(self.v), a);
+        // Probe at full size only on a warm flow (a relay, or a direct path
+        // that answered within `FLOW_WARM`): either during a failover race or
+        // to complete a small proof. Cold addresses open small first.
+        let race = c.challenge().is_some() && warm(c, self.now, a);
+        if race || warm_small(c, self.now, a, need) {
+            need
+        } else {
+            need.min(PROBE_SMALL)
+        }
     }
 
     fn trim(&self, c: &Core<Instant>) -> Vec<Addr> {
@@ -297,6 +484,10 @@ impl<R: Random> Advice<Instant> for Adv<'_, '_, R> {
         liveness::challenge_next(self.now, ch)
     }
 
+    fn revert_due(&self, ch: &kernel::Challenge<Instant>, live: Instant) -> bool {
+        liveness::revert_due(self.now, ch, live, self.rtt())
+    }
+
     fn climb_back(&self) -> Instant {
         self.now + CLIMB_BACK
     }
@@ -318,9 +509,7 @@ impl<R: Random> Advice<Instant> for Adv<'_, '_, R> {
     }
 
     fn probe_due(&self, c: &Core<Instant>, a: Addr) -> bool {
-        c.probes()
-            .next_at(a.socket())
-            .is_some_and(|t| self.now >= t)
+        c.probes().of(a).is_some_and(|p| self.now >= p.next_at)
     }
 
     fn work_due(&self, c: &Core<Instant>) -> bool {
@@ -347,6 +536,10 @@ impl<R: Random> Advice<Instant> for Adv<'_, '_, R> {
         self.heur.limits.take(Limit::Moves, self.now);
     }
 
+    fn strike(&mut self, a: Addr) {
+        self.heur.strike(a, self.now);
+    }
+
     fn punch_room(&mut self) -> bool {
         if !self.heur.limits.room(Limit::Punches, self.now) {
             return false;
@@ -355,9 +548,11 @@ impl<R: Random> Advice<Instant> for Adv<'_, '_, R> {
         true
     }
 
-    fn measured(&mut self, at: Instant) {
+    fn measured(&mut self, a: Addr, at: Instant) {
         let rtt = self.now.saturating_duration_since(at).as_nanos();
-        self.heur.rtt = Some(u64::try_from(rtt).unwrap_or(u64::MAX));
+        let rtt = u64::try_from(rtt).unwrap_or(u64::MAX);
+        self.heur.rtt = Some(rtt);
+        self.heur.sample(a, rtt);
     }
 }
 
@@ -379,7 +574,7 @@ impl<R: Random> crate::tunnel::Jitter for Adv<'_, '_, R> {
 
 fn work_due(c: &Core<Instant>, now: Instant) -> bool {
     let round = c.round_at().is_some_and(|t| now >= t);
-    let probe = c.probes().iter().any(|(_, p)| now >= p.next_at);
+    let probe = c.probes().entries().any(|(_, p)| now >= p.next_at);
     let challenge = c
         .challenge()
         .is_some_and(|ch| now >= ch.next_at || now >= ch.deadline);
@@ -409,8 +604,10 @@ impl PeerPath {
     pub fn broken_invariant(&self) -> Option<(&'static str, Option<SocketAddr>)> {
         let tries = |n: u8, sent: Instant, next: Instant| n == 0 || n > PROBE_TRIES || sent > next;
         if let Some(c) = self.core.challenge() {
-            let Remote::Direct(r) = self.remote() else {
-                return Some(("challenge requires a direct remote", None));
+            let r = match self.remote() {
+                Remote::Direct(r) => r,
+                Remote::Relay(ip) => SocketAddr::new(ip, 0),
+                Remote::None => return Some(("challenge requires a remote", None)),
             };
             if c.started > c.deadline {
                 return Some(("challenge deadline precedes its start", None));
@@ -442,16 +639,53 @@ impl PeerPath {
         self.core.class()
     }
 
-    pub fn clock(&self) -> Clock {
-        self.core.clock()
+    /// Our decision epoch.
+    pub fn epoch(&self) -> u16 {
+        self.core.epoch()
+    }
+
+    /// The route word our packets carry.
+    pub fn tag(&self) -> RouteTag {
+        self.core.tag()
     }
 
     pub fn leads(&self) -> bool {
         self.core.leads()
     }
 
-    pub fn followed(&self) -> Option<(Clock, Remote)> {
-        self.core.followed().map(|(c, w)| (c, w.remote()))
+    /// The source of the newest roaming packet acted on.
+    pub fn heard(&self) -> Remote {
+        self.core.heard().map_or(Remote::None, Addr::remote)
+    }
+
+    /// The source of the newest roaming packet seen, and when.
+    pub fn live(&self) -> Option<(Remote, Instant)> {
+        self.core.live().map(|(a, t)| (a.remote(), t))
+    }
+
+    /// The remote we left, while the new one is unconfirmed.
+    pub fn fallback(&self) -> Remote {
+        self.core.fallback().map_or(Remote::None, Addr::remote)
+    }
+
+    /// Our last retarget was our own decision.
+    pub fn mine(&self) -> bool {
+        self.core.mine()
+    }
+
+    /// Our last retarget waits for its first acknowledgement.
+    pub fn marked(&self) -> bool {
+        self.core.marked()
+    }
+
+    /// The remote proved it reaches the peer since we moved to it.
+    pub fn confirmed(&self) -> bool {
+        self.core.confirmed()
+    }
+
+    /// Retarget generation (wrapping).
+    pub fn generation(&self) -> u32 {
+        self.core.generation()
     }
 
     /// Most recent direct remote per address family (`[IPv4, IPv6]`).
@@ -461,11 +695,6 @@ impl PeerPath {
 
     pub fn challenge(&self) -> Option<&Challenge> {
         self.core.challenge()
-    }
-
-    /// Start timestamp of the last answered challenge.
-    pub fn answered(&self) -> Option<Instant> {
-        self.core.answered()
     }
 
     pub fn paths(&self) -> &Paths {
@@ -517,31 +746,48 @@ impl PeerPath {
         self.heur.rtt.map_or(RTT, Duration::from_nanos)
     }
 
+    /// The latest RTT sample of a path.
+    pub fn rtt_of(&self, r: Remote) -> Option<Duration> {
+        Addr::of_remote(r)
+            .and_then(|a| self.heur.rtt_of(a))
+            .map(Duration::from_nanos)
+    }
+
+    /// Whether path `r` is on hold for flapping at `now`.
+    pub fn held(&self, r: Remote, now: Instant) -> bool {
+        Addr::of_remote(r).is_some_and(|a| self.heur.held(&self.core, a, now))
+    }
+
     /// Sets the initial remote from the first handshake: its source if `v`
-    /// allows it, else the relay (`None` means relayed). The first discovery
-    /// round is triggered once a sendable session exists
+    /// allows it (else no path), at the peer's epoch `epoch`. The first
+    /// discovery round is triggered once a sendable session exists
     /// ([`crate::peer::Peer::handle`], which starts the path itself: this
     /// is for tests of the path alone).
     #[cfg(test)]
     pub(crate) fn start(
         &mut self,
         now: Instant,
-        from: Option<SocketAddr>,
+        from: Remote,
+        epoch: u16,
         v: &Snapshot,
         out: &mut Vec<Action>,
     ) {
-        let allowed = |a: Addr| v.allowed(a.socket());
+        let allowed = |a: Addr| allows(v, a);
         let mut effects = Vec::new();
         self.core
-            .start(now, from.map(Addr::of), &mut effects, &allowed);
+            .start(now, Addr::of_remote(from), epoch, &mut effects, &allowed);
         actions(effects, out);
     }
 
     pub fn gates(&self) -> Gates {
         Gates {
             remote: self.remote(),
-            clock: self.core.clock(),
-            followed: self.followed(),
+            tag: self.core.tag(),
+            heard: self.heard(),
+            live: self.live().map_or(Remote::None, |(r, _)| r),
+            asking: self.core.challenge().is_some(),
+            moves: self.core.generation(),
+            confirmed: self.core.confirmed(),
             next_check: self.core.next_check(),
         }
     }
@@ -561,14 +807,15 @@ impl PeerPath {
 
     /// Returns the earliest deadline at which [`Event::Tick`] is needed.
     pub fn next_wake(&self) -> Option<Instant> {
-        let look = matches!(self.core.remote(), Way::Direct(_)).then_some(self.core.suspicion_at());
+        let look = (self.core.remote() != Way::None).then_some(self.core.suspicion_at());
         self.next_work().into_iter().chain(look).min()
     }
 
-    /// Earliest non-polling work deadline (round, probe retry, or challenge).
+    /// Earliest non-polling work deadline (round, probe retry, or
+    /// challenge).
     fn next_work(&self) -> Option<Instant> {
         let challenge = self.core.challenge().map(|c| c.next_at.min(c.deadline));
-        let probes = self.core.probes().iter().map(|(_, p)| p.next_at);
+        let probes = self.core.probes().entries().map(|(_, p)| p.next_at);
         (self.core.round_at().into_iter())
             .chain(probes)
             .chain(challenge)
@@ -591,18 +838,14 @@ impl PeerPath {
         reachable(&self.core, v)
     }
 
-    /// Returns the candidates a promotion round will probe, in address order.
-    pub fn round_targets(&self, now: Instant, v: &Snapshot) -> Addrs {
-        round_targets(&self.core, now, v)
-    }
-
     /// Looks up the in-flight probe or challenge whose latest attempt carried `token`.
     pub fn sent(&self, token: &Token) -> Option<Sent> {
         self.core.sent(token_of(*token)).map(|s| Sent {
-            to: s.to.socket(),
+            to: s.to.remote(),
             challenge: s.challenge,
             at: s.at,
             after_move: s.after_move,
+            size: s.size,
         })
     }
 
@@ -633,7 +876,7 @@ impl PeerPath {
         out: &mut Vec<Action>,
     ) {
         let view = view_of(v);
-        let allowed = |a: Addr| v.allowed(a.socket());
+        let allowed = |a: Addr| allows(v, a);
         let mut adv = Adv {
             now,
             v,
@@ -674,36 +917,58 @@ impl PeerPath {
     pub(super) fn probe(
         &mut self,
         now: Instant,
-        to: SocketAddr,
+        to: Remote,
         v: &Snapshot,
         rng: &mut impl Random,
         out: &mut Vec<Action>,
     ) {
-        let allowed = |a: Addr| v.allowed(a.socket());
+        let allowed = |a: Addr| allows(v, a);
         let mut effects = Vec::new();
+        let to = Addr::of_remote(to).expect("a path");
         self.advised(now, v, rng, |core, adv| {
-            core.test_probe(Addr::of(to), adv, &mut effects, &allowed)
+            core.test_probe(to, adv, &mut effects, &allowed)
         });
         actions(effects, out);
     }
 
     #[cfg(test)]
-    pub(super) fn climb(&mut self, now: Instant, v: &Snapshot, out: &mut Vec<Action>) {
-        struct NoRandom;
-        impl Random for NoRandom {
-            fn token(&mut self) -> Token {
-                unreachable!("climbing draws no token")
-            }
-            fn between(&mut self, _: Duration, _: Duration) -> Duration {
-                unreachable!("climbing draws no time")
-            }
-        }
-        let allowed = |a: Addr| v.allowed(a.socket());
+    pub(super) fn climb(
+        &mut self,
+        now: Instant,
+        v: &Snapshot,
+        rng: &mut impl Random,
+        out: &mut Vec<Action>,
+    ) {
+        let allowed = |a: Addr| allows(v, a);
         let mut effects = Vec::new();
-        self.advised(now, v, &mut NoRandom, |core, adv| {
+        self.advised(now, v, rng, |core, adv| {
             core.test_climb(facts_of(v, None, now), adv, &mut effects, &allowed)
         });
         actions(effects, out);
+    }
+
+    /// Takes a decision to move to `to` (see [`Core::test_move_to`]).
+    #[cfg(test)]
+    pub(super) fn decide(
+        &mut self,
+        now: Instant,
+        to: Remote,
+        why: Why,
+        v: &Snapshot,
+        rng: &mut impl Random,
+        out: &mut Vec<Action>,
+    ) {
+        let mut effects = Vec::new();
+        self.advised(now, v, rng, |core, adv| {
+            core.test_move_to(Way::of(to), why, adv, &mut effects)
+        });
+        actions(effects, out);
+    }
+
+    /// Records a liveness verdict against `a` (flap memory).
+    #[cfg(test)]
+    pub(super) fn strike(&mut self, now: Instant, a: Remote) {
+        self.heur.strike(Addr::of_remote(a).expect("a path"), now);
     }
 
     #[cfg(test)]
@@ -717,6 +982,9 @@ impl PeerPath {
 
 #[cfg(test)]
 mod rules_tests;
+
+#[cfg(test)]
+mod world_tests;
 
 #[cfg(test)]
 mod tests {
@@ -740,10 +1008,11 @@ mod tests {
         Snapshot {
             hub: true,
             leads: false,
-            relay: false,
+            relays: &[],
             candidates: Addrs::default(),
             dead_since: since,
             last_peer_data: None,
+            big: 0,
             last_tx: since,
             last_rx: None,
             local: &[],
@@ -776,6 +1045,7 @@ mod tests {
             sent_at: Instant::from_nanos((1 << 40) - 3_000),
             next_at: at,
             after_move: false,
+            size: PROBE_SMALL,
         };
         let v = snap(None);
         let mut rng = TestRandom::default();
@@ -801,7 +1071,7 @@ mod tests {
         let mut m = PeerPath::new(now);
         let mut rng = TestRandom::default();
         let mut out = Vec::new();
-        m.start(now, Some(remote), &snap(None), &mut out);
+        m.start(now, Remote::Direct(remote), 0, &snap(None), &mut out);
         m.handle(now, Event::Tick, &snap(None), &mut rng, &mut out);
         assert_eq!(m.next_wake(), Some(now + CHECK_INTERVAL));
         // Outbound data updates `dead_since` outside the path machine; the
@@ -832,11 +1102,12 @@ mod tests {
             sent_at: now,
             next_at: now,
             after_move: false,
+            size: PROBE_SMALL,
         });
         assert!(
             m.check_invariants()
                 .unwrap_err()
-                .contains("challenge requires a direct remote")
+                .contains("challenge requires a remote")
         );
         *m.core.challenge_mut() = None;
         let p = Probe {
@@ -846,6 +1117,7 @@ mod tests {
             next_at: now,
             after_move: false,
             renewed: false,
+            size: PROBE_SMALL,
         };
         let to = sa("192.0.2.1:4242");
         m.core.probes_mut().put(to, p);
@@ -884,57 +1156,67 @@ mod tests {
     fn bodies() {
         let t = [7u8; PROBE_TOKEN_LEN];
         assert_eq!(parse_probe(&t), Some(t));
-        assert_eq!(parse_probe(&[t.as_slice(), &[9]].concat()), None);
+        assert_eq!(parse_probe(&[t.as_slice(), &[0; 48]].concat()), Some(t));
+        assert_eq!(parse_probe(&t[1..]), None);
     }
 
     #[test]
     fn gates() {
         let t = Instant::now();
-        let r = sa("198.51.100.2:4242");
-        let x = sa("203.0.113.9:4242");
-        let c = |moves, echo| Clock {
-            moves,
-            echo,
-            follows: false,
+        let r = Remote::Direct(sa("198.51.100.2:4242"));
+        let x = Remote::Direct(sa("203.0.113.9:4242"));
+        let relay = Remote::Relay("192.0.2.10".parse().unwrap());
+        let tag = |epoch| RouteTag {
+            epoch,
+            followed: false,
+            poll: false,
         };
         let g = Gates {
-            remote: Remote::Direct(r),
-            clock: c(7, 3),
-            followed: Some((c(3, 6), Remote::Direct(r))),
+            remote: r,
+            tag: tag(6),
+            heard: r,
+            live: r,
+            asking: false,
+            moves: 0,
+            confirmed: true,
             next_check: t,
         };
-        assert!(!g.rx_needed(Some(r), true, c(3, 6)));
-        assert!(g.rx_needed(Some(r), true, c(3, 7)), "another clock");
-        assert!(g.rx_needed(Some(r), true, c(4, 6)), "new moves");
-        assert!(g.rx_needed(Some(x), true, c(3, 6)), "from elsewhere");
+        // The steady state takes no lock.
+        assert!(!g.rx_needed(r, true, tag(6), false));
+        assert!(!g.rx_needed(r, false, tag(7), true), "not roaming");
+        assert!(!g.rx_needed(r, true, tag(6), true), "not polling");
+        assert!(g.rx_needed(r, true, tag(7), false), "another epoch");
+        assert!(g.rx_needed(x, true, tag(6), false), "from elsewhere");
+        assert!(g.rx_needed(relay, true, tag(6), false), "a relay");
+        // Polling (a retarget unacked, or a reflection to verify).
+        let polling = RouteTag {
+            poll: true,
+            ..tag(6)
+        };
+        let g = Gates { tag: polling, ..g };
+        assert!(g.rx_needed(r, true, tag(6), true), "the first ack");
+        assert!(!g.rx_needed(r, true, tag(6), false));
+        // A source acted on elsewhere than the remote (a reflection): only
+        // packets from the remote, the reflection's first ack, or a
+        // challenge take the lock again.
+        let g = Gates {
+            heard: x,
+            live: x,
+            ..g
+        };
+        assert!(!g.rx_needed(x, true, tag(6), false));
         assert!(
-            !g.rx_needed(Some(x), false, c(3, 6)),
-            "not the newest on the top"
+            g.rx_needed(x, true, tag(6), true),
+            "the reflection's first ack"
         );
-        assert!(g.rx_needed(None, true, c(3, 6)), "relayed while direct");
-        // Reflection accepted from a source other than the active remote.
-        let g = Gates {
-            followed: Some((c(3, 6), Remote::Direct(x))),
-            ..g
-        };
-        assert!(!g.rx_needed(Some(x), true, c(3, 6)));
-        assert!(g.rx_needed(Some(r), true, c(3, 6)));
-        let g = Gates {
-            followed: None,
-            ..g
-        };
-        assert!(g.rx_needed(Some(r), true, c(3, 6)), "nothing taken");
-        let g = Gates {
-            remote: Remote::Relay,
-            followed: Some((c(3, 6), Remote::Relay)),
-            ..g
-        };
-        assert!(!g.rx_needed(None, true, c(3, 6)));
-        assert!(g.rx_needed(Some(x), true, c(3, 6)));
+        assert!(g.rx_needed(r, true, tag(6), false));
+        let g = Gates { asking: true, ..g };
+        assert!(g.rx_needed(x, true, tag(6), false), "a challenge running");
         let g = Gates {
             remote: Remote::None,
+            asking: false,
             ..g
         };
-        assert!(g.rx_needed(None, true, c(3, 6)), "no remote: any");
+        assert!(g.rx_needed(x, true, tag(6), false), "no remote: any");
     }
 }

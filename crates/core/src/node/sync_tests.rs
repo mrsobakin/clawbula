@@ -1268,7 +1268,7 @@ fn a_changed_advert_survives_a_lost_keepalive_without_lighthouses() {
     // digest) is lost.
     let mut lost = Sink::default();
     let mut buf = vec![0u8; 2048];
-    node.send_keepalive(sim.now, &hb, &hb.path.load(), true, &mut buf, &mut lost);
+    node.send_keepalive(sim.now, &hb, &hb.path.load(), &mut buf, &mut lost);
     assert_eq!(lost.udp.len(), 1);
     // Traffic from `b` only: `a` answers with passive keepalives, each of
     // which carries the advert; `b` walks `a` and learns `x`.

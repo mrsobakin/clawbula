@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use crate::crypto::TAG_LEN;
+use crate::node::path::{FLOW_WARM, PROBE_SMALL};
 use crate::random;
 use crate::wire::{FRAME_LEN, HEADER_LEN, Inner, MSG1_MIN, PROBE_TOKEN_LEN};
 
@@ -17,32 +18,20 @@ const CONTROL_PAD: (usize, usize) = (0, 64);
 pub const MAX_PAD: usize = 120;
 const _: () = assert!(TEST_PAD.1 <= MAX_PAD && CONTROL_PAD.1 <= MAX_PAD);
 
-/// Maximum wire size for a session packet that may open a new UDP flow (such
-/// as a path probe). Some mobile carriers block flows whose opening datagram
-/// is large and high-entropy.
+/// Maximum wire size for a session packet that may open a new UDP flow (a
+/// path's first probe, [`PROBE_SMALL`]: a direct path is probed at full size
+/// only within [`FLOW_WARM`] of an answer). Some mobile carriers block flows
+/// whose opening datagram is large and high-entropy.
 pub const FIRST_MAX_LEN: usize = 64;
 const _: () = assert!(FIRST_MAX_LEN < MSG1_MIN && Junk::MAX_SIZE < MSG1_MIN);
+const _: () = assert!(PROBE_SMALL as usize <= FIRST_MAX_LEN);
 const _: () = assert!(HEADER_LEN + FRAME_LEN + PROBE_TOKEN_LEN + TAG_LEN + 12 <= FIRST_MAX_LEN);
 
-/// Padding range for a flow-opening framed message with a `body`-byte payload,
-/// capped at [`FIRST_MAX_LEN`] on the wire.
-const fn first_pad(body: usize) -> (usize, usize) {
-    (0, FIRST_MAX_LEN - HEADER_LEN - FRAME_LEN - TAG_LEN - body)
-}
-
-/// Picks a random padding length for a framed message of `kind` with a
-/// `body`-byte payload; set `first` if the packet may open a new UDP flow.
-pub fn frame_pad(kind: Inner, first: bool, body: usize) -> usize {
-    let (lo, hi) = if first {
-        first_pad(body)
-    } else if matches!(
+/// Picks a random padding length for a framed message of `kind`.
+pub fn frame_pad(kind: Inner) -> usize {
+    let (lo, hi) = if matches!(
         kind,
-        Inner::RelayControl
-            | Inner::Punch
-            | Inner::BookList
-            | Inner::BookSummary
-            | Inner::BookGet
-            | Inner::BookCerts
+        Inner::Punch | Inner::BookList | Inner::BookSummary | Inner::BookGet | Inner::BookCerts
     ) {
         CONTROL_PAD
     } else {
@@ -52,8 +41,9 @@ pub fn frame_pad(kind: Inner, first: bool, body: usize) -> usize {
 }
 
 /// Idle interval (both directions) after which the next packet likely opens a
-/// fresh NAT flow (typical NAT UDP timeouts are ~30s).
-pub const FRESH_FLOW_AFTER: Duration = Duration::from_secs(25);
+/// fresh NAT flow (typical NAT UDP timeouts are ~30s): the path machine's
+/// [`FLOW_WARM`].
+pub const FRESH_FLOW_AFTER: Duration = FLOW_WARM;
 
 /// Random junk datagrams (`[obfuscation]`) sent before message 1 and before
 /// the first packet of a likely fresh flow, avoiding large high-entropy
@@ -134,10 +124,9 @@ mod tests {
     }
 
     #[test]
-    fn first_pad_fits_a_flows_first_datagram() {
+    fn a_small_probe_fits_a_flows_first_datagram() {
         let fixed = HEADER_LEN + FRAME_LEN + TAG_LEN;
-        assert_eq!(first_pad(0), (0, 29));
-        assert_eq!(first_pad(PROBE_TOKEN_LEN), (0, 13));
-        assert_eq!(fixed + PROBE_TOKEN_LEN + first_pad(PROBE_TOKEN_LEN).1, 64);
+        assert!(fixed + PROBE_TOKEN_LEN <= usize::from(PROBE_SMALL));
+        assert_eq!(usize::from(PROBE_SMALL), FIRST_MAX_LEN);
     }
 }

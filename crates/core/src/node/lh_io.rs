@@ -36,8 +36,21 @@ impl Node {
         let mut io = LhIo::default();
         let r = f(&mut ctl.lighthouse, &mut io);
         for vpn in io.tests {
-            let body = self.book_block();
-            self.send_or_queue(ctl, now, vpn, Msg::new(Inner::TestRequest, &body), out);
+            let live = (self.hostmap.by_vpn_addr(vpn)).filter(|h| !h.expired(now.mono));
+            let Some(hi) = live else {
+                // Queued for the handshake, whose source the path adopts
+                // as a confirmed remote.
+                let body = self.book_block();
+                self.send_or_queue(ctl, now, vpn, Msg::new(Inner::TestRequest, &body), out);
+                continue;
+            };
+            // `send_test`: to a remote that has not answered since we moved
+            // to it, the request is sent without the block and unpadded,
+            // within `UNCONFIRMED_MAX` (it may be a victim's address).
+            let snap = hi.path.load();
+            self.on_tunnel_send(now, &self.settings, &hi, &snap);
+            let mut buf = vec![0u8; 128];
+            self.send_test_request(now, &hi, &snap, &mut buf, out);
         }
         r
     }

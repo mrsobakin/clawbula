@@ -30,11 +30,14 @@ impl ConnManager {
     pub fn new() -> ConnManager {
         let max = CHECK_INTERVAL.mul_f64(1.2).max(DEAD_PEER_TIMEOUT) + Duration::from_secs(1);
         ConnManager {
-            // Size the wheel to cover the suspicion + quiet grace window so
+            // Size the wheel to cover the longest suspicion window (a quiet
+            // peer's, or the clamped 3-RTT one) plus the death deadline, so
             // next_wake is not clamped early.
             probe_timer: TimerWheel::new(
                 PROBE_TICK,
-                max.max(super::path::SUSPECT.1 + super::path::QUIET),
+                max.max(
+                    super::path::QUIET_SUSPECT.max(super::path::SUSPECT.1) + super::path::DEATH.1,
+                ),
             ),
         }
     }

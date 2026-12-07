@@ -25,8 +25,6 @@ pub struct Snapshot {
     pub version: u32,
     /// Path machine gates (`remote` is `Remote::None` when no path exists).
     pub gates: Gates,
-    /// Wrapping count of local path moves; compared against `SharedPath::heard`.
-    moved: u32,
     /// Primary outbound session (authoritative for sending; hostmap only locates the peer).
     pub primary: Option<Arc<Session>>,
     /// Peer's top session `(local_index, seq)` from the session machine.
@@ -34,16 +32,30 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Direct remote address, or `None` when relayed or without a path.
+    /// The active send target.
     #[inline]
-    pub fn remote(&self) -> Option<SocketAddr> {
-        self.gates.remote.addr()
+    pub fn remote(&self) -> Remote {
+        self.gates.remote
     }
 
-    /// Path clock carried in outbound packet headers ([`PeerPath::clock`]).
+    /// Direct remote address, or `None` when relayed or without a path.
     #[inline]
-    pub fn clock(&self) -> Clock {
-        self.gates.clock
+    pub fn direct(&self) -> Option<SocketAddr> {
+        self.gates.direct()
+    }
+
+    /// Route word carried in outbound session headers ([`Gates::tag`]).
+    #[inline]
+    pub fn tag(&self) -> RouteTag {
+        self.gates.tag
+    }
+
+    /// Retarget generation of this snapshot ([`Gates::moves`]): every send
+    /// routed by it allocates its counter under this generation
+    /// ([`Session::next_counter`]).
+    #[inline]
+    pub fn generation(&self) -> u32 {
+        self.gates.moves
     }
 
     /// Primary outbound session if present and unexpired at `now`.
@@ -55,7 +67,7 @@ impl Snapshot {
     /// Outbound session usable as a relay hop ([`Snapshot::sending`] with a direct remote).
     #[inline]
     pub fn hop(&self, now: Instant) -> Option<&Arc<Session>> {
-        self.sending(now).filter(|_| self.remote().is_some())
+        self.sending(now).filter(|_| self.direct().is_some())
     }
 
     /// Returns `self` unchanged if `gates`, `primary`, and `top` match, or a new
@@ -73,30 +85,31 @@ impl Snapshot {
         if self.gates == gates && same_primary && self.top == top {
             return self;
         }
-        let moved = u32::from(gates.clock.moves != self.gates.clock.moves);
         Arc::new(Snapshot {
             version: self.version.wrapping_add(1),
             gates,
-            moved: self.moved.wrapping_add(moved),
             primary: primary.clone(),
             top,
         })
     }
 
-    /// Evaluates [`Gates::rx_needed`] for an incoming packet on `(index, seq)`.
-    /// `roams` indicates a roaming packet kind ([`Inner::roams`](crate::wire::Inner::roams))
-    /// with the highest counter seen on that session.
+    /// Evaluates [`Gates::rx_needed`] for an incoming packet on `(index, seq)`
+    /// from `from` with route word `tag`. `roams` indicates a roaming packet
+    /// kind ([`Inner::roams`](crate::wire::Inner::roams)) with the highest
+    /// counter seen on that session; `first_ack` that its ack is past the
+    /// session's move mark for this snapshot's generation.
     #[inline]
     pub fn rx_needed(
         &self,
-        from: Option<SocketAddr>,
+        from: Remote,
         index: u32,
         seq: u64,
         roams: bool,
-        peer: Clock,
+        tag: RouteTag,
+        first_ack: bool,
     ) -> bool {
         self.gates
-            .rx_needed(from, roams && self.top_roams(index, seq), peer)
+            .rx_needed(from, roams && self.top_roams(index, seq), tag, first_ack)
     }
 
     /// Returns true if `(index, seq)` is the primary session, the top session,
@@ -139,14 +152,12 @@ fn raise(word: &AtomicU32, to: u32) -> bool {
 ///
 /// Single writer: [`SharedPath::publish`] swaps in new snapshots under the peer
 /// lock. `ArcSwap` release/acquire orders the snapshot contents before worker
-/// loads. Workers only update `heard` and `checked` via monotonic `raise` CAS
-/// operations using values from the snapshot they read, so a worker observing
-/// an older snapshot cannot regress state written for a newer one.
+/// loads. Workers only update `checked` via a monotonic `raise` CAS using the
+/// version of the snapshot they read, so a worker observing an older snapshot
+/// cannot regress state written for a newer one.
 #[derive(Debug)]
 pub struct SharedPath {
     snap: ArcSwap<Snapshot>,
-    /// `Snapshot::moved` value last echoed back by the peer.
-    heard: AtomicU32,
     /// `Snapshot::version` whose promotion check was claimed by a worker.
     checked: AtomicU32,
 }
@@ -156,17 +167,10 @@ impl SharedPath {
         SharedPath {
             snap: ArcSwap::from_pointee(Snapshot {
                 version: 0,
-                gates: Gates {
-                    remote: Remote::None,
-                    clock: Clock::default(),
-                    followed: None,
-                    next_check: now,
-                },
-                moved: 0,
+                gates: Gates::blank(now),
                 primary: None,
                 top: None,
             }),
-            heard: AtomicU32::new(0),
             checked: AtomicU32::new(0),
         }
     }
@@ -188,24 +192,6 @@ impl SharedPath {
         }
     }
 
-    /// Records an echoed move counter from the peer. Returns true if `echo`
-    /// matches `snap`'s current move counter and advances `heard`.
-    #[inline]
-    pub fn echoed(&self, snap: &Snapshot, echo: u16) -> bool {
-        let answer = echo == snap.gates.clock.moves;
-        if answer {
-            raise(&self.heard, snap.moved);
-        }
-        answer
-    }
-
-    /// Returns true if the peer has echoed our latest move as of `snap`.
-    /// Until then, keepalives request a reply ([`clawbula_machines::node::keepalive`]).
-    #[inline]
-    pub fn move_heard(&self, snap: &Snapshot) -> bool {
-        !after(snap.moved, self.heard.load(Ordering::Relaxed))
-    }
-
     /// Returns true at most once per snapshot version when a promotion check is
     /// due at `now`, avoiding atomic writes while not due.
     #[inline]
@@ -219,15 +205,16 @@ mod tests {
     use super::*;
     use crate::node::session::test_support::session;
 
-    fn gates(now: Instant, moves: u16) -> Gates {
+    const A: &str = "192.0.2.1:1";
+
+    fn gates(now: Instant, moves: u32) -> Gates {
+        let a = Remote::Direct(A.parse().unwrap());
         Gates {
-            remote: Remote::Direct("192.0.2.1:1".parse().unwrap()),
-            clock: Clock {
-                moves,
-                ..Clock::default()
-            },
-            followed: Some((Clock::default(), Remote::None)),
-            next_check: now,
+            remote: a,
+            heard: a,
+            live: a,
+            moves,
+            ..Gates::blank(now)
         }
     }
 
@@ -237,31 +224,46 @@ mod tests {
         s
     }
 
+    /// In the steady state no packet takes the lock; every other case does.
     #[test]
-    fn only_an_echo_of_our_last_move_hears_it() {
+    fn only_news_takes_the_lock() {
         let now = Instant::now();
         let p = SharedPath::new(now);
-        assert!(p.move_heard(&p.load()), "no move yet");
-        let one = step(&p, gates(now, 1));
-        assert!(!p.move_heard(&one));
-        assert!(!p.echoed(&one, 0));
-        assert!(!p.move_heard(&one));
-        assert!(p.echoed(&one, 1));
-        assert!(p.move_heard(&one));
-        let same = step(
-            &p,
-            Gates {
-                followed: None,
-                ..gates(now, 1)
-            },
-        );
-        assert!(same.version > one.version);
-        assert!(p.move_heard(&same), "the same moves stay heard");
-        let two = step(&p, gates(now, 2));
-        assert!(!p.move_heard(&two) && !p.echoed(&two, 1) && !p.move_heard(&two));
-        assert!(p.echoed(&two, 2));
-        assert!(p.echoed(&one, 1), "late, on the old snapshot");
-        assert!(p.move_heard(&two));
+        let s = step(&p, gates(now, 1));
+        let a = s.remote();
+        let b = Remote::Direct("192.0.2.2:2".parse().unwrap());
+        let tag = s.tag();
+        assert_eq!(s.generation(), 1);
+        assert!(!s.rx_needed(a, 7, 1, true, tag, false));
+        assert!(!s.rx_needed(b, 7, 1, false, tag, false), "not roaming");
+        assert!(s.rx_needed(b, 7, 1, true, tag, false), "a new source");
+        let newer = RouteTag { epoch: 1, ..tag };
+        assert!(s.rx_needed(a, 7, 1, true, newer, false), "another epoch");
+        assert!(!s.rx_needed(a, 7, 1, true, tag, true), "not polling");
+        let g = gates(now, 1);
+        let polling = RouteTag {
+            poll: true,
+            ..g.tag
+        };
+        let marked = step(&p, Gates { tag: polling, ..g });
+        assert!(marked.rx_needed(a, 7, 1, true, tag, true), "the first ack");
+        let blank = step(&p, Gates::blank(now));
+        assert!(blank.rx_needed(a, 7, 1, true, tag, false), "no remote");
+    }
+
+    #[test]
+    fn hops_are_direct() {
+        let now = Instant::now();
+        let p = SharedPath::new(now);
+        let h = session(&["10.0.0.2".parse().unwrap()], 7);
+        let direct = p.current().next(gates(now, 0), &Some(h.clone()), None);
+        assert!(direct.hop(now).is_some());
+        let relayed = Gates {
+            remote: Remote::Relay("10.0.0.9".parse().unwrap()),
+            ..gates(now, 0)
+        };
+        let relayed = direct.next(relayed, &Some(h), None);
+        assert!(relayed.sending(now).is_some() && relayed.hop(now).is_none());
     }
 
     #[test]

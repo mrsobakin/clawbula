@@ -17,44 +17,34 @@ fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
 
-fn sample_control() -> Vec<u8> {
-    encode_relay_control(ip("fd00::3"))
-}
-
-#[test]
-fn relay_control_layout() {
-    let b = sample_control();
-    assert_eq!(hex::encode(&b), "fd000000000000000000000000000003");
-    assert_eq!(decode_relay_control(&b), Some(ip("fd00::3")));
-    // One length for both families, as in the relay prefix.
-    let b = encode_relay_control(ip("10.0.0.7"));
-    assert_eq!(hex::encode(&b), "00000000000000000000ffff0a000007");
-    assert_eq!(decode_relay_control(&b), Some(ip("10.0.0.7")));
-    assert_eq!(decode_relay_control(&[]), None);
-    assert_eq!(decode_relay_control(&[10, 0, 0, 7]), None);
-}
-
 #[test]
 fn handshake_payload() {
+    // The epoch keeps its low 12 bits.
     let p = HandshakePayload::msg1(
         0xa0b0c0d0,
         0x0102030405060708,
         RolePreference::Follow,
+        0xfabc,
         vec![0x30, 0x03, 1, 2, 3],
         vec![],
         vec![0xee; EK1_MIN],
     );
+    assert_eq!(p.epoch, 0x0abc);
     let mut b = Vec::new();
     p.encode(&mut b, 7).unwrap();
     assert_eq!(
         hex::encode(&b),
-        "a0b0c0d0020102030405060708".to_string()
+        "a0b0c0d0020abc0102030405060708".to_string()
             + "0005300301020300"
             + "0068"
             + &"ee".repeat(EK1_MIN)
             + "00000000000000"
     );
     assert_eq!(HandshakePayload::decode(&b, true).unwrap(), p);
+    // The high 4 bits of the epoch are ignored on receipt.
+    let mut v = b.clone();
+    v[5] |= 0xf0;
+    assert_eq!(HandshakePayload::decode(&v, true).unwrap(), p);
     let fixed = HS_PAYLOAD_FIXED + HS_STAMP_LEN + EK1_LEN_LEN;
     assert_eq!(b.len(), fixed + 5 + EK1_MIN + 7);
     assert_eq!(
@@ -78,7 +68,7 @@ fn handshake_payload() {
         Err(PayloadError::BadRole)
     );
     let mut v = b.clone();
-    v[13..15].copy_from_slice(&[0, 0]);
+    v[15..17].copy_from_slice(&[0, 0]);
     assert_eq!(
         HandshakePayload::decode(&v, true),
         Err(PayloadError::NoCertificate)
@@ -105,6 +95,7 @@ fn handshake_payload() {
     let p = HandshakePayload::msg2(
         0xa0b0c0d0,
         RolePreference::Lead,
+        7,
         vec![0x30, 0x03, 1, 2, 3],
         vec![],
     );
@@ -112,7 +103,7 @@ fn handshake_payload() {
     p.encode(&mut b, 2).unwrap();
     assert_eq!(
         hex::encode(&b),
-        "a0b0c0d0000005300301020300".to_string() + "0000"
+        "a0b0c0d00000070005300301020300".to_string() + "0000"
     );
     assert_eq!(HandshakePayload::decode(&b, false).unwrap(), p);
 }
@@ -121,9 +112,9 @@ fn handshake_payload() {
 /// decoded value must re-encode to an input that decodes to it again.
 #[derive(Default)]
 struct Outcomes {
-    /// `(accepted, rejected)` per decoder: cands, relay control, message 1
-    /// and 2 payloads, relay prefix, framed body, index.
-    seen: [(u32, u32); 7],
+    /// `(accepted, rejected)` per decoder: cands, message 1 and 2 payloads,
+    /// relay prefix, framed body, index.
+    seen: [(u32, u32); 6],
 }
 
 impl Outcomes {
@@ -140,12 +131,7 @@ impl Outcomes {
             assert_eq!(&decode_cands(&v).unwrap().0, c);
         }
         self.note(0, c.is_ok());
-        let control = decode_relay_control(b);
-        if let Some(a) = control {
-            assert_eq!(decode_relay_control(&encode_relay_control(a)), Some(a));
-        }
-        self.note(1, control.is_some());
-        for (i, stamped) in [(2, true), (3, false)] {
+        for (i, stamped) in [(1, true), (2, false)] {
             let p = HandshakePayload::decode(b, stamped);
             if let Ok(p) = &p {
                 let mut v = Vec::new();
@@ -160,21 +146,21 @@ impl Outcomes {
             assert!(wire::put_relay_prefix(&mut v, a));
             assert_eq!(wire::get_relay_prefix(&v), Some(a));
         }
-        self.note(4, prefix.is_some());
+        self.note(3, prefix.is_some());
         let body = wire::frame_body(b);
         if let Some(body) = body {
             let len = u16::try_from(body.len()).unwrap().to_be_bytes();
             let v = [&[b[0]], &len[..], body].concat();
             assert_eq!(wire::frame_body(&v), Some(body));
         }
-        self.note(5, body.is_some());
+        self.note(4, body.is_some());
         let idx = wire::index(b);
         if let Some(i) = idx {
             let mut v = [0; wire::INDEX_LEN];
             assert!(wire::put_index(&mut v, i));
             assert_eq!(wire::index(&v), Some(i));
         }
-        self.note(6, idx.is_some());
+        self.note(5, idx.is_some());
     }
 
     /// Every decoder both accepted and rejected some input, so the
@@ -218,10 +204,16 @@ fn seeds() -> Vec<Vec<u8>> {
         let cert = vec![1; 40];
         let cands = vec!["10.0.0.1:4242".parse().unwrap()];
         let p = match stamped {
-            true => {
-                HandshakePayload::msg1(9, 9, RolePreference::Follow, cert, cands, vec![7; EK1_MIN])
-            }
-            false => HandshakePayload::msg2(9, RolePreference::Lead, cert, cands),
+            true => HandshakePayload::msg1(
+                9,
+                9,
+                RolePreference::Follow,
+                5,
+                cert,
+                cands,
+                vec![7; EK1_MIN],
+            ),
+            false => HandshakePayload::msg2(9, RolePreference::Lead, 5, cert, cands),
         };
         let mut b = Vec::new();
         p.encode(&mut b, 3).unwrap();
@@ -230,14 +222,7 @@ fn seeds() -> Vec<Vec<u8>> {
     let mut prefix = vec![0; wire::RELAY_PREFIX + 4];
     assert!(wire::put_relay_prefix(&mut prefix, ip("10.0.0.9")));
     let framed = [&[0x07, 0, 3][..], &[1, 2, 3, 0, 0]].concat();
-    vec![
-        cands,
-        sample_control(),
-        payload(true),
-        payload(false),
-        prefix,
-        framed,
-    ]
+    vec![cands, payload(true), payload(false), prefix, framed]
 }
 
 /// Random and mutated inputs never panic, and whatever decodes re-encodes

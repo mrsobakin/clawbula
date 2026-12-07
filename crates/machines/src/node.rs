@@ -5,12 +5,10 @@
 //! requests ([`then`]) and direct handshake targets ([`round_direct`]), and
 //! never transmitting on unconfirmed responder sessions ([`session`]).
 
-use core::net::SocketAddr;
-
 use vstd::prelude::*;
 
 use crate::isolation::Level;
-use crate::path::{self, Candidates, Clock, Token};
+use crate::path::{self, Candidates, RouteTag, Token};
 use crate::tunnel::Scope;
 
 verus! {
@@ -45,7 +43,9 @@ pub fn replay(newest: Option<u64>, stamp: u64) -> (r: Option<bool>)
 pub enum Packet {
     /// Application IP packet; expects an answer (at minimum a keepalive).
     Data,
-    /// Explicit liveness probe; answered immediately with a test reply.
+    /// Explicit liveness probe; always answered with a test reply (a main-lane
+    /// packet with the route word's `P` bit set is answered too, rate
+    /// limited).
     TestRequest,
     /// Test reply or passive keepalive; does not expect an answer.
     TestReply,
@@ -69,7 +69,7 @@ pub enum Kind {
     Probe,
     ProbeReply,
     Punch,
-    /// Node-internal control packets (relay control, forwards, book sync).
+    /// Node-internal control packets (relay forwards, book sync).
     /// `data` is true if the packet expects a response.
     Other { data: bool },
 }
@@ -104,10 +104,11 @@ impl Kind {
 
     /// Returns whether the newest packet of this kind may roam the tunnel's
     /// remote address and advance the roam acknowledgement counter
-    /// ([`Receive::acked`]).
+    /// ([`Receive::acked`]): the main lane.
     ///
-    /// Probes, probe replies, and punch requests intentionally travel over
-    /// alternate paths, so they must not move the remote or mask earlier data.
+    /// Probes, probe replies, and punch requests (the side lane) intentionally
+    /// travel over alternate paths, so they must not move the remote or mask
+    /// earlier data; they also carry no acknowledgement (ack 0).
     pub fn roams(self) -> (r: bool)
         ensures
             r == !exploring(self),
@@ -118,8 +119,7 @@ impl Kind {
 
 /// Metadata for an in-flight probe matched by a probe reply (`PeerPath::sent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Probed<A> {
-    pub to: A,
+pub struct Probed {
     /// True if this reply resolves an active remote challenge (either the
     /// challenge's own probe or another probe sent to the challenged remote
     /// after the challenge started).
@@ -139,19 +139,21 @@ pub struct Probed<A> {
 ///   message ([`receive`]); otherwise switching to a new session while data is
 ///   unanswered would leave the dead-peer timer armed and trigger a redundant
 ///   handshake.
-/// - A direct probe reply resolving an active remote challenge proves the
-///   remote is reachable again; otherwise data lost before recovery would stay
-///   unanswered and trigger repeated challenges.
-pub fn answers<A>(from: Option<A>, acked: bool, probed: Option<Probed<A>>) -> (r: bool)
+/// - A probe reply resolving an active remote challenge proves the remote
+///   (direct or relayed) is reachable again: its token is secret, so the peer
+///   received our probe over the challenged path, whatever path the reply
+///   took back. Otherwise data lost before recovery would stay unanswered and
+///   trigger repeated challenges.
+pub fn answers(acked: bool, probed: Option<Probed>) -> (r: bool)
     ensures
-        r == (acked || (from is Some && probed is Some && probed.unwrap().challenge)),
+        r == (acked || (probed is Some && probed.unwrap().challenge)),
 {
     if acked {
         return true;
     }
-    match (from, probed) {
-        (Some(_), Some(p)) => p.challenge,
-        _ => false,
+    match probed {
+        Some(p) => p.challenge,
+        None => false,
     }
 }
 
@@ -193,20 +195,20 @@ pub fn app<S, A>(sending: Option<S>, attempt: Option<A>) -> (r: App<S, A>)
 }
 
 /// Parsed session packet body relevant to [`then`]: `T` is a probe token,
-/// `C` punch candidates.
+/// `C` punch candidates; probes carry their size.
 #[derive(Debug)]
 pub enum Body<T, C> {
     Session(Packet),
-    Probe(T),
-    ProbeReply(T),
+    Probe(T, u16),
+    ProbeReply(T, u16),
     Punch(C),
 }
 
 /// A path event [`then`] forwards (see [`path::Event`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Forward<A, T, C> {
-    Probe { from: Option<A>, token: T },
-    Reply { from: Option<A>, token: T },
+    Probe { from: A, token: T, size: u16 },
+    Reply { from: A, token: T, size: u16 },
     Punch { cands: C },
 }
 
@@ -218,28 +220,24 @@ pub struct Then<A, T, C> {
 }
 
 /// Determines the follow-up action for a received session packet after
-/// [`receive`]: replies to test requests, and forwards probes, probe replies,
-/// and (at `Level::Direct`) punch requests to the path machine.
-pub fn then<A, T, C>(
-    body: Body<T, C>,
-    from: Option<A>,
-    level: Level,
-    move_heard: bool,
-    lighthouse: bool,
-) -> (r: Then<A, T, C>)
+/// [`receive`]: answers test requests and main-lane packets that poll (the
+/// route word's `P` bit: the caller rate limits these answers), and forwards
+/// probes, probe replies, and (at `Level::Direct`) punch requests to the path
+/// machine.
+pub fn then<A, T, C>(body: Body<T, C>, from: A, level: Level, poll: bool) -> (r: Then<A, T, C>)
     ensures
         r.answer is Some ==> r.path is None,
         match body {
-            Body::Session(p) => r.path is None && r.answer == if p is TestRequest {
-                Some(test_reply_spec(move_heard, lighthouse))
+            Body::Session(p) => r.path is None && r.answer == if p is TestRequest || poll {
+                Some(Packet::TestReply)
             } else {
                 None
             },
-            Body::Probe(token) => r.answer is None && r.path == Some(
-                Forward::<A, T, C>::Probe { from, token },
+            Body::Probe(token, size) => r.answer is None && r.path == Some(
+                Forward::<A, T, C>::Probe { from, token, size },
             ),
-            Body::ProbeReply(token) => r.answer is None && r.path == Some(
-                Forward::<A, T, C>::Reply { from, token },
+            Body::ProbeReply(token, size) => r.answer is None && r.path == Some(
+                Forward::<A, T, C>::Reply { from, token, size },
             ),
             // Punch requests carry addresses: only at `Level::Direct`.
             Body::Punch(cands) => r.answer is None && r.path == if level is Direct {
@@ -251,14 +249,21 @@ pub fn then<A, T, C>(
 {
     match body {
         Body::Session(p) => Then {
-            answer: match p {
-                Packet::TestRequest => Some(test_reply(move_heard, lighthouse)),
-                _ => None,
+            answer: if matches!(p, Packet::TestRequest) || poll {
+                Some(Packet::TestReply)
+            } else {
+                None
             },
             path: None,
         },
-        Body::Probe(token) => Then { answer: None, path: Some(Forward::Probe { from, token }) },
-        Body::ProbeReply(token) => Then { answer: None, path: Some(Forward::Reply { from, token }) },
+        Body::Probe(token, size) => Then {
+            answer: None,
+            path: Some(Forward::Probe { from, token, size }),
+        },
+        Body::ProbeReply(token, size) => Then {
+            answer: None,
+            path: Some(Forward::Reply { from, token, size }),
+        },
         Body::Punch(cands) => Then {
             answer: None,
             path: if crate::isolation::shares_candidates(level) {
@@ -335,44 +340,22 @@ pub fn session<S>(primary: Option<S>, event: S, peer_has: bool) -> (r: Option<S>
 
 /// Selects the packet type for a keepalive.
 ///
-/// Normally sends `TestReply` (expects no answer). While our last path move
-/// has not yet been echoed (`!move_heard`), sends `TestRequest` instead so an
-/// unanswered move arms the dead-peer timer even without application traffic.
-pub fn keepalive(move_heard: bool) -> (r: Packet)
+/// Normally sends `TestReply` (expects no answer). While our route word polls
+/// (`P`: a retarget unacknowledged, a challenge, or a reflection to verify),
+/// sends `TestRequest` instead so the poll arms the dead-peer timer even
+/// without application traffic.
+pub fn keepalive(poll: bool) -> (r: Packet)
     ensures
-        r == if move_heard {
-            Packet::TestReply
-        } else {
+        r == if poll {
             Packet::TestRequest
+        } else {
+            Packet::TestReply
         },
 {
-    if move_heard {
-        Packet::TestReply
-    } else {
+    if poll {
         Packet::TestRequest
-    }
-}
-
-pub open spec fn test_reply_spec(move_heard: bool, lighthouse: bool) -> Packet {
-    if lighthouse || move_heard {
-        Packet::TestReply
     } else {
-        Packet::TestRequest
-    }
-}
-
-/// Selects the response to a `TestRequest`.
-///
-/// Lighthouses always send `TestReply` (which reports the observed address).
-/// Regular peers use [`keepalive`] so an unechoed move still requests an answer.
-pub fn test_reply(move_heard: bool, lighthouse: bool) -> (r: Packet)
-    ensures
-        r == test_reply_spec(move_heard, lighthouse),
-{
-    if lighthouse {
         Packet::TestReply
-    } else {
-        keepalive(move_heard)
     }
 }
 
@@ -431,11 +414,11 @@ pub fn round_direct<A>(level: Level, scope: Scope, sending: bool, remote: Option
 
 } // verus!
 
-impl Forward<SocketAddr, Token, Candidates> {
+impl Forward<path::Remote, Token, Candidates> {
     pub fn event(self) -> path::Event {
         match self {
-            Forward::Probe { from, token } => path::Event::Probe { from, token },
-            Forward::Reply { from, token } => path::Event::Reply { from, token },
+            Forward::Probe { from, token, size } => path::Event::Probe { from, token, size },
+            Forward::Reply { from, token, size } => path::Event::Reply { from, token, size },
             Forward::Punch { cands } => path::Event::PunchRequest { cands },
         }
     }
@@ -444,24 +427,27 @@ impl Forward<SocketAddr, Token, Candidates> {
 /// Storage and side-effect hooks required by [`receive`].
 pub trait Receive {
     type Addr: Copy + PartialEq;
-    /// Records receipt of a non-replayed data packet (clears quiet-peer grace).
+    /// Records receipt of the newest data packet on its session (clears
+    /// quiet-peer grace).
     fn peer_data(&mut self);
     /// Updates and returns whether this packet is the newest roaming packet on
     /// its session (also tracked as the counter our outgoing packets acknowledge).
     fn roam_newest(&mut self) -> bool;
     /// Returns whether the path machine needs to process this packet (top
     /// session or newer, passing `Gates::rx_needed`).
-    fn rx_needed(&mut self, from: Option<Self::Addr>, roams: bool, clock: Clock) -> bool;
-    fn path_rx(&mut self, from: Option<Self::Addr>, clock: Clock);
+    fn rx_needed(&mut self, from: Self::Addr, roams: bool, tag: RouteTag, first_ack: bool) -> bool;
+    fn path_rx(&mut self, from: Self::Addr, tag: RouteTag, first_ack: bool);
     /// Returns whether the packet's piggybacked acknowledgement covers a
-    /// roaming packet sent on this session since our data went unanswered.
-    fn acked(&mut self) -> bool;
-    /// Records the peer's echoed move counter (`keepalive` stays a
-    /// `TestRequest` until the peer echoes our latest move).
-    fn echoed(&mut self, echo: u16);
-    /// Looks up the in-flight probe matching a direct probe reply's token
+    /// roaming packet sent on this session since our data went unanswered,
+    /// from a peer not behind our epoch (`tag`).
+    fn acked(&mut self, tag: RouteTag) -> bool;
+    /// Returns whether the packet's acknowledgement is the first past the
+    /// session's move mark (it acknowledges a packet sent after our last
+    /// retarget).
+    fn first_ack(&mut self) -> bool;
+    /// Looks up the in-flight probe matching a probe reply's token
     /// (`PeerPath::sent`).
-    fn probed(&mut self) -> Option<Probed<Self::Addr>>;
+    fn probed(&mut self) -> Option<Probed>;
     /// Updates peer liveness timers with whether this packet is `data` and
     /// whether it `answer`s our outstanding data.
     fn received(&mut self, data: bool, answer: bool);
@@ -474,36 +460,31 @@ pub trait Receive {
 /// Handles common per-packet bookkeeping for an authenticated session packet
 /// before type-specific dispatch:
 ///
-/// 1. Records peer data arrival and roam-counter freshness.
-/// 2. Updates echo state and peer liveness timers before any path move, so
-///    the path machine sees up-to-date unanswered-data state.
-/// 3. Feeds roaming updates to the path machine if required by gates.
+/// 1. Records roam-counter freshness and the arrival of the newest data
+///    packet (which clears quiet-peer grace; data kinds always roam).
+/// 2. Updates peer liveness timers before any path move, so the path machine
+///    sees up-to-date unanswered-data state.
+/// 3. Feeds roaming updates (with the route word and whether the packet is
+///    the first to acknowledge our last retarget) to the path machine if
+///    required by gates.
 /// 4. Notifies the tunnel machine if this is the session's first packet.
-///
-/// `newest` is true when no higher-counter packet on the session has arrived.
-pub fn receive<R: Receive>(
-    r: &mut R,
-    kind: Kind,
-    from: Option<R::Addr>,
-    clock: Clock,
-    newest: bool,
-) {
+pub fn receive<R: Receive>(r: &mut R, kind: Kind, from: R::Addr, tag: RouteTag) {
     let data = kind.is_data();
-    if data && newest {
+    let roams = kind.roams() && r.roam_newest();
+    if data && roams {
         r.peer_data();
     }
-    let roams = kind.roams() && r.roam_newest();
     let first = r.take_first_rx();
-    let acked = first || r.acked();
-    r.echoed(clock.echo);
-    // Relayed probe replies cannot satisfy a direct probe challenge.
-    let probed = match from {
-        Some(_) if kind == Kind::ProbeReply => r.probed(),
-        _ => None,
+    let acked = first || r.acked(tag);
+    let first_ack = roams && r.first_ack();
+    let probed = if kind == Kind::ProbeReply {
+        r.probed()
+    } else {
+        None
     };
-    r.received(data, answers(from, acked, probed));
-    if r.rx_needed(from, roams, clock) {
-        r.path_rx(from, clock);
+    r.received(data, answers(acked, probed));
+    if r.rx_needed(from, roams, tag, first_ack) {
+        r.path_rx(from, tag, first_ack);
     }
     if first {
         r.first_rx();
@@ -554,51 +535,69 @@ mod tests {
     }
 
     #[test]
-    fn an_unheard_move_asks_for_answers() {
-        assert_eq!(keepalive(true), Packet::TestReply);
-        assert_eq!(keepalive(false), Packet::TestRequest);
-        assert_eq!(test_reply(false, false), Packet::TestRequest);
-        assert_eq!(test_reply(false, true), Packet::TestReply, "a lighthouse's");
+    fn a_poll_asks_for_answers() {
+        assert_eq!(keepalive(false), Packet::TestReply);
+        assert_eq!(keepalive(true), Packet::TestRequest);
         assert!(Packet::TestRequest.wants_answer() && !Packet::TestReply.wants_answer());
+        let answer = |body: Body<u8, ()>, poll| then(body, 1u8, Level::Direct, poll).answer;
+        assert_eq!(
+            answer(Body::Session(Packet::TestRequest), false),
+            Some(Packet::TestReply)
+        );
+        assert_eq!(
+            answer(Body::Session(Packet::Data), true),
+            Some(Packet::TestReply),
+            "a poll"
+        );
+        assert_eq!(answer(Body::Session(Packet::Data), false), None);
+        assert_eq!(answer(Body::Session(Packet::TestReply), false), None);
+        assert_eq!(
+            answer(Body::Probe(7, 64), true),
+            None,
+            "side lane: the path answers"
+        );
     }
 
     #[test]
     fn acknowledged_or_the_challenge() {
-        let probe = |challenge| Some(Probed { to: 2u8, challenge });
-        for from in [None, Some(1), Some(2)] {
-            assert!(answers(from, true, None), "acknowledged, from {from:?}");
-            assert!(!answers(from, false, None), "unacknowledged, from {from:?}");
-            assert!(!answers(from, false, probe(false)), "another probe's reply");
-        }
+        let probe = |challenge| Some(Probed { challenge });
+        assert!(answers(true, None), "acknowledged");
+        assert!(answers(true, probe(false)), "acknowledged");
+        assert!(!answers(false, None), "unacknowledged");
+        assert!(!answers(false, probe(false)), "another probe's reply");
         assert!(
-            answers(Some(1), false, probe(true)),
-            "the challenge's, from elsewhere"
+            answers(false, probe(true)),
+            "the challenge's, over any path"
         );
-        assert!(answers(Some(2), false, probe(true)));
-        assert!(!answers(None, false, probe(true)), "relayed");
     }
 
     struct Answered {
-        probed: Option<Probed<u8>>,
+        probed: Option<Probed>,
         acked: bool,
         answer: Option<bool>,
+        newest: bool,
+        peer_data: bool,
     }
 
     impl Receive for Answered {
         type Addr = u8;
-        fn peer_data(&mut self) {}
+        fn peer_data(&mut self) {
+            self.peer_data = true;
+        }
         fn roam_newest(&mut self) -> bool {
+            self.newest
+        }
+        fn rx_needed(&mut self, _: u8, _: bool, _: RouteTag, _: bool) -> bool {
             false
         }
-        fn rx_needed(&mut self, _from: Option<u8>, _roams: bool, _clock: Clock) -> bool {
-            false
-        }
-        fn path_rx(&mut self, _from: Option<u8>, _clock: Clock) {}
-        fn acked(&mut self) -> bool {
+        fn path_rx(&mut self, _: u8, _: RouteTag, _: bool) {}
+        fn acked(&mut self, _: RouteTag) -> bool {
             self.acked
         }
-        fn echoed(&mut self, _echo: u16) {}
-        fn probed(&mut self) -> Option<Probed<u8>> {
+        fn first_ack(&mut self) -> bool {
+            false
+        }
+        fn probed(&mut self) -> Option<Probed> {
             self.probed
         }
         fn received(&mut self, _data: bool, answer: bool) {
@@ -614,19 +613,42 @@ mod tests {
     fn a_reply_answers_by_its_probe() {
         let answer = |from, acked| {
             let mut r = Answered {
-                probed: Some(Probed {
-                    to: 2,
-                    challenge: true,
-                }),
+                probed: Some(Probed { challenge: true }),
                 acked,
                 answer: None,
+                newest: false,
+                peer_data: false,
             };
-            receive(&mut r, Kind::ProbeReply, from, Clock::default(), true);
+            receive(&mut r, Kind::ProbeReply, from, RouteTag::default());
             r.answer.unwrap()
         };
-        assert!(answer(Some(3), false));
-        assert!(!answer(None, false), "through the relay");
-        assert!(answer(None, true));
+        assert!(answer(3, false));
+        assert!(answer(2, false), "through any path");
+        assert!(answer(3, true));
+    }
+
+    /// Only the newest data packet on its session clears quiet grace: not
+    /// a reordered one, a test reply, or a probe.
+    #[test]
+    fn the_newest_data_packet_clears_quiet_grace() {
+        let cleared = |kind, newest| {
+            let mut r = Answered {
+                probed: None,
+                acked: false,
+                answer: None,
+                newest,
+                peer_data: false,
+            };
+            receive(&mut r, kind, 1, RouteTag::default());
+            r.peer_data
+        };
+        let data = Kind::Other { data: true };
+        assert!(cleared(data, true));
+        assert!(cleared(Kind::Session(Packet::Data), true));
+        assert!(!cleared(data, false), "reordered");
+        assert!(!cleared(Kind::Session(Packet::TestReply), true), "not data");
+        assert!(!cleared(Kind::Other { data: false }, true), "not data");
+        assert!(!cleared(Kind::Probe, true), "a probe never roams");
     }
 
     #[test]

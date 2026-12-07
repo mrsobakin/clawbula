@@ -11,16 +11,19 @@
 //!
 //! On ingress the address names the destination; the relay overwrites it with
 //! the authenticated sender address from the incoming session and re-encrypts
-//! in place for the destination hop, keeping no per-pair state.
+//! in place for the destination hop, keeping no per-pair state. A relay
+//! forwards or drops; it sends nothing back and makes no tunnels of its own.
+//! Which relay carries a tunnel is the path machine's choice: every relay is
+//! a path ([`Remote::Relay`](super::path::Remote::Relay)), probed and failed
+//! over to like a direct one.
 //!
-//! Forwarding rules ([`forward`], [`accept`], [`notice`], [`pick`]) are pure
-//! functions verified in [`clawbula_machines::relay`]; this module supplies
-//! the node's view (settings, PKI, sessions) as their arguments.
+//! Forwarding rules ([`forward`], [`accept`]) are pure functions verified in
+//! [`clawbula_machines::relay`]; this module supplies the node's view
+//! (settings, PKI, sessions) as their arguments.
 //! [`super::HEADROOM`] and [`super::TAILROOM`]
 //! reserve space for the fixed-size hop header, prefix, and tag so every hop
 //! operates in place.
 
-use std::cell::RefCell;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,24 +31,20 @@ use std::time::Duration;
 use arc_swap::Guard;
 
 use super::hostmap::HostMap;
-use super::path::Snapshot;
-use super::send::Msg;
-use super::session::{RelaySnapshot, Session};
+use super::path::{Remote, Snapshot};
+use super::session::Session;
 use super::worker::{GenCache, HostCache};
 use super::{Control, Node, Transmit, inc};
-use crate::codec::{decode_relay_control, encode_relay_control};
 use crate::crypto::TAG_LEN;
 use crate::obfs::FRESH_FLOW_AFTER;
 use crate::time::{Instant, Now};
-use crate::wire::{self, HEADER_LEN, Inner};
+use crate::wire::{self, HEADER_LEN};
 
-/// Backoff duration after a relay reports a destination unreachable.
-pub const HOLD: Duration = Duration::from_secs(5);
-pub const NOTICE_GAP: Duration = Duration::from_millis(250);
+/// Handshakes to our own relays started per second at most.
 pub const CONNECTS_PER_SEC: usize = 4;
 pub const MAX_CONNECT_QUEUE: usize = 64;
 
-pub use clawbula_machines::relay::{Reach, Why, accept, forward, notice, pick};
+pub use clawbula_machines::relay::{Reach, Why, accept, forward};
 
 pub type Forward = clawbula_machines::relay::Forward<IpAddr>;
 
@@ -86,18 +85,15 @@ impl<'a> Via<'a> {
         }
     }
 
-    /// Returns true if a direct packet, or a relayed packet from an accepted
-    /// relay whose stamp matches `peer_addrs`.
+    /// Returns true if a direct packet, or a relayed packet whose stamp
+    /// matches `peer_addrs` from a trusted relay: one of ours (`own`), or
+    /// the peer's path (`path`: the relay is its remote or the last source
+    /// acted on).
     #[inline]
-    pub fn accepts(&self, peer_addrs: &[IpAddr], peer_relays: &[IpAddr]) -> bool {
+    pub fn accepts(&self, peer_addrs: &[IpAddr], path: impl FnOnce(&Relayed<'_>) -> bool) -> bool {
         match self.relay {
             None => true,
-            Some(r) => accept(
-                r.own,
-                r.hop.vpn_addrs.iter().any(|a| peer_relays.contains(a)),
-                r.stamp,
-                peer_addrs,
-            ),
+            Some(r) => accept(r.own, !r.own && path(&r), r.stamp, peer_addrs),
         }
     }
 }
@@ -183,37 +179,10 @@ fn hop(s: &Session, now: Instant) -> Option<Hop> {
     snap.hop(now).is_some().then_some(snap)
 }
 
-/// Returns the hop for the first relay in `ours` not held back at `now` for
-/// which `hop` returns `Some`. Because [`pick`] stops on the first `usable`
-/// relay, `found` holds the picked relay's hop without a second lookup.
-#[inline]
-pub(crate) fn pick_hop(
-    ours: &RelaySnapshot,
-    now: Instant,
-    hop: impl FnMut(IpAddr) -> Option<Hop>,
-) -> Option<Hop> {
-    // `pick` requires `Fn`, while `hop` may update a worker cache.
-    let hop = RefCell::new(hop);
-    let found = RefCell::new(None);
-    pick(
-        ours.relays(),
-        |r| ours.held_until(r).map(Instant::as_nanos),
-        now.as_nanos(),
-        |r| {
-            let h = (hop.borrow_mut())(r);
-            let usable = h.is_some();
-            *found.borrow_mut() = h;
-            usable
-        },
-    )
-    .and_then(|_| found.into_inner())
-}
-
 #[inline]
 fn reach(dest: Option<&Snapshot>, now: Instant) -> Reach {
     match dest {
         Some(d) if d.hop(now).is_some() => Reach::Direct,
-        Some(d) if d.sending(now).is_some() => Reach::NoPath,
         _ => Reach::Missing,
     }
 }
@@ -246,7 +215,7 @@ impl Node {
             );
             return None;
         }
-        let c = match via_hi.cs.next_message_counter() {
+        let c = match via_hi.next_counter(via.generation()) {
             Ok(c) => c,
             Err(c) => {
                 self.drop_exhausted(
@@ -277,12 +246,13 @@ impl Node {
             via_hi.remote_index,
             c,
             via_hi.ack(),
-            via.clock(),
+            via.tag(),
             buf,
             head - HEADER_LEN + inner_len,
         ) {
             Ok(n) => {
                 via_hi.traffic.on_tx(n);
+                via_hi.timers.on_tx_size(now.mono, n);
                 Some((n, fresh))
             }
             Err(e) => {
@@ -304,7 +274,7 @@ impl Node {
         inner_len: usize,
         out: &mut dyn Transmit,
     ) -> bool {
-        let dst = via.remote();
+        let dst = via.direct();
         let epoch = dst.map(|_| out.epoch());
         let Some((n, fresh)) =
             self.prepare_send_via(now, via, via_hi, other, buf, inner_len, epoch)
@@ -343,14 +313,20 @@ impl Node {
         self.send_via_in_place(now, via, via_hi, other, &mut buf, inner.len(), out);
     }
 
+    /// The hop to `relay` if we hold a direct session with it at `now`.
     pub(crate) fn relay_hop(&self, relay: IpAddr, now: Instant) -> Option<Hop> {
         let s = self.hostmap.by_vpn_addr(relay)?;
         hop(&s, now)
     }
 
-    /// Returns the first non-held relay hop currently usable for `hi`'s peer.
-    pub(crate) fn find_relay(&self, hi: &Session, now: Instant) -> Option<Hop> {
-        pick_hop(&hi.relay_state.load(), now, |r| self.relay_hop(r, now))
+    /// A relay with a usable hop for `hi`'s peer: the remote if it is one,
+    /// else the first of [`Node::relays_for`].
+    pub(crate) fn some_relay(&self, hi: &Session, snap: &Snapshot, now: Instant) -> Option<IpAddr> {
+        snap.remote()
+            .relay()
+            .into_iter()
+            .chain(self.relays_for(&hi.vpn_addrs))
+            .find(|&r| self.relay_hop(r, now).is_some())
     }
 
     /// Handles a decrypted `RelayForward` on `hi`: returns `Some((sender, start, len))`
@@ -401,7 +377,7 @@ impl Node {
                 sender: hi.vpn_addrs[0],
                 stamp,
                 dest: addr,
-                direct: dest.as_ref().is_some_and(|d| d.remote().is_some()),
+                direct: dest.as_ref().is_some_and(|d| d.direct().is_some()),
             });
         }
         match decision {
@@ -415,40 +391,31 @@ impl Node {
             }
             Forward::Drop(why) => {
                 inc(&self.stats.relay_drops);
-                crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "dropping relay packets", peer = %hi.peer(), to = %addr, why = why.as_str());
-            }
-            Forward::Unreachable { connect } => {
-                inc(&self.stats.relay_drops);
-                crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "dropping relay packets: no direct session with the destination", peer = %hi.peer(), to = %addr);
-                if connect {
-                    self.queue_relay_connect(now, addr);
-                }
-                let noticed = hi.relay.notice_due(now.mono, NOTICE_GAP);
                 #[cfg(test)]
-                crate::wiretap::relay(crate::wiretap::RelayObs::Unforwardable {
-                    sender: hi.vpn_addrs[0],
-                    noticed,
-                });
-                if notice(&decision, noticed) {
-                    self.send_unreachable(now, hi, addr, out);
+                if why == Why::Unreachable {
+                    crate::wiretap::relay(crate::wiretap::RelayObs::Unforwardable {
+                        sender: hi.vpn_addrs[0],
+                    });
                 }
+                crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "dropping relay packets", peer = %hi.peer(), to = %addr, why = why.as_str());
             }
         }
         None
     }
 
-    #[cold]
-    fn send_unreachable(&self, now: Now, hi: &Session, dest: IpAddr, out: &mut dyn Transmit) {
-        let payload = encode_relay_control(dest);
-        let msg = Msg::new(Inner::RelayControl, &payload);
-        let mut buf = vec![0u8; msg.buf_len()];
-        self.send_to(now, hi, &hi.path.load(), None, msg, &mut buf, out);
-        inc(&self.stats.relay_notices);
+    /// The path a packet arriving along `via` took: its direct source, or
+    /// the relay that carried it.
+    pub(crate) fn via_remote(&self, via: Via<'_>) -> Remote {
+        match via.relay {
+            None => Remote::Direct(via.addr),
+            Some(r) => Remote::Relay(self.relay_id(r.hop)),
+        }
     }
 
     /// Canonical relay identifier for `hop`: the configured lighthouse address
-    /// in `hop.vpn_addrs` if any, else `hop.vpn_addrs[0]`. Prevents dual-stack
-    /// lighthouses from appearing under two addresses in `RelayState`.
+    /// in `hop.vpn_addrs` if any, else `hop.vpn_addrs[0]`. Names a relay path
+    /// ([`Remote::Relay`]) the same whichever of a dual-stack lighthouse's
+    /// addresses carried a packet.
     pub(crate) fn relay_id(&self, hop: &Session) -> IpAddr {
         let relays = &self.settings.relays;
         hop.vpn_addrs
@@ -458,42 +425,8 @@ impl Node {
             .unwrap_or(hop.vpn_addrs[0])
     }
 
-    /// Handles a relay unreachable notice from `hi`: if `hi` is one of the
-    /// relays used for the destination peer, holds it back for [`HOLD`] and
-    /// notifies that peer's path machine.
-    pub(crate) fn handle_control_msg(
-        &self,
-        ctl: &mut Control,
-        now: Now,
-        hi: &Arc<Session>,
-        payload: &[u8],
-        out: &mut dyn Transmit,
-    ) {
-        let Some(dest) = decode_relay_control(payload) else {
-            tracing::debug!(peer = %hi.peer(), len = payload.len(), "dropping a relay control message that names no address");
-            return;
-        };
-        let relay = self.relay_id(hi);
-        #[cfg(test)]
-        crate::wiretap::relay(crate::wiretap::RelayObs::NoticeHeard { relay, dest });
-        let Some(peer) = self.hostmap.by_vpn_addr(dest) else {
-            return;
-        };
-        if !peer.relay_state.hold(relay, now.mono + HOLD) {
-            return;
-        }
-        tracing::debug!(%relay, peer = %peer.peer(), "the relay cannot reach the peer now; holding it back");
-        self.path_event(
-            Some(&mut *ctl),
-            now,
-            &peer,
-            out,
-            super::path::Event::RelayDown,
-        );
-    }
-
-    /// Queues a rate-limited handshake to `host` on the timer thread (either a
-    /// missing relay destination or a missing relay hop).
+    /// Queues a rate-limited handshake to our relay `host` on the timer
+    /// thread (a relay path without a hop).
     pub(crate) fn queue_relay_connect(&self, now: Now, host: IpAddr) {
         let mut q = self.relay_connect_queue.lock();
         if q.len() >= MAX_CONNECT_QUEUE || q.contains(&host) {
@@ -550,15 +483,10 @@ impl Node {
         v
     }
 
-    /// Refreshes `hi`'s advertised relays; if `connect` is true, queues
-    /// handshakes to any relay without an active session.
-    pub(crate) fn relay_refresh(&self, now: Now, hi: &Session, connect: bool) {
-        hi.relay_state
-            .set_advertised(&self.relays_for(&hi.vpn_addrs));
-        if !connect {
-            return;
-        }
-        for r in hi.relay_state.relay_addrs() {
+    /// Queues handshakes to every relay of `hi`'s peer without an active
+    /// session, so each relay path has a hop.
+    pub(crate) fn relay_refresh(&self, now: Now, hi: &Session) {
+        for r in self.relays_for(&hi.vpn_addrs) {
             if self
                 .hostmap
                 .by_vpn_addr(r)
@@ -614,11 +542,7 @@ mod tests {
         }
         assert_eq!(
             fwd(true, Reach::Missing, true, &[a], b),
-            Forward::Unreachable { connect: true }
-        );
-        assert_eq!(
-            fwd(true, Reach::NoPath, true, &[a], b),
-            Forward::Unreachable { connect: false }
+            Forward::Drop(Why::Unreachable)
         );
         assert_eq!(
             fwd(true, direct, false, &[a], b),
@@ -633,14 +557,5 @@ mod tests {
         assert!(accept(false, true, a, &[a]));
         assert!(!accept(false, false, a, &[a]), "not our relay");
         assert!(!accept(true, false, x, &[a]), "stamped as someone else");
-        let (r1, r2) = (ip("10.0.0.50"), ip("10.0.0.51"));
-        let t = Instant::now();
-        let held = |r: IpAddr| (r == r1).then_some((t + HOLD).as_nanos());
-        assert_eq!(pick(&[r1, r2], held, t.as_nanos(), |_| true), Some(1));
-        assert_eq!(
-            pick(&[r1, r2], held, (t + HOLD).as_nanos(), |_| true),
-            Some(0)
-        );
-        assert_eq!(pick(&[r1, r2], held, t.as_nanos(), |r| r == r1), None);
     }
 }

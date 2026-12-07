@@ -6,19 +6,21 @@
 //!   `p2`, dispatched the same way via the first 4 bytes):
 //!
 //!   ```text
-//!   0      4         9     12      16                 len-16      len
-//!   | idx  | counter | ack | clock | AES-256-GCM ciphertext | tag (16) |
+//!   0      4         9     14      16                 len-16      len
+//!   | idx  | counter | ack | route | AES-256-GCM ciphertext | tag (16) |
 //!   ```
 //!
-//!   - `counter` (40 bits): AEAD nonce.
-//!   - `ack` (24 bits): low 24 bits of `newest_roaming_counter + 1` accepted
-//!     from the peer on this session (`0` if none), used by
-//!     `clawbula_machines::node::answers` to confirm delivery.
-//!   - `clock` ([`Clock`]): 15-bit local path-move counter, 1-bit flag
-//!     indicating whether the last move followed a peer move, and 15-bit echo
-//!     of the peer's move counter.
+//!   - `counter` (40 bits): AEAD nonce, at most [`COUNTER_MAX`].
+//!   - `ack` (40 bits): `newest_roaming_counter + 1` accepted from the peer
+//!     on this session (`0` if none). It never wraps (counters stop below
+//!     [`COUNTER_LIMIT`]), so "acknowledges counter `c`" is exactly
+//!     `ack > c`; path probes and replies carry `0`.
+//!   - `route` ([`RouteTag`]): the sender's 12-bit path decision epoch, `F`
+//!     (bit 12: the sender's last move followed us and is unacknowledged),
+//!     `P` (bit 13: please answer now, rate-limited by the receiver), and two
+//!     reserved bits (sent as zero, ignored).
 //!
-//!   `counter`, `ack`, and `clock` are XORed with header protection; the AEAD
+//!   `counter`, `ack`, and `route` are XORed with header protection; the AEAD
 //!   authenticates the unmasked header as AAD. The first plaintext byte is the
 //!   inner type ([`Inner`]). For session packets and message 2, `idx` is
 //!   always masked with the receiver's [`index_key`] so packets share no
@@ -56,14 +58,16 @@ use crate::crypto::TAG_LEN;
 use crate::crypto::hp::{Block, HP_MASK_LEN, HP_SAMPLE_LEN, HpKey};
 
 pub const INDEX_LEN: usize = 4;
-pub const HEADER_LEN: usize = INDEX_LEN + COUNTER_LEN + ACK_LEN + CLOCK_LEN;
+pub const HEADER_LEN: usize = INDEX_LEN + COUNTER_LEN + ACK_LEN + ROUTE_LEN;
 pub const COUNTER_LEN: usize = 5;
-pub const ACK_LEN: usize = 3;
-pub const CLOCK_LEN: usize = 4;
-/// First counter value that does not fit in the 40-bit wire field.
-pub const COUNTER_LIMIT: u64 = 1 << (8 * COUNTER_LEN);
-/// Bitmask for the 24-bit acknowledgement field ([`acks`]).
-pub const ACK_MASK: u32 = (1 << (8 * ACK_LEN)) - 1;
+pub const ACK_LEN: usize = 5;
+pub const ROUTE_LEN: usize = 2;
+/// First counter value refused (`2^40 - 1`): every counter is at most
+/// [`COUNTER_MAX`], so `counter + 1` (an acknowledgement) fits the 40-bit
+/// wire field too.
+pub const COUNTER_LIMIT: u64 = (1 << (8 * COUNTER_LEN)) - 1;
+pub const COUNTER_MAX: u64 = COUNTER_LIMIT - 1;
+const _: () = assert!(COUNTER_MAX + 1 < 1 << (8 * ACK_LEN));
 const _: () = assert!(HEADER_LEN - INDEX_LEN == HP_MASK_LEN);
 /// Minimum valid session packet length. Guaranteed to be at least
 /// `HEADER_LEN + HP_SAMPLE_LEN` so the header-protection sample always exists.
@@ -134,13 +138,17 @@ pub const MSG1_MIN: usize = HS_FLOOR;
 pub const MSG1_MAX: usize = 1100;
 pub const HS_MAX: usize = MSG1_MAX;
 const _: () = assert!(HS_MAX + RELAY_OVERHEAD + 40 + 8 <= 1280);
+/// A probe at [`RELAY_FULL`](crate::node::path::RELAY_FULL), the size a
+/// relay is proven at and fallen back to, fits the IPv6 minimum MTU after
+/// the relay hop, IPv6 and UDP headers.
+const _: () = assert!(crate::node::path::RELAY_FULL as usize + RELAY_OVERHEAD + 40 + 8 <= 1280);
 /// Shortest head, tail or certificate request: every reply then fits on the
 /// first try (see `handshake::machine`).
-pub const HS_FLOOR: usize = 933;
-/// Fixed bytes in a handshake payload: index (4), role (1), cert length (2),
-/// candidate count (1). Payload 1 adds an 8-byte timestamp
-/// ([`HS_STAMP_LEN`]) and `ek1`'s length ([`EK1_LEN_LEN`]).
-pub const HS_PAYLOAD_FIXED: usize = 4 + 1 + 2 + 1;
+pub const HS_FLOOR: usize = 935;
+/// Fixed bytes in a handshake payload: index (4), role (1), decision epoch
+/// (2), cert length (2), candidate count (1). Payload 1 adds an 8-byte
+/// timestamp ([`HS_STAMP_LEN`]) and `ek1`'s length ([`EK1_LEN_LEN`]).
+pub const HS_PAYLOAD_FIXED: usize = 4 + 1 + 2 + 2 + 1;
 pub const HS_STAMP_LEN: usize = 8;
 pub const EK1_LEN_LEN: usize = 2;
 /// The head without certificate, candidates, `ek1` and padding.
@@ -173,8 +181,8 @@ pub const X_MAX: usize = crate::crypto::noise::CTBOX_LEN - 56;
 pub const MAX_HANDSHAKE_CERT: usize = EK1_MAX - EK1_MIN;
 /// The largest candidate list body ([`MAX_CANDIDATES`](crate::node::path::MAX_CANDIDATES) IPv6 candidates).
 pub const MAX_CANDS_BODY: usize = crate::node::path::MAX_CANDIDATES * (1 + 16 + 2);
-const _: () = assert!(HEAD_BASE == 130 && TAIL_BASE == 20 && P1_BASE == 52 && P2_BASE == 1148);
-const _: () = assert!(EK1_MIN == 104 && EK1_MAX == 970 && X_MAX == 1048);
+const _: () = assert!(HEAD_BASE == 132 && TAIL_BASE == 20 && P1_BASE == 52 && P2_BASE == 1150);
+const _: () = assert!(EK1_MIN == 104 && EK1_MAX == 968 && X_MAX == 1048);
 const _: () = assert!(crate::cert::MAX_CERT_DER + MAX_CANDS_BODY <= MAX_HANDSHAKE_CERT);
 const _: () = assert!(P1_BASE + X_MIN >= INDEX_MASKED_MIN && P2_BASE - X_MAX >= INDEX_MASKED_MIN);
 
@@ -263,8 +271,6 @@ inner_types! {
     /// to a request include the observed source address (empty if relayed) so
     /// a lighthouse can report a node's reflexive address.
     TestReply = 0x02, "test_reply", true, false;
-    /// `0x03`: relay control message (unreachable notice from a relay).
-    RelayControl = 0x03, "relay_control", true, true;
     /// `0x04`: relay forward containing a 16-byte peer VPN address followed by
     /// a complete session packet.
     RelayForward = 0x04, "relay_forward", false, true;
@@ -340,43 +346,29 @@ pub fn frame_body(plaintext: &[u8]) -> Option<&[u8]> {
 
 // ---- session header ----------------------------------------------------
 
-pub use clawbula_machines::path::Clock;
-
-const FOLLOWS: u16 = !Clock::MOVES;
+pub use clawbula_machines::path::RouteTag;
 
 /// Writes an *unmasked* session header (the form authenticated as AEAD AAD)
 /// to the start of `buf`, returning `false` without writing if
 /// `buf.len() < HEADER_LEN`. Call [`protect`] after encryption. `counter` must
-/// be `< COUNTER_LIMIT`; `ack` is `newest_peer_counter + 1` (`0` for none) and
-/// is truncated to 24 bits.
+/// be at most [`COUNTER_MAX`] and `ack` (`newest_peer_counter + 1`, `0` for
+/// none) at most `COUNTER_MAX + 1`; both are written as 40 bits.
 #[inline]
 #[must_use]
-pub fn write_header(buf: &mut [u8], index: u32, counter: u64, ack: u64, clock: Clock) -> bool {
-    debug_assert!(counter < COUNTER_LIMIT);
+pub fn write_header(buf: &mut [u8], index: u32, counter: u64, ack: u64, tag: RouteTag) -> bool {
+    debug_assert!(counter <= COUNTER_MAX && ack <= COUNTER_LIMIT);
     let [i0, i1, i2, i3] = index.to_be_bytes();
     let [_, _, _, c0, c1, c2, c3, c4] = counter.to_be_bytes();
-    let [_, a0, a1, a2] = (ack as u32 & ACK_MASK).to_be_bytes();
-    let follows = if clock.follows { FOLLOWS } else { 0 };
-    let [m0, m1] = (clock.moves & Clock::MOVES | follows).to_be_bytes();
-    let [e0, e1] = (clock.echo & Clock::MOVES).to_be_bytes();
+    let [_, _, _, a0, a1, a2, a3, a4] = ack.to_be_bytes();
+    let [r0, r1] = tag.word().to_be_bytes();
     let h = [
-        i0, i1, i2, i3, c0, c1, c2, c3, c4, a0, a1, a2, m0, m1, e0, e1,
+        i0, i1, i2, i3, c0, c1, c2, c3, c4, a0, a1, a2, a3, a4, r0, r1,
     ];
     let Some(b) = buf.first_chunk_mut::<HEADER_LEN>() else {
         return false;
     };
     *b = h;
     true
-}
-
-const ACK_HALF: u32 = 1 << (8 * ACK_LEN - 1);
-
-/// Returns true if a 24-bit wire `ack` ([`write_header`]) acknowledges
-/// `counter` (using modular half-range comparison, assuming fewer than 2^23
-/// packets in flight).
-#[inline]
-pub fn acks(ack: u32, counter: u64) -> bool {
-    ack.wrapping_sub((counter as u32).wrapping_add(1)) & ACK_MASK < ACK_HALF
 }
 
 /// Derives a node's index-masking key from its static public key. Senders
@@ -491,7 +483,7 @@ fn sample(buf: &[u8]) -> Option<&[u8; HP_SAMPLE_LEN]> {
 }
 
 /// Applies header protection to an encrypted session packet by XORing
-/// `counter`, `ack`, and `clock` with the mask derived from `buf[16..32]`.
+/// `counter`, `ack`, and `route` with the mask derived from `buf[16..32]`.
 /// Returns `false` without writing if `buf.len() < HEADER_LEN + HP_SAMPLE_LEN`.
 #[inline]
 #[must_use]
@@ -509,8 +501,8 @@ pub fn protect(hp: &HpKey, buf: &mut [u8]) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub counter: u64,
-    pub ack: u32,
-    pub clock: Clock,
+    pub ack: u64,
+    pub tag: RouteTag,
 }
 
 /// Removes header protection in place and decodes the session header, or
@@ -520,16 +512,11 @@ pub fn unprotect(hp: &HpKey, buf: &mut [u8]) -> Option<Header> {
     if !protect(hp, buf) {
         return None;
     }
-    let [_, _, _, _, c0, c1, c2, c3, c4, a0, a1, a2, m0, m1, e0, e1] = *buf.first_chunk()?;
-    let moves = u16::from_be_bytes([m0, m1]);
+    let [_, _, _, _, c0, c1, c2, c3, c4, a0, a1, a2, a3, a4, r0, r1] = *buf.first_chunk()?;
     Some(Header {
         counter: u64::from_be_bytes([0, 0, 0, c0, c1, c2, c3, c4]),
-        ack: u32::from_be_bytes([0, a0, a1, a2]),
-        clock: Clock {
-            moves: moves & Clock::MOVES,
-            echo: u16::from_be_bytes([e0, e1]) & Clock::MOVES,
-            follows: moves & FOLLOWS != 0,
-        },
+        ack: u64::from_be_bytes([0, 0, 0, a0, a1, a2, a3, a4]),
+        tag: RouteTag::of_word(u16::from_be_bytes([r0, r1])),
     })
 }
 
@@ -572,7 +559,7 @@ mod tests {
             };
             let mut b = clear.clone();
             check(
-                write_header(&mut b, 1, 2, 3, Clock::default()),
+                write_header(&mut b, 1, 2, 3, RouteTag::default()),
                 &b,
                 HEADER_LEN,
                 "header",
@@ -617,7 +604,7 @@ mod tests {
             let t = Inner::from_byte(b);
             match b {
                 0x40..=0x4f | 0x60..=0x6f => assert_eq!(t, Some(Inner::Ip)),
-                1..=0x0B => assert_eq!(t.and_then(Inner::byte), Some(b)),
+                1..=2 | 4..=0x0B => assert_eq!(t.and_then(Inner::byte), Some(b)),
                 _ => assert_eq!(t, None, "{b:#x} is reserved"),
             }
         }
@@ -636,38 +623,28 @@ mod tests {
     fn header_protection_roundtrip() {
         let hp = HpKey::new(&[3; 16]);
         let mut p = vec![0u8; MIN_SESSION_PACKET];
-        let clock = Clock {
-            moves: Clock::MOVES,
-            echo: 9,
-            follows: true,
+        let tag = RouteTag {
+            epoch: 0xabc,
+            followed: true,
+            poll: false,
         };
-        assert!(write_header(
-            &mut p,
-            0xdeadbeef,
-            77,
-            (1 << 24) + 0x0a0b0c,
-            clock
-        ));
+        assert!(write_header(&mut p, 0xdeadbeef, 77, COUNTER_LIMIT, tag));
         assert_eq!(&p[4..9], &[0, 0, 0, 0, 77], "the counter's 40 bits");
-        assert_eq!(
-            &p[9..12],
-            &[0x0a, 0x0b, 0x0c],
-            "the acknowledgement's low 24"
-        );
-        assert_eq!(&p[12..16], &[0xff, 0xff, 0, 9], "the flag above the moves");
+        assert_eq!(&p[9..14], &[0xff; 5], "the ack's 40");
+        assert_eq!(&p[14..16], &[0x1a, 0xbc], "F above the epoch");
         for (i, b) in p[HEADER_LEN..].iter_mut().enumerate() {
             *b = i as u8 * 7;
         }
         let clear = p.clone();
         assert!(protect(&hp, &mut p));
         assert_eq!(&p[..4], &clear[..4], "the index stays");
-        assert_ne!(&p[4..12], &clear[4..12]);
-        assert_ne!(&p[12..16], &clear[12..16]);
+        assert_ne!(&p[4..14], &clear[4..14]);
+        assert_ne!(&p[14..16], &clear[14..16]);
         assert_eq!(&p[16..], &clear[16..]);
         let h = Header {
             counter: 77,
-            ack: 0x0a0b0c,
-            clock,
+            ack: COUNTER_LIMIT,
+            tag,
         };
         assert_eq!(unprotect(&hp, &mut p), Some(h));
         assert_eq!(p, clear);
@@ -722,29 +699,32 @@ mod tests {
         }
     }
 
+    /// The reserved route bits are ignored on receipt, and every counter's
+    /// acknowledgement fits the field.
     #[test]
-    fn acknowledgements() {
-        let ack = |newest: u64| (newest + 1) as u32 & ACK_MASK;
-        assert!(acks(ack(5), 5) && acks(ack(9), 5));
-        assert!(!acks(ack(4), 5), "an older one");
-        assert!(!acks(0, 1), "none");
-        let far = 3 << 30;
-        assert!(acks(ack(far), far) && acks(ack(far + 100), far));
-        assert!(!acks(ack(far - 100), far));
-        assert!(acks(ack(far + (1 << 22)), far), "a quarter of the range on");
-        let edge = (1 << 32) - 1;
-        assert!(
-            acks(ack(edge), edge) && !acks(ack(edge - 1), edge),
-            "u32 edge"
-        );
+    fn route_words_and_acks() {
+        let hp = HpKey::new(&[3; 16]);
+        let mut p = vec![0u8; MIN_SESSION_PACKET];
+        assert!(write_header(
+            &mut p,
+            1,
+            COUNTER_MAX,
+            COUNTER_MAX + 1,
+            RouteTag::default()
+        ));
+        p[14] |= 0xc0;
+        assert!(protect(&hp, &mut p));
+        let h = unprotect(&hp, &mut p).unwrap();
+        assert_eq!((h.counter, h.ack), (COUNTER_MAX, COUNTER_MAX + 1));
+        assert_eq!(h.tag, RouteTag::default(), "reserved bits ignored");
     }
 
     #[test]
     fn sizes() {
         assert_eq!(HEADER_LEN, 16);
         assert_eq!(MIN_SESSION_PACKET, 33);
-        assert_eq!(HEAD_BASE, 130);
-        assert_eq!(P2_BASE - X_MAX, 100);
+        assert_eq!(HEAD_BASE, 132);
+        assert_eq!(P2_BASE - X_MAX, 102);
         assert_eq!(MSG1_MIN, HS_FLOOR);
         assert!(!is_msg1_len(MSG1_MIN - 1));
         assert!(is_msg1_len(MSG1_MIN) && is_msg1_len(MSG1_MAX));

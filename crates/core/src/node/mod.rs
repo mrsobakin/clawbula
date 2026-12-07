@@ -165,9 +165,6 @@ pub(crate) use {
     tunnel::UNCONFIRMED_TIMEOUT,
 };
 
-/// Maximum relays tracked per peer (advertised plus learned from handshakes).
-pub const MAX_RELAYS_PER_PEER: usize = 4;
-
 /// Required free bytes before a TUN packet handed to [`Worker::handle_tun`]:
 /// session header + relay hop header + type byte + 16-byte overlay address
 /// (16 + 16 + 1 + 16 = 49), rounded up to 8-byte alignment.
@@ -300,7 +297,6 @@ stats! {
     fw_drops_in,
     fw_drops_out,
     relay_forwarded,
-    relay_notices,
     relay_drops,
     punch_requests,
     /// Handshake message 1 packets that matched no accepted PSK.
@@ -411,8 +407,10 @@ pub struct HostSummary {
     pub remote_addrs: Vec<SocketAddr>,
     pub cert: Option<Arc<Certificate>>,
     pub message_counter: u64,
+    /// The direct remote, if the path is direct.
     pub current_remote: Option<SocketAddr>,
-    pub current_relays_to_me: Vec<IpAddr>,
+    /// The relay carrying the tunnel, if the path is relayed.
+    pub current_relay: Option<IpAddr>,
     pub current_relays_through_me: Vec<IpAddr>,
     pub psk_id: Option<PskId>,
 }
@@ -1007,7 +1005,7 @@ impl Node {
             .primaries()
             .iter()
             .filter(|h| self.carries_over(&c, &h.cs.peer_cert, now))
-            .map(|h| (h.vpn_addrs.clone(), h.remote()))
+            .map(|h| (h.vpn_addrs.clone(), h.remote().addr()))
             .collect();
     }
 
@@ -1024,8 +1022,8 @@ impl Node {
             remote_addrs: h.remotes.copy_addrs(),
             cert: Some(h.cs.peer_cert.certificate.clone()),
             message_counter: h.cs.message_counter(),
-            current_remote: h.remote(),
-            current_relays_to_me: h.relay_state.relay_addrs(),
+            current_remote: h.remote().addr(),
+            current_relay: h.remote().relay(),
             current_relays_through_me: h.relay.seen(crate::time::Instant::now()),
             psk_id: h.cs.psk_id,
         }

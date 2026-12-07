@@ -603,7 +603,7 @@ mod tests {
             cred(dh::generate_private().unwrap()),
             cred(dh::generate_private().unwrap()),
         );
-        let hello = (1, RolePreference::Either);
+        let hello = (1, RolePreference::Either, 0);
         let (_, head, _) = Initiator::new(
             &ic,
             ic.psks.primary(),

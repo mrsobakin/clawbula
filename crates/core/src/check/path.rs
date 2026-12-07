@@ -2,7 +2,6 @@
 //! evaluated by the harness in quiescent states using [`World`].
 
 use std::collections::{BTreeSet, VecDeque};
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::node::path::{Key, Remote, Token, Why};
@@ -41,11 +40,11 @@ pub struct Judge {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Violation {
-    /// Data was sent to a direct address that never answered a probe token and
-    /// was never seen as the source of a handshake or authenticated packet.
+    /// Data was sent to a path that never answered a probe token and was
+    /// never seen as the source of a handshake or authenticated packet.
     Unproven {
         side: usize,
-        to: SocketAddr,
+        to: Remote,
     },
     /// A remote change was not justified by observed facts.
     Potential {
@@ -78,11 +77,11 @@ impl Violation {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 struct Facts {
-    sent_tokens: BTreeSet<(Token, SocketAddr)>,
-    answered: BTreeSet<SocketAddr>,
-    handshakes: BTreeSet<SocketAddr>,
+    sent_tokens: BTreeSet<(Token, Remote)>,
+    answered: BTreeSet<Remote>,
+    handshakes: BTreeSet<Remote>,
     /// Sources of authenticated non-probe packets.
-    seen: BTreeSet<SocketAddr>,
+    seen: BTreeSet<Remote>,
     /// True while a challenge is running and the path has delivered both ways since it started.
     challenging: bool,
     clean: bool,
@@ -99,9 +98,8 @@ pub struct PathCheck {
 impl PathCheck {
     /// Records that side `x` brought its tunnel up on `r` from a handshake.
     pub fn start(&mut self, x: usize, r: Remote) {
-        let f = &mut self.sides[x];
-        if let Remote::Direct(a) = r {
-            f.handshakes.insert(a);
+        if r != Remote::None {
+            self.sides[x].handshakes.insert(r);
         }
     }
 
@@ -109,30 +107,32 @@ impl PathCheck {
         self.violation.get_or_insert(v);
     }
 
-    pub fn probe_sent(&mut self, x: usize, token: Token, to: SocketAddr) {
+    pub fn probe_sent(&mut self, x: usize, token: Token, to: Remote) {
         self.sides[x].sent_tokens.insert((token, to));
     }
 
     /// Marks `from` as proven only if `token` was previously sent to `from`.
-    pub fn reply(&mut self, x: usize, token: Token, from: SocketAddr) {
+    pub fn reply(&mut self, x: usize, token: Token, from: Remote) {
         let f = &mut self.sides[x];
         if f.sent_tokens.contains(&(token, from)) {
             f.answered.insert(from);
         }
     }
 
-    pub fn handshake(&mut self, x: usize, from: SocketAddr) {
+    pub fn handshake(&mut self, x: usize, from: Remote) {
         self.sides[x].handshakes.insert(from);
     }
 
-    pub fn authenticated(&mut self, x: usize, from: SocketAddr) {
+    pub fn authenticated(&mut self, x: usize, from: Remote) {
         self.sides[x].seen.insert(from);
     }
 
-    /// Verifies that tunnel data to a direct remote only targets a proven or
-    /// previously authenticated address.
-    pub fn data(&mut self, x: usize, r: Remote) {
-        let Remote::Direct(to) = r else { return };
+    /// Verifies that tunnel data only targets a proven or previously
+    /// authenticated path.
+    pub fn data(&mut self, x: usize, to: Remote) {
+        if to == Remote::None {
+            return;
+        }
         let f = &self.sides[x];
         let ok = f.answered.contains(&to) || f.seen.contains(&to) || f.handshakes.contains(&to);
         if !ok {
@@ -189,13 +189,14 @@ impl PathCheck {
         w: &impl World,
     ) -> bool {
         let f = &self.sides[x];
-        let direct_in = |set: &BTreeSet<SocketAddr>| match to {
-            Remote::Direct(a) => set.contains(&a),
-            _ => false,
-        };
+        let known = to == Remote::None
+            || f.answered.contains(&to)
+            || f.seen.contains(&to)
+            || f.handshakes.contains(&to);
         match why {
-            Why::Up => direct_in(&f.answered) && w.key(x, to) > w.key(x, from),
-            Why::Roam => !matches!(to, Remote::Direct(_)) || direct_in(&f.seen),
+            Why::Up => f.answered.contains(&to) && w.key(x, to) > w.key(x, from),
+            Why::Roam => f.seen.contains(&to),
+            Why::Revert => known,
             Why::Death => {
                 if judge.false_death && f.clean && w.delivers(x, from) {
                     let v = Violation::FalseDeath {
@@ -204,12 +205,9 @@ impl PathCheck {
                     };
                     self.violate(v);
                 }
-                match to {
-                    Remote::Direct(a) => self.sides[x].answered.contains(&a),
-                    _ => true,
-                }
+                to == Remote::None || self.sides[x].answered.contains(&to)
             }
-            Why::Handshake => !matches!(to, Remote::Direct(_)) || direct_in(&f.handshakes),
+            Why::Handshake => to == Remote::None || f.handshakes.contains(&to),
         }
     }
 

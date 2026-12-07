@@ -9,13 +9,13 @@
 //!
 //! - `ek1` uniformly in `[EK1_MIN, min(EK1_MAX - cert - cands, 804)]`;
 //! - `head` uniformly in `[max(HS_FLOOR, head_min), HS_MAX]`;
-//! - `tail` uniformly in `[max(HS_FLOOR, tail_min, 2032 - head), HS_MAX]`.
+//! - `tail` uniformly in `[max(HS_FLOOR, tail_min, 2034 - head), HS_MAX]`.
 //!
-//! So `head, tail >= 933` and `head + tail >= 2032`, which the responder
+//! So `head, tail >= 935` and `head + tail >= 2034`, which the responder
 //! requires of every message 1 (a head shorter than `HS_FLOOR` is junk, see
 //! [`wire::MSG1_MIN`], and [`Head::read_tail`] refuses a shorter tail or
 //! pair). It answers with `p1 <= head` and `p2 <= tail` (no
-//! amplification): with `R = cert_r + cands_r <= 832`, `p1 + p2 = 1200 + R +
+//! amplification): with `R = cert_r + cands_r <= 832`, `p1 + p2 = 1202 + R +
 //! pad`, and the split `x` (encrypted ciphertext bytes in `p1`) ranges over
 //! `[max(X_MIN, P2_BASE + R - tail), min(X_MAX, head - P1_BASE)]`, which is
 //! never empty under those bounds: every reply carries all candidates.
@@ -41,7 +41,7 @@ const EK1_PICK_MAX: usize = 804;
 /// Every head and tail together are at least this long, so a reply with the
 /// largest certificate and all candidates fits: `P1_BASE + P2_BASE +
 /// MAX_CERT_DER + MAX_CANDS_BODY`.
-pub const MSG1_PAIR_MIN: usize = 2032;
+pub const MSG1_PAIR_MIN: usize = 2034;
 /// The most padding a responder adds to `p2`.
 const P2_PAD_MAX: usize = 64;
 const _: () = assert!(
@@ -175,18 +175,18 @@ impl Fixed {
 
 impl Initiator {
     /// Builds message 1 (head and tail) for responder `rs` with timestamp
-    /// `time`, `role` preference, up to [`MAX_CANDS`] underlay candidates,
-    /// and a fresh ML-KEM key pair.
+    /// `time`, `role` preference, path decision `epoch`, up to [`MAX_CANDS`]
+    /// underlay candidates, and a fresh ML-KEM key pair.
     pub fn new(
         cred: &Credential,
         psk: &Psk,
         rs: &PublicKey,
         local_index: u32,
-        (time, role): (u64, RolePreference),
+        (time, role, epoch): (u64, RolePreference, u16),
         cands: &[SocketAddr],
         pad: Pad,
     ) -> Result<(Initiator, Vec<u8>, Vec<u8>), HandshakeError> {
-        let hello = (time, role);
+        let hello = (time, role, epoch);
         Self::new_with(
             cred,
             psk,
@@ -205,7 +205,7 @@ impl Initiator {
         psk: &Psk,
         rs: &PublicKey,
         local_index: u32,
-        (time, role): (u64, RolePreference),
+        (time, role, epoch): (u64, RolePreference, u16),
         cands: &[SocketAddr],
         pad: Pad,
         mut fixed: Fixed,
@@ -237,6 +237,7 @@ impl Initiator {
             local_index,
             time,
             role,
+            epoch,
             cert.clone(),
             cands.to_vec(),
             ek1.to_vec(),
@@ -543,25 +544,31 @@ impl Msg1 {
         &self.payload
     }
 
-    /// Builds message 2 (`p1`, `p2`), with our `role` preference and carrying
-    /// our first [`MAX_CANDS`] candidates `cands`, `p1` no longer than the
-    /// head and `p2` no longer than the tail (always room enough, see the
-    /// module docs). Each part's index is masked with the initiator's index
-    /// key.
+    /// Builds message 2 (`p1`, `p2`), with our `role` preference and path
+    /// decision `epoch` and carrying our first [`MAX_CANDS`] candidates
+    /// `cands`, `p1` no longer than the head and `p2` no longer than the
+    /// tail (always room enough, see the module docs). Each part's index is
+    /// masked with the initiator's index key.
     pub fn respond(
         self,
         cred: &Credential,
-        (local_index, role): (u32, RolePreference),
+        (local_index, role, epoch): (u32, RolePreference, u16),
         cands: &[SocketAddr],
         pad: Pad2,
     ) -> Result<(Vec<u8>, Vec<u8>, Completed), HandshakeError> {
-        self.respond_with(cred, (local_index, role), cands, pad, Fixed::default())
+        self.respond_with(
+            cred,
+            (local_index, role, epoch),
+            cands,
+            pad,
+            Fixed::default(),
+        )
     }
 
     pub(crate) fn respond_with(
         mut self,
         cred: &Credential,
-        (local_index, role): (u32, RolePreference),
+        (local_index, role, epoch): (u32, RolePreference, u16),
         cands: &[SocketAddr],
         pad: Pad2,
         mut fixed: Fixed,
@@ -585,7 +592,7 @@ impl Msg1 {
         let p2_min = P2_BASE - x + r;
         let pad2 = pick(pad_f, (0, P2_PAD_MAX.min(tail - p2_min)));
         let mut payload = Vec::with_capacity(p2_min + pad2);
-        HandshakePayload::msg2(local_index, role, cert.clone(), cands.to_vec())
+        HandshakePayload::msg2(local_index, role, epoch, cert.clone(), cands.to_vec())
             .encode(&mut payload, pad2)?;
         fixed.apply(&mut self.hs);
         let mut out = Vec::with_capacity(noise::MSG2_OVERHEAD + payload.len());

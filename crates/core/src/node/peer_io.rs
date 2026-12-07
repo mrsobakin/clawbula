@@ -7,7 +7,7 @@
 //! dispatch path events without taking `control`. If a data-path event ever
 //! produced a tunnel action, `peer_step` falls back to acquiring `control`.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use clawbula_machines::node::Probed;
@@ -48,7 +48,7 @@ impl<'a> Inputs<'a> {
             node,
             now,
             any,
-            path: PathInputs::new(node),
+            path: PathInputs::new(node, any),
         }
     }
 
@@ -69,7 +69,6 @@ impl<'a> Inputs<'a> {
 /// after unlock so actions do not re-read live peer state.
 pub(crate) struct Decided {
     snap: Option<Arc<Snapshot>>,
-    pub heard: bool,
     pub peer_has: bool,
     /// The dead-peer arming the event's snapshot observed, so
     /// [`tunnel::Action::Dead`] only disarms that exact arming.
@@ -139,15 +138,10 @@ impl Step<'_, '_> {
         let dead = snap.tunnel.dead_since;
         drop(snap);
         let snap = self.st.snapshot();
-        let heard = match (&snap, &self.st.shared) {
-            (Some(s), Some(sh)) => sh.path.move_heard(s),
-            _ => true,
-        };
         let peer_has = self.hi.is_some_and(Session::usable);
         let i = self.decided.len();
         self.decided.push(Decided {
             snap,
-            heard,
             peer_has,
             dead,
         });
@@ -156,10 +150,9 @@ impl Step<'_, '_> {
     }
 
     /// Returns metadata for the in-flight probe matching `token`, if any.
-    pub(crate) fn probed(&self, token: &path::Token) -> Option<Probed<SocketAddr>> {
+    pub(crate) fn probed(&self, token: &path::Token) -> Option<Probed> {
         let p = self.st.peer.path()?.sent(token)?;
         Some(Probed {
-            to: p.to,
             challenge: p.challenge,
         })
     }

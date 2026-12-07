@@ -230,7 +230,7 @@ impl Lighthouse {
         } else if interval_past_dead_peer(am_lighthouse, cfg.lighthouse.interval) {
             tracing::warn!(
                 interval = %crate::logging::Dur(cfg.lighthouse.interval),
-                "lighthouse.interval, jittered, may exceed the dead peer timeout (15 s): after a network change a tunnel may rehandshake before the lighthouse tells us where we are now"
+                "lighthouse.interval, jittered, may exceed the dead peer timeout (20 s): after a network change a tunnel may rehandshake before the lighthouse tells us where we are now"
             );
         }
         // Lighthouses listing each other keep tunnels to them too, so their

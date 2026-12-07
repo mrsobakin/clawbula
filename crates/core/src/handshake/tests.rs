@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 
 use super::*;
 use crate::cert::{Certificate, TbsCertificate};
-use crate::codec::{encode_cands, encode_relay_control};
+use crate::codec::encode_cands;
 use crate::crypto::noise::StaticKeys;
 use crate::crypto::{HpKey, Psk, dh, kem};
 use crate::node::path::RolePreference;
@@ -184,14 +184,14 @@ fn exchange(
         ic.psks.primary(),
         rc.keys.public(),
         7,
-        (5, RolePreference::Either),
+        (5, RolePreference::Either, 0),
         cands.0,
         pad,
     )
     .unwrap();
     let msg1 = read_msg1(rc, &head, &tail).unwrap();
     let (p1, p2, responder) = msg1
-        .respond(rc, (77, RolePreference::Either), cands.1, Pad2::Random)
+        .respond(rc, (77, RolePreference::Either, 0), cands.1, Pad2::Random)
         .unwrap();
     Exchange {
         init,
@@ -224,7 +224,7 @@ fn outputs() -> BTreeMap<String, String> {
         &psk,
         rc.keys.public(),
         idx("i_index"),
-        (num("i_time"), role_in("i_role")),
+        (num("i_time"), role_in("i_role"), 0),
         &cands_in("i_cands"),
         pad,
         fixed,
@@ -244,7 +244,7 @@ fn outputs() -> BTreeMap<String, String> {
     let (p1, p2, rk) = msg1
         .respond_with(
             &rc,
-            (idx("r_index"), RolePreference::Lead),
+            (idx("r_index"), RolePreference::Lead, 0),
             &cands_in("r_cands"),
             Pad2::Fixed {
                 x,
@@ -302,7 +302,7 @@ fn outputs() -> BTreeMap<String, String> {
         idx("r_index"),
         counter,
         0,
-        wire::Clock::default(),
+        wire::RouteTag::default(),
     ));
     data[wire::HEADER_LEN..wire::HEADER_LEN + pt.len()].copy_from_slice(&pt);
     let len = ik
@@ -332,7 +332,7 @@ fn outputs() -> BTreeMap<String, String> {
         idx("i_index"),
         4,
         counter + 1,
-        wire::Clock::default(),
+        wire::RouteTag::default(),
     ));
     let len = rk
         .keys
@@ -349,8 +349,6 @@ fn outputs() -> BTreeMap<String, String> {
     let mut cands = Vec::new();
     encode_cands(&mut cands, &cands_in("i_cands"));
     o.insert("cands_body".into(), h(&cands));
-    let ctl = encode_relay_control("10.1.0.2".parse().unwrap());
-    o.insert("relay_control_body".into(), h(&ctl));
     o
 }
 
@@ -437,7 +435,7 @@ fn roundtrip_random_lengths() {
             set.primary(),
             rc.keys.public(),
             i + 1,
-            (5, RolePreference::Either),
+            (5, RolePreference::Either, 0),
             &[],
             Pad::Random,
         )
@@ -458,7 +456,7 @@ fn roundtrip_random_lengths() {
         assert_eq!(head_ephemeral(&rc, &tail), None);
         let msg1 = h.read_tail(&tail).unwrap();
         let (p1, p2, rk) = msg1
-            .respond(&rc, (77, RolePreference::Either), &[], Pad2::Random)
+            .respond(&rc, (77, RolePreference::Either, 0), &[], Pad2::Random)
             .unwrap();
         assert!(p1.len() <= head.len(), "p1 never exceeds the head");
         assert!(p2.len() <= tail.len(), "p2 never exceeds the tail");
@@ -525,7 +523,7 @@ fn largest_certificates_always_fit() {
             set.primary(),
             rc.keys.public(),
             1,
-            (5, RolePreference::Either),
+            (5, RolePreference::Either, 0),
             &[],
             Pad::Random
         ),
@@ -548,7 +546,7 @@ fn every_split_opens() {
         set.primary(),
         rc.keys.public(),
         3,
-        (5, RolePreference::Either),
+        (5, RolePreference::Either, 0),
         &[],
         pad,
     )
@@ -561,7 +559,7 @@ fn every_split_opens() {
             .unwrap()
             .respond(
                 &rc,
-                (2, RolePreference::Either),
+                (2, RolePreference::Either, 0),
                 &[],
                 Pad2::Fixed { x, pad: 0 },
             )
@@ -606,7 +604,7 @@ fn psk_trial_and_mismatch() {
         ic.psks.primary(),
         rc.keys.public(),
         1,
-        (5, RolePreference::Either),
+        (5, RolePreference::Either, 0),
         &[],
         Pad::Random,
     )
@@ -657,7 +655,7 @@ fn tails_are_bound_to_their_head() {
             set.primary(),
             rc.keys.public(),
             i,
-            (5, RolePreference::Either),
+            (5, RolePreference::Either, 0),
             &[],
             Pad::Random,
         )
@@ -725,7 +723,7 @@ fn mixed_replies_do_not_open() {
         set.primary(),
         rc.keys.public(),
         5,
-        (5, RolePreference::Either),
+        (5, RolePreference::Either, 0),
         &[],
         Pad::Random,
     )
@@ -734,7 +732,7 @@ fn mixed_replies_do_not_open() {
     let answer = || {
         read_msg1(&rc, &head, &tail)
             .unwrap()
-            .respond(&rc, (9, RolePreference::Either), &[], Pad2::Random)
+            .respond(&rc, (9, RolePreference::Either, 0), &[], Pad2::Random)
             .unwrap()
     };
     let (a1, a2, _) = answer();
@@ -766,7 +764,7 @@ fn every_message1_differs() {
                 set.primary(),
                 &rs,
                 9,
-                (5 + i, RolePreference::Either),
+                (5 + i, RolePreference::Either, 0),
                 &[],
                 Pad::Fixed {
                     ek1: 500,

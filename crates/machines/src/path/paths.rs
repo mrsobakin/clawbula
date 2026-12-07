@@ -31,11 +31,22 @@ pub struct Info<T> {
     pub reflexive_at: Option<T>,
     pub failures: u32,
     pub retry_at: Option<T>,
+    /// The size of the reply that set `proven_at` (the smaller of the probe
+    /// and its reply): a path is promoted to only at full size.
+    pub size: u16,
+    /// When we last answered a probe from this address, on the advice's
+    /// nanosecond clock (0: never): answers are spaced by [`REPLY_GAP`].
+    pub replied: u64,
 }
+
+/// The least spacing of our answers to probes from one address, in
+/// nanoseconds (150 ms): a replayed or raced probe flood earns at most one
+/// answer per gap per address.
+pub const REPLY_GAP: u64 = 150_000_000;
 
 /// The entry `entry`-style operations insert.
 pub(crate) open spec fn blank<T>() -> Info<T> {
-    Info { proven_at: None, reflexive_at: None, failures: 0, retry_at: None }
+    Info { proven_at: None, reflexive_at: None, failures: 0, retry_at: None, size: 0, replied: 0 }
 }
 
 /// `a`'s entry, or the blank one an insertion would start from.
@@ -107,7 +118,14 @@ impl<T: Copy> PathTable<T> {
     {
         match self.t.get(a) {
             Some(p) => p,
-            None => Info { proven_at: None, reflexive_at: None, failures: 0, retry_at: None },
+            None => Info {
+                proven_at: None,
+                reflexive_at: None,
+                failures: 0,
+                retry_at: None,
+                size: 0,
+                replied: 0,
+            },
         }
     }
 
@@ -120,19 +138,45 @@ impl<T: Copy> PathTable<T> {
         self.info(a).proven_at.is_some()
     }
 
-    pub(crate) fn prove(&mut self, a: Addr, at: T)
+    pub(crate) fn prove(&mut self, a: Addr, at: T, size: u16)
         requires
             old(self).wf(),
         ensures
             final(self).wf(),
             final(self).m() == old(self).m().insert(
                 a,
-                Info { proven_at: Some(at), ..info(old(self).m(), a) },
+                Info { proven_at: Some(at), size, ..info(old(self).m(), a) },
             ),
             proven(final(self).m()) == proven(old(self).m()).insert(a),
     {
         let p = self.info(&a);
-        self.t.put(a, Info { proven_at: Some(at), ..p });
+        self.t.put(a, Info { proven_at: Some(at), size, ..p });
+    }
+
+    /// The size `a` was proven at (0 if unproven).
+    pub(crate) fn size(&self, a: &Addr) -> (r: u16)
+        requires
+            self.wf(),
+        ensures
+            r == info(self.m(), *a).size,
+    {
+        self.info(a).size
+    }
+
+    /// Records an answer to a probe from `a` at `at` (nanoseconds).
+    pub(crate) fn answer(&mut self, a: Addr, at: u64)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            final(self).m() == old(self).m().insert(a, Info { replied: at, ..info(old(self).m(), a) }),
+            proven(final(self).m()) == proven(old(self).m()),
+    {
+        let p = self.info(&a);
+        self.t.put(a, Info { replied: at, ..p });
+        proof {
+            lemma_proven_insert(old(self).m(), a, Info { replied: at, ..p });
+        }
     }
 
     pub(crate) fn reflect(&mut self, a: Addr, at: T)
@@ -510,6 +554,8 @@ impl Paths {
                     reflexive_at: None,
                     failures: 0,
                     retry_at: None,
+                    size: 0,
+                    replied: 0,
                 };
                 self.t.v.insert(i, (k, blank));
                 i
@@ -518,9 +564,23 @@ impl Paths {
         &mut self.t.v[i].1
     }
 
-    /// `(addr, info)` entries in address order.
+    /// `(addr, info)` entries of direct paths in address order.
     pub fn iter(&self) -> impl Iterator<Item = (SocketAddr, PathInfo)> + '_ {
-        self.t.v.iter().map(|(a, p)| (a.socket(), *p))
+        self.t
+            .v
+            .iter()
+            .filter(|(a, _)| !a.is_relay())
+            .map(|(a, p)| (a.socket(), *p))
+    }
+
+    /// `(path, info)` entries, relay paths included, in path order.
+    pub fn entries(&self) -> impl Iterator<Item = (Addr, PathInfo)> + '_ {
+        self.t.v.iter().copied()
+    }
+
+    /// The entry of path `a` (direct or relay).
+    pub fn of(&self, a: Addr) -> Option<PathInfo> {
+        self.t.v.iter().find(|(b, _)| *b == a).map(|(_, p)| *p)
     }
 
     fn those(&self, f: impl Fn(&PathInfo) -> bool) -> Addrs {
@@ -528,12 +588,13 @@ impl Paths {
             self.t
                 .v
                 .iter()
-                .filter(|(_, p)| f(p))
+                .filter(|(a, p)| !a.is_relay() && f(p))
                 .map(|(a, _)| a.socket())
                 .collect(),
         )
     }
 
+    /// Entries, relay paths included.
     pub fn len(&self) -> usize {
         self.t.v.len()
     }
@@ -546,11 +607,12 @@ impl Paths {
         self.get(&a).and_then(|p| p.proven_at)
     }
 
-    /// `(addr, proven_at)` entries in address order.
+    /// `(addr, proven_at)` entries of direct paths in address order.
     pub fn proofs(&self) -> impl Iterator<Item = (SocketAddr, Instant)> + '_ {
         self.t
             .v
             .iter()
+            .filter(|(a, _)| !a.is_relay())
             .filter_map(|(a, p)| p.proven_at.map(|t| (a.socket(), t)))
     }
 

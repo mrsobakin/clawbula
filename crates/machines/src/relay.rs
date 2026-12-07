@@ -1,10 +1,12 @@
-//! Pure lighthouse relay rules shared with `clawbula-core` (which supplies
-//! node settings, PKI, and session lookups):
+//! Pure, stateless lighthouse relay rules shared with `clawbula-core` (which
+//! supplies node settings, PKI, and session lookups):
 //!
 //! - [`forward`]: whether a relay forwards a packet from `sender` to `dest`
 //! - [`accept`]: whether the destination accepts a relayed packet
-//! - [`notice`]: whether the relay sends an unreachable notice
-//! - [`pick`]: which relay a node sends through
+//!
+//! A relay keeps no per-pair state and sends nothing back: it forwards or
+//! drops. Which relay a node sends through is a path choice (every relay is
+//! a path of its own, `crate::path`), not a relay rule.
 //!
 //! Verus verifies exact characterizations of each function: forwards always
 //! stamp the authenticated sender (`sender[0]`, never `dest`), require relay
@@ -21,10 +23,8 @@ verus! {
 /// How the relay reaches a destination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reach {
-    /// No session.
+    /// No session, or a session without a direct remote.
     Missing,
-    /// A session without a direct remote.
-    NoPath,
     Direct,
 }
 
@@ -33,6 +33,8 @@ pub enum Reach {
 pub enum Why {
     NotRelay,
     NotDestination,
+    /// The destination is valid but the relay has no direct path to it.
+    Unreachable,
     OverBudget,
 }
 
@@ -41,9 +43,6 @@ pub enum Forward<A> {
     /// Forward to the destination, stamped with sender address `stamp`.
     Send { stamp: A },
     Drop(Why),
-    /// Drop and notify the sender; if `connect`, also start a handshake to
-    /// the destination.
-    Unreachable { connect: bool },
 }
 
 pub open spec fn among<A>(s: Seq<A>, x: A) -> bool {
@@ -79,9 +78,7 @@ pub open spec fn forwarded<A, F: FnOnce() -> bool>(
     let charged = valid && reach == Reach::Direct;
     &&& !am_relay ==> r == Forward::<A>::Drop(Why::NotRelay)
     &&& am_relay && !valid ==> r == Forward::<A>::Drop(Why::NotDestination)
-    &&& valid && reach != Reach::Direct ==> r == (Forward::<A>::Unreachable {
-        connect: reach == Reach::Missing,
-    })
+    &&& valid && reach != Reach::Direct ==> r == Forward::<A>::Drop(Why::Unreachable)
     // The budget is spent exactly when charged, and a charged packet is sent
     // iff the budget allowed it.
     &&& (b1 is None) == charged
@@ -96,29 +93,6 @@ pub open spec fn forwarded<A, F: FnOnce() -> bool>(
 /// the peer uses) stamping one of the peer's addresses.
 pub open spec fn accepts<A>(own: bool, ours_for_peer: bool, stamp: A, peer_addrs: Seq<A>) -> bool {
     (own || ours_for_peer) && among(peer_addrs, stamp)
-}
-
-/// What [`pick`] decides: the first relay neither held nor unusable, and
-/// `None` iff every relay was passed over.
-#[verifier::prophetic]
-pub open spec fn picked<A, H: Fn(A) -> Option<u64>, U: Fn(A) -> bool>(
-    relays: Seq<A>,
-    held_until: H,
-    now: u64,
-    usable: U,
-    r: Option<usize>,
-) -> bool {
-    match r {
-        Some(i) => {
-            &&& i < relays.len()
-            &&& exists|h: Option<u64>|
-                #![trigger held_until.ensures((relays[i as int],), h)]
-                held_until.ensures((relays[i as int],), h) && !held(h, now)
-            &&& usable.ensures((relays[i as int],), true)
-            &&& forall|j: int| 0 <= j < i ==> passed(#[trigger] relays[j], held_until, now, usable)
-        },
-        None => forall|j: int| 0 <= j < relays.len() ==> passed(#[trigger] relays[j], held_until, now, usable),
-    }
 }
 
 fn contains<A: Copy + PartialEq>(s: &[A], x: A) -> (r: bool)
@@ -172,13 +146,13 @@ pub fn forward<A: Copy + PartialEq, F: FnOnce() -> bool>(
             sender@,
             dest,
         ) && reach == Reach::Direct && (*old(budget)).unwrap().ensures((), true),
-        r matches Forward::Unreachable { connect } ==> destination(
+        r == Forward::<A>::Drop(Why::Unreachable) ==> destination(
             am_relay,
             in_networks,
             is_me,
             sender@,
             dest,
-        ) && reach != Reach::Direct && connect == (reach == Reach::Missing),
+        ) && reach != Reach::Direct,
 {
     if !am_relay {
         return Forward::Drop(Why::NotRelay);
@@ -186,10 +160,8 @@ pub fn forward<A: Copy + PartialEq, F: FnOnce() -> bool>(
     if !in_networks || is_me || sender.is_empty() || contains(sender, dest) {
         return Forward::Drop(Why::NotDestination);
     }
-    match reach {
-        Reach::Direct => {},
-        Reach::NoPath => return Forward::Unreachable { connect: false },
-        Reach::Missing => return Forward::Unreachable { connect: true },
+    if let Reach::Missing = reach {
+        return Forward::Drop(Why::Unreachable);
     }
     let spend = budget.take().unwrap();
     if !spend() {
@@ -212,76 +184,8 @@ pub fn accept<A: Copy + PartialEq>(own: bool, ours_for_peer: bool, stamp: A, pee
     (own || ours_for_peer) && contains(peer_addrs, stamp)
 }
 
-/// Whether to send the sender an unreachable notice for decision `d`, given
-/// the per-sender notice gate: exactly for an unreachable destination when
-/// the gate opens.
-pub fn notice<A>(d: &Forward<A>, gate: bool) -> (r: bool)
-    ensures
-        r == (*d is Unreachable && gate),
-{
-    match d {
-        Forward::Unreachable { .. } => gate,
-        _ => false,
-    }
-}
-
-pub open spec fn held(held_until: Option<u64>, now: u64) -> bool {
-    held_until matches Some(t) && now < t
-}
-
-/// Relay `r` was passed over: it was held at `now`, or found unusable.
-#[verifier::prophetic]
-pub open spec fn passed<A, H: Fn(A) -> Option<u64>, U: Fn(A) -> bool>(
-    r: A,
-    held_until: H,
-    now: u64,
-    usable: U,
-) -> bool {
-    exists|h: Option<u64>|
-        #![trigger held_until.ensures((r,), h)]
-        held_until.ensures((r,), h) && (held(h, now) || usable.ensures((r,), false))
-}
-
-/// Selects the first relay in `relays` that is not held back at `now`
-/// (`held_until`, in nanoseconds) and is `usable`, returning its index:
-/// every earlier relay was held or unusable, and `None` iff all were.
-pub fn pick<A: Copy, H: Fn(A) -> Option<u64>, U: Fn(A) -> bool>(
-    relays: &[A],
-    held_until: H,
-    now: u64,
-    usable: U,
-) -> (r: Option<usize>)
-    requires
-        forall|a: A| held_until.requires((a,)),
-        forall|a: A| usable.requires((a,)),
-    ensures
-        picked(relays@, held_until, now, usable, r),
-{
-    let mut i = 0;
-    while i < relays.len()
-        invariant
-            forall|a: A| held_until.requires((a,)),
-            forall|a: A| usable.requires((a,)),
-            i <= relays.len(),
-            forall|j: int| 0 <= j < i ==> passed(#[trigger] relays@[j], held_until, now, usable),
-        decreases relays.len() - i,
-    {
-        let r = relays[i];
-        let h = held_until(r);
-        let is_held = match h {
-            Some(t) => now < t,
-            None => false,
-        };
-        if !is_held && usable(r) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-/// Non-vacuity: with `u32` addresses (whose `==` is equality), forwarding,
-/// acceptance, and notices reach every outcome (also run by the tests).
+/// Non-vacuity: with `u32` addresses (whose `==` is equality), forwarding
+/// and acceptance reach every outcome (also run by the tests).
 #[cfg_attr(not(test), allow(dead_code))]
 fn witness() -> (ok: bool)
     ensures
@@ -298,18 +202,15 @@ fn witness() -> (ok: bool)
     let back = forward(true, true, false, Reach::Direct, &sender, 1u32, &mut unused);
     let off = forward(false, true, false, Reach::Direct, &sender, 2u32, &mut unused);
     let gone = forward(true, true, false, Reach::Missing, &sender, 2u32, &mut unused);
-    let lost = forward(true, true, false, Reach::NoPath, &sender, 2u32, &mut unused);
     let decisions = matches!(sent, Forward::Send { stamp: 1 })
         && matches!(spent, Forward::Drop(Why::OverBudget))
         && matches!(back, Forward::Drop(Why::NotDestination))
         && matches!(off, Forward::Drop(Why::NotRelay))
-        && matches!(gone, Forward::Unreachable { connect: true })
-        && matches!(lost, Forward::Unreachable { connect: false });
+        && matches!(gone, Forward::Drop(Why::Unreachable));
     let budgets = yes.is_none() && no.is_none() && unused.is_some();
-    let notices = notice(&gone, true) && !notice(&gone, false) && !notice(&sent, true);
     let accepts = accept(true, false, 1u32, &sender) && accept(false, true, 1u32, &sender)
         && !accept(false, false, 1u32, &sender) && !accept(true, true, 2u32, &sender);
-    decisions && budgets && notices && accepts
+    decisions && budgets && accepts
 }
 
 } // verus!
@@ -319,6 +220,7 @@ impl Why {
         match self {
             Why::NotRelay => "not a relay",
             Why::NotDestination => "not a destination",
+            Why::Unreachable => "no direct session with the destination",
             Why::OverBudget => "over the sender's budget",
         }
     }
@@ -327,15 +229,6 @@ impl Why {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn picks_the_first_free_usable_relay() {
-        let held = |r: u32| (r == 1).then_some(10);
-        assert_eq!(pick(&[1, 2], held, 5, |_| true), Some(1));
-        assert_eq!(pick(&[1, 2], held, 10, |_| true), Some(0));
-        assert_eq!(pick(&[1, 2], held, 5, |r| r == 1), None);
-        assert_eq!(pick::<u32, _, _>(&[], held, 5, |_| true), None);
-    }
 
     #[test]
     fn witness_runs() {

@@ -87,9 +87,9 @@ fn long_intervals_are_warned_about() {
 fn intervals_past_the_dead_peer_timeout_are_warned_about() {
     let s = Duration::from_secs;
     assert!(!super::interval_past_dead_peer(false, s(10)));
-    assert!(!super::interval_past_dead_peer(false, s(12)));
-    assert!(super::interval_past_dead_peer(false, s(13)));
-    assert!(!super::interval_past_dead_peer(true, s(13)));
+    assert!(!super::interval_past_dead_peer(false, s(16)));
+    assert!(super::interval_past_dead_peer(false, s(17)));
+    assert!(!super::interval_past_dead_peer(true, s(17)));
 }
 
 #[test]

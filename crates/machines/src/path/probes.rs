@@ -42,6 +42,8 @@ pub struct Probe<T> {
     pub after_move: bool,
     /// True if an incoming peer probe already reset this probe's retry count once.
     pub renewed: bool,
+    /// The probe's size in bytes (every attempt has the same).
+    pub size: u16,
 }
 
 /// Attempts still to come for a probe (at least one while it is in flight).
@@ -354,7 +356,16 @@ impl<T: Copy> ProbeTable<T> {
     /// Starts a probe of `a` at attempt 1, replacing any probe of `a` (and
     /// any other carrying `token`). Does nothing more (returns false) if
     /// [`MAX_PROBES`] others are in flight.
-    pub(crate) fn start(&mut self, a: Addr, token: u128, sent: T, next: T, after: bool) -> (r: bool)
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        &mut self,
+        a: Addr,
+        token: u128,
+        sent: T,
+        next: T,
+        after: bool,
+        size: u16,
+    ) -> (r: bool)
         requires
             old(self).wf(),
         ensures
@@ -374,6 +385,7 @@ impl<T: Copy> ProbeTable<T> {
             next_at: next,
             after_move: after,
             renewed: false,
+            size,
         };
         let ghost s0 = self.s();
         proof {
@@ -564,13 +576,26 @@ impl<T: core::fmt::Debug> core::fmt::Debug for ProbeTable<T> {
 
 impl ProbeList {
     fn get(&self, a: SocketAddr) -> Option<&Probe<Instant>> {
-        let k = Addr::of(a);
-        self.t.v.iter().find(|(b, _)| *b == k).map(|(_, p)| p)
+        self.of(Addr::of(a))
     }
 
-    /// `(target, probe)` pairs in address order.
+    /// The probe of path `a` (direct or relay).
+    pub fn of(&self, a: Addr) -> Option<&Probe<Instant>> {
+        self.t.v.iter().find(|(b, _)| *b == a).map(|(_, p)| p)
+    }
+
+    /// `(path, probe)` pairs, relay paths included, in path order.
+    pub fn entries(&self) -> impl Iterator<Item = (Addr, &Probe<Instant>)> {
+        self.t.v.iter().map(|(a, p)| (*a, p))
+    }
+
+    /// `(target, probe)` pairs of direct paths in address order.
     pub fn iter(&self) -> impl Iterator<Item = (SocketAddr, &Probe<Instant>)> {
-        self.t.v.iter().map(|(a, p)| (a.socket(), p))
+        self.t
+            .v
+            .iter()
+            .filter(|(a, _)| !a.is_relay())
+            .map(|(a, p)| (a.socket(), p))
     }
 
     /// Sets `a`'s attempt count (tests stage exhausted probes with it).
@@ -602,9 +627,16 @@ impl ProbeList {
         self.t.v.is_empty()
     }
 
-    /// The probed addresses.
+    /// The probed direct addresses.
     pub fn out(&self) -> Addrs {
-        Addrs::sorted(self.t.v.iter().map(|(a, _)| a.socket()).collect())
+        Addrs::sorted(
+            self.t
+                .v
+                .iter()
+                .filter(|(a, _)| !a.is_relay())
+                .map(|(a, _)| a.socket())
+                .collect(),
+        )
     }
 
     pub fn has(&self, a: SocketAddr) -> bool {

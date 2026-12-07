@@ -689,9 +689,15 @@ impl Node {
             .filter(|h| !h.expired(now.mono))
         {
             Some(hi) => {
-                let msg = Msg::new(kind, &body);
-                let mut buf = vec![0u8; msg.buf_len()];
-                self.send_to(now, &hi, &hi.path.load(), None, msg, &mut buf, out);
+                // Anti-amplification: nothing of ours beyond the unconfirmed
+                // bound to a remote that has not answered since we moved to
+                // it (it may be a victim's address); the retry asks again.
+                let snap = hi.path.load();
+                if snap.gates.confirmed {
+                    let msg = Msg::new(kind, &body);
+                    let mut buf = vec![0u8; msg.buf_len()];
+                    self.send_to(now, &hi, &snap, None, msg, &mut buf, out);
+                }
                 self.wake_at(retry);
             }
             None => self.abort_walk(ctl, now, false, "the peer has no session", out),
@@ -1074,12 +1080,19 @@ impl Node {
         let Some(ca) = adv.ca(req.ca_id) else {
             return;
         };
+        // Anti-amplification: no answer to a remote that has not answered
+        // since we moved to it (the asker asks again).
+        let path = hi.path.load();
+        if !path.gates.confirmed {
+            inc(&self.stats.replies_limited);
+            return;
+        }
         let snap = self.book.load();
         let page = snap.page_for(&ca.ca, &req.after, MAX_BOOK_BODY);
         let mut b = Vec::with_capacity(MAX_BOOK_BODY);
         BookSummary::encode_page(&mut b, req.req_id, req.ca_id, &page);
         let msg = Msg::new(Inner::BookSummary, &b);
-        self.send_to(now, hi, &hi.path.load(), None, msg, buf, out);
+        self.send_to(now, hi, &path, None, msg, buf, out);
     }
 
     /// Answers a `BookGet` from the published snapshot (no `control`): the
@@ -1104,6 +1117,13 @@ impl Node {
         let Some(ca) = adv.ca(req.ca_id) else {
             return;
         };
+        // Anti-amplification: no answer to a remote that has not answered
+        // since we moved to it (the asker asks again).
+        let path = hi.path.load();
+        if !path.gates.confirmed {
+            inc(&self.stats.replies_limited);
+            return;
+        }
         let snap = self.book.load();
         let ours = snap
             .ca(req.ca_id)
@@ -1117,7 +1137,7 @@ impl Node {
         let mut b = Vec::with_capacity(MAX_BOOK_BODY);
         encode_certs(&mut b, req.req_id, req.ca_id, ders);
         let msg = Msg::new(Inner::BookCerts, &b);
-        self.send_to(now, hi, &hi.path.load(), None, msg, buf, out);
+        self.send_to(now, hi, &path, None, msg, buf, out);
     }
 
     // ---- admin -------------------------------------------------------------
@@ -1236,13 +1256,16 @@ impl Node {
         } else {
             lhs
         };
+        // `send_test` leaves the block out to a remote that has not
+        // answered since we moved to it (anti-amplification); it learns of
+        // the change from a later keepalive.
         let mut body = Vec::new();
         crate::codec::book::encode_test_reply(&mut body, &[], &self.book_block());
+        let mut buf = vec![0u8; Msg::new(Inner::TestReply, &body).buf_len()];
         let mut sent = 0;
         for hi in &targets {
-            let msg = Msg::new(Inner::TestReply, &body);
-            let mut buf = vec![0u8; msg.buf_len()];
-            if self.send_to(now, hi, &hi.path.load(), None, msg, &mut buf, out) {
+            let snap = hi.path.load();
+            if self.send_test(now, hi, &snap, Inner::TestReply, None, &mut buf, out) {
                 sent += 1;
             }
         }

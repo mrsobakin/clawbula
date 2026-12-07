@@ -10,7 +10,7 @@ use vstd::prelude::*;
 
 use crate::Instant;
 
-use super::{Addrs, Class, Clock, Token, class_of};
+use super::{Addrs, Class, RouteTag, Token, class_of};
 
 /// Everything a [`PeerPath`](super::PeerPath) step reads from outside the
 /// machine, captured once per step.
@@ -25,14 +25,19 @@ pub struct Snapshot<'a> {
     /// smaller `(`[`role_preference`]`, static_key)` tuple (agreed on by both
     /// peers via the handshake).
     pub leads: bool,
-    /// True if a relay currently reaches the peer.
-    pub relay: bool,
+    /// The relays that may carry this tunnel: each is a path of its own
+    /// ([`Remote::Relay`]), probed, failed over to, and promoted from like a
+    /// direct one.
+    pub relays: &'a [IpAddr],
     /// Known peer addresses beyond those received in handshakes and punch requests.
     pub candidates: Addrs,
     /// Timestamp of the earliest unanswered outbound data packet.
     pub dead_since: Option<Instant>,
     /// Timestamp of the last received non-keepalive data packet from the peer.
     pub last_peer_data: Option<Instant>,
+    /// The largest packet the tunnel sent recently (a sliding window of
+    /// about 30 s; 0 if none): the size a path must carry to be promoted to.
+    pub big: u16,
     pub last_tx: Option<Instant>,
     pub last_rx: Option<Instant>,
     /// Local networks: a direct path into one of them is [`Class::OnLink`].
@@ -47,10 +52,11 @@ impl Snapshot<'_> {
         Snapshot {
             hub: false,
             leads: false,
-            relay: false,
+            relays: &[],
             candidates: Addrs::default(),
             dead_since: None,
             last_peer_data: None,
+            big: 0,
             last_tx: None,
             last_rx: None,
             local: &[],
@@ -92,11 +98,33 @@ impl Allow<'_> {
         }
     }
 
-    /// An address the policy allows, if any (`None` iff no address is allowed).
+    /// An address the policy allows that a path may use
+    /// ([`usable_candidate`](super::usable_candidate)), vouching for a
+    /// punch request: `None` if the policy allows no usable address. The
+    /// search tries the first [`WITNESS_TRIES`] addresses of each allowed
+    /// range (its network address, and the address right past each longer
+    /// nested rule), so it finds one for any rule set but pathological
+    /// ones (where it only loses a punch request).
     pub fn witness(self) -> Option<IpAddr> {
+        let usable = |ip: IpAddr| self.allows(ip) && super::usable_candidate(ip);
+        // From `start`, the first usable allowed address within `net`.
+        let from = |start: IpAddr, net: Option<IpNet>| {
+            let mut ip = Some(start);
+            for _ in 0..WITNESS_TRIES {
+                let a = ip?;
+                if net.is_some_and(|n| !n.contains(&a)) {
+                    return None;
+                }
+                if usable(a) {
+                    return Some(a);
+                }
+                ip = next_ip(a);
+            }
+            None
+        };
         match self {
             Allow::Nothing => None,
-            Allow::Any => Some(IpAddr::V4(core::net::Ipv4Addr::UNSPECIFIED)),
+            Allow::Any => from(IpAddr::V4(core::net::Ipv4Addr::UNSPECIFIED), None),
             Allow::Rules(rules) => {
                 for (i, &(net, allow)) in rules.iter().enumerate() {
                     if !allow {
@@ -104,19 +132,17 @@ impl Allow<'_> {
                     }
                     // The lowest address allowed by `net` is either its network
                     // address or the address right past some longer nested rule.
-                    let start = net.network();
-                    if self.allows(start) {
-                        return Some(start);
+                    if let Some(w) = from(net.network(), Some(net)) {
+                        return Some(w);
                     }
                     for &(inner, _) in &rules[..i] {
                         if !net.contains(&inner) {
                             continue;
                         }
                         if let Some(after) = next_ip(inner.broadcast())
-                            && net.contains(&after)
-                            && self.allows(after)
+                            && let Some(w) = from(after, Some(net))
                         {
-                            return Some(after);
+                            return Some(w);
                         }
                     }
                 }
@@ -125,6 +151,10 @@ impl Allow<'_> {
         }
     }
 }
+
+/// Addresses [`Allow::witness`] tries from each start: enough to step past
+/// an unspecified network address and a loopback one (`::`, `::1`).
+const WITNESS_TRIES: usize = 3;
 
 fn next_ip(ip: IpAddr) -> Option<IpAddr> {
     match ip {
@@ -161,6 +191,9 @@ pub enum Why {
     Death,
     Handshake,
     Roam,
+    /// Back to the latest live source (or the fallback) while the remote
+    /// ignores our asks.
+    Revert,
 }
 
 } // verus!
@@ -197,26 +230,35 @@ pub trait Random {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Event {
     /// Newest authenticated roaming packet on the top (or newer) session that
-    /// passed [`Gates`](super::Gates). `from` is `None` if relayed.
+    /// passed [`Gates`](super::Gates), from the path it arrived on, with its
+    /// route word and whether it is the first to acknowledge our last
+    /// retarget (its ack is past that session's move mark).
     Rx {
-        from: Option<SocketAddr>,
-        clock: Clock,
+        from: Remote,
+        tag: RouteTag,
+        first_ack: bool,
     },
+    /// A side-lane probe of `size` bytes.
     Probe {
-        from: Option<SocketAddr>,
+        from: Remote,
         token: Token,
+        size: u16,
     },
+    /// A side-lane probe reply of `size` bytes.
     Reply {
-        from: Option<SocketAddr>,
+        from: Remote,
         token: Token,
+        size: u16,
     },
-    /// A handshake created a session (`from` is `None` if relayed).
-    /// `dead` is true if the peer had been declared dead with no answer since.
+    /// A handshake created a session. `dead` is true if the peer had been
+    /// declared dead with no answer since; `epoch` is the peer's decision
+    /// epoch from its handshake payload.
     Handshake {
-        from: Option<SocketAddr>,
+        from: Remote,
         message2: bool,
         cands: Candidates,
         dead: bool,
+        epoch: u16,
     },
     PunchRequest {
         cands: Candidates,
@@ -230,22 +272,23 @@ pub enum Event {
     /// Periodic promotion check triggered by traffic ([`Gates::check_due`](super::Gates::check_due))
     /// or by acquiring the first sendable session.
     TrafficCheck,
-    /// A relay reported the peer unreachable; if no other relay is available,
-    /// the tunnel loses its path.
-    RelayDown,
     Tick,
 }
 
 /// Actions emitted by [`PeerPath`](super::PeerPath).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Action {
+    /// A side-lane probe of `size` bytes (padded), direct or through a relay.
     Probe {
-        to: SocketAddr,
+        to: Remote,
         token: Token,
+        size: u16,
     },
+    /// A side-lane reply mirroring a probe of `size` bytes (capped).
     ProbeReply {
-        to: SocketAddr,
+        to: Remote,
         token: Token,
+        size: u16,
     },
     /// Send a punch request carrying local candidates over both the session
     /// and a relay.
@@ -255,8 +298,6 @@ pub enum Action {
     /// Send a keepalive to the active remote so the peer follows a local path
     /// move or learns our new source address after a network change.
     Keepalive,
-    /// Direct remote is suspect; prepare relay connectivity for instant fallback.
-    WantRelay,
     Wake,
     Note(Note),
 }
@@ -268,7 +309,7 @@ pub type Actions = Vec<Action>;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Note {
     Probing {
-        candidates: Addrs,
+        targets: Vec<Remote>,
     },
     Moved {
         from: Remote,
@@ -276,15 +317,15 @@ pub enum Note {
         why: Why,
     },
     Challenging {
-        remote: SocketAddr,
+        remote: Remote,
     },
-    /// A probe or reply arrived via relay or from a disallowed address.
+    /// A probe or reply arrived from no path or a disallowed address.
     Ignored,
-    /// A probe reply matched our token but arrived from a different address
+    /// A probe reply matched our token but arrived from a different path
     /// than the one probed.
     ReplyWrongAddr {
-        from: SocketAddr,
-        probed: SocketAddr,
+        from: Remote,
+        probed: Remote,
     },
 }
 
@@ -293,7 +334,8 @@ pub enum Note {
 pub enum Remote {
     /// No usable path; a rehandshake is needed.
     None,
-    Relay,
+    /// Through the relay at this IP.
+    Relay(IpAddr),
     Direct(SocketAddr),
 }
 
@@ -304,13 +346,21 @@ impl Remote {
             _ => None,
         }
     }
+
+    /// The relay's IP of a relay path.
+    pub fn relay(self) -> Option<IpAddr> {
+        match self {
+            Remote::Relay(ip) => Some(ip),
+            _ => None,
+        }
+    }
 }
 
 impl core::fmt::Display for Remote {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Remote::None => f.write_str("none"),
-            Remote::Relay => f.write_str("relay"),
+            Remote::Relay(ip) => write!(f, "relay {ip}"),
             Remote::Direct(a) => a.fmt(f),
         }
     }

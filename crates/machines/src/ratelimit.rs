@@ -92,7 +92,7 @@ impl Rate {
 }
 
 /// Token bucket: `credit` nano-tokens as of `at` (nanoseconds).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Bucket {
     pub credit: u64,
     pub at: u64,
@@ -148,9 +148,7 @@ impl Bucket {
             *final(self) == refill_spec(*old(self), now, r),
             final(self).credit <= r.cap_spec(),
             final(self).at == if now > old(self).at { now } else { old(self).at },
-            now <= old(self).at && old(self).credit <= r.cap_spec() ==> final(self).credit == old(
-                self,
-            ).credit,
+            now <= old(self).at && old(self).credit <= r.cap_spec() ==> final(self).credit == old(self).credit,
             old(self).credit <= r.cap_spec() ==> old(self).credit <= final(self).credit,
     {
         self.credit = self.credit_at_nanos(now, r);

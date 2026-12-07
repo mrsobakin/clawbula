@@ -12,8 +12,8 @@
 //! Glossary (definitions in `peer.rs`, `tunnel_spec.rs`, `tunnel_theorems.rs`,
 //! and `path/kernel.rs`):
 //!
-//! - `Fed`: one sub-step of a peer step — a tunnel step (`Fed::Tunnel`), path
-//!   creation (`Fed::Start`), or path step (`Fed::Path`) — recording states
+//! - `Fed`: one sub-step of a peer step (a tunnel step `Fed::Tunnel`, path
+//!   creation `Fed::Start`, or a path step `Fed::Path`), recording states
 //!   before/after and outputs. `fed` is the ordered trace, `outs(fed)` its
 //!   concatenated outputs.
 //! - `tracks(p1, t0, c0, out0, fed, out, ..)`: every sub-step of `fed` is a
@@ -24,8 +24,14 @@
 //!   `Level::Direct`). `aimed(e, allowed)`: probes and replies target an
 //!   allowed address; punch requests (which disclose local candidates) are sent
 //!   only when some address is allowed.
-//! - `Core::carries(a, token)`: the latest probe or direct-remote challenge of
-//!   `a` carried `token`.
+//! - `Core::carries(a, token)`: the latest probe or remote challenge of `a`
+//!   carried `token`. `Core::known()`: what the path knows, its proofs and
+//!   remembered sources (the remote, the last source acted on, the fallback,
+//!   and the live source).
+//! - Relays are paths: a relay path is an `Addr` of `RELAY_TIER`
+//!   (`Addr::relayed`), `Way::Relay`, probed and promoted like a direct one.
+//! - `RouteTag`: the route word of a session header, the sender's 12-bit
+//!   decision epoch `E` with its `F` (followed) and `P` (poll) bits.
 //! - `held(t, x)`: a slot of tunnel `t` holds session `x`. `ledger(t, out, x)`:
 //!   held in `t` or reported `Removed` in `out`. `primary(t, v, now)`: active
 //!   sending session (`current`, if live). `top`: newest live session the peer
@@ -42,9 +48,10 @@
 //!   this to peer steps where a path send may also advance `last_tx` and arm
 //!   the timer.
 //! - `Facts` (`s`): non-oracle node facts read by the path kernel: `hub`,
-//!   `leads`, `relay`, unanswered data (`dead`), whether the running challenge
-//!   passed its deadline (`late`), and an allowed witness address (`may_punch`,
-//!   `None` below `Level::Direct`).
+//!   `leads`, unanswered data (`dead`), whether the running challenge passed
+//!   its deadline (`late`), an allowed direct witness address (`may_punch`,
+//!   `None` below `Level::Direct`), and the size a promotion target must
+//!   carry (`need`).
 //!
 //! Additional guarantees proved directly on the functions themselves:
 //! - `isolation::{takes, shares_candidates}` match the policy table;
@@ -81,9 +88,12 @@ use crate::book::{
     outranks, reconcile, resolve_slice, retained, shadows, usable, usable_spec,
 };
 #[cfg(verus_keep_ghost)]
-use crate::path::kernel::{Core, Effect, Ev, Facts, aimed, lands};
+use crate::path::kernel::{
+    Core, Effect, Ev, Facts, aimed, at_of, full, lands, newer, prober, promoted, roamed, spaced,
+    way_of,
+};
 #[cfg(verus_keep_ghost)]
-use crate::path::{Addr, Way};
+use crate::path::{Addr, RouteTag, Way};
 #[cfg(verus_keep_ghost)]
 use crate::peer::*;
 #[cfg(verus_keep_ghost)]
@@ -91,9 +101,7 @@ use crate::prefix::{Prefix, lemma_mask_v4, lemma_mask_v6, mask_v4, mask_v6, top 
 #[cfg(verus_keep_ghost)]
 use crate::ratelimit::{Bucket, Op, Rate, TOKEN};
 #[cfg(verus_keep_ghost)]
-use crate::relay::{
-    Forward, Reach, accepts, among, destination, forwarded, held as relay_held, passed, picked,
-};
+use crate::relay::{Forward, Reach, Why as RelayWhy, accepts, among, destination, forwarded};
 #[cfg(verus_keep_ghost)]
 use crate::replay::{LIMIT, REPLAY_WINDOW};
 #[cfg(verus_keep_ghost)]
@@ -114,9 +122,10 @@ verus! {
 
 /// What the path learns in a peer step from `p0` to `p1`:
 /// - `ProbeDenied`: probes and replies target allowed addresses; punches go
-///   out only if some address is allowed.
-/// - Known remotes: any new direct remote is allowed and was already proven or
-///   sent a packet in this step.
+///   out only if some direct address is allowed.
+/// - Known remotes: the path knows only what it knew or heard in this step,
+///   and any new remote was known or sent a packet in this step (and is
+///   allowed if direct).
 /// - `ReplyProvesSource`: every newly proven address `a` is the source of an
 ///   allowed reply sub-step carrying the token of the path's latest probe or
 ///   challenge of `a`.
@@ -163,9 +172,33 @@ pub(crate) proof fn peer_learns<A, C, F: Fn(Addr) -> bool>(
     }
 }
 
-/// `NoEcho`: as leader, the path never follows a packet that has not echoed
-/// its latest move.
-pub(crate) proof fn peer_no_echo<A, C, F: Fn(Addr) -> bool>(
+/// Decision-epoch roaming, for every path sub-step of a peer step:
+/// - `NoYank`, `Roam0RTT`, `LooseNatStops`, `FollowEpoch` (`roamed`): a
+///   roaming packet with an older epoch never moves the remote, the epoch,
+///   or the last source acted on; a new source at our epoch is followed on
+///   that very packet (unless the policy refuses the source: `refuses`; one
+///   it denies is never followed), unless the packet is the second hop of a
+///   mutual follow (it is the first to acknowledge our follow and is itself
+///   marked followed), which never moves us; a newer epoch is adopted on
+///   that very packet, with its source (same policy proviso).
+/// - `SideLaneIsolation`, `PromotionSound`: a probe or reply moves the
+///   remote only by a sound promotion (`promoted`: onto a path it proved at
+///   the size `Facts::need`, capped at `RELAY_FULL` for a relay path
+///   (`full`), while leading or pathless, at a newer epoch of ours) and
+///   otherwise leaves the roaming state (`Core::lane`: the last source acted
+///   on, the live source, the move mark, and the epoch) as
+///   it was.
+/// - Answer spacing (`spaced`): every probe reply goes back to the probe's
+///   source, at least `REPLY_GAP` after the last answer to that path.
+///   Spacing is measured on the advice clock (`Advice::nanos`, the node's
+///   monotonic clock in production): the kernel trusts it only to be what
+///   the reply's `at` stamp records, so the guarantee is relative to that
+///   clock.
+/// - Epoch monotonicity: every path sub-step, ticks included (which may
+///   move more than once), leaves our decision epoch or makes it serially
+///   newer, but a handshake adopting the peer's epoch while we have no path
+///   (epoch sync).
+pub(crate) proof fn peer_roams<A, C, F: Fn(Addr) -> bool>(
     p0: Peer,
     p1: Peer,
     fed: Seq<Fed>,
@@ -182,17 +215,51 @@ pub(crate) proof fn peer_no_echo<A, C, F: Fn(Addr) -> bool>(
     ensures
         forall|i: int|
             0 <= i < fed.len() ==> match #[trigger] fed[i] {
-                Fed::Path { ev, c0, c1, .. } => c0.unechoed(ev, s) ==> c1.way() == c0.way(),
+                Fed::Path { ev, c0, c1, effs, .. } => {
+                    &&& ev matches Ev::Rx { from, tag, first_ack } ==> roamed(
+                        c0,
+                        c1,
+                        from,
+                        tag,
+                        first_ack,
+                        allowed,
+                    )
+                    &&& ev is Probe || ev is Reply ==> if c1.way() != c0.way() {
+                        promoted(c0, c1, s)
+                    } else {
+                        c1.lane() == c0.lane()
+                    }
+                    &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev))
+                    &&& c1.epoch_of() == c0.epoch_of() || newer(c1.epoch_of(), c0.epoch_of()) || (
+                    ev is Handshake && c0.way() == Way::None)
+                },
                 _ => true,
             },
 {
     lemma_tracks_inv(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed);
     lemma_path_steps(p0.tunnel, core_of(p0.path), fed, v, now, s, view, allowed);
+    assert forall|i: int| 0 <= i < fed.len() implies match #[trigger] fed[i] {
+        Fed::Path { ev, c0, c1, effs, .. } => {
+            &&& ev matches Ev::Rx { from, tag, first_ack } ==> roamed(c0, c1, from, tag, first_ack, allowed)
+            &&& ev is Probe || ev is Reply ==> if c1.way() != c0.way() {
+                promoted(c0, c1, s)
+            } else {
+                c1.lane() == c0.lane()
+            }
+            &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev))
+            &&& c1.epoch_of() == c0.epoch_of() || newer(c1.epoch_of(), c0.epoch_of()) || (
+            ev is Handshake && c0.way() == Way::None)
+        },
+        _ => true,
+    } by {
+        assert(path_kept(fed[i], s, allowed));
+    }
 }
 
-/// Isolation: when nothing is allowed (below `Level::Direct`), a peer step
-/// emits no probes, replies, or punches, adopts no new direct remote, and
-/// proves no new address.
+/// Isolation: when no direct address is allowed (below `Level::Direct`), a
+/// peer step emits no punches and no probes or replies to direct addresses,
+/// adopts no new direct remote, and proves no new direct address (relay
+/// paths stay available).
 pub(crate) proof fn peer_isolation<A, C, F: Fn(Addr) -> bool>(
     p0: Peer,
     p1: Peer,
@@ -207,23 +274,32 @@ pub(crate) proof fn peer_isolation<A, C, F: Fn(Addr) -> bool>(
 )
     requires
         tracks(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed),
-        forall|a: Addr, b: bool| allowed.ensures((a,), b) ==> !b,
+        forall|a: Addr, b: bool| !a.relayed() && allowed.ensures((a,), b) ==> !b,
     ensures
         forall|i: int|
-            out0.len() <= i < out.len() ==> !(#[trigger] out[i] is Path && (out[i]->Path_0 is Probe
-                || out[i]->Path_0 is Reply || out[i]->Path_0 is Punch)),
+            out0.len() <= i < out.len() ==> !(#[trigger] out[i] is Path && (out[i]->Path_0 is Punch
+                || out[i]->Path_0 is Probe && !out[i]->Path_0->Probe_to.relayed()
+                || out[i]->Path_0 is Reply && !out[i]->Path_0->Reply_to.relayed())),
         p1.path is Some ==> {
             let k = p1.path.unwrap().core;
             &&& k.way() is Direct ==> p0.path is Some && k.way() == p0.path.unwrap().core.way()
-            &&& k.proofs().subset_of(proofs_of(core_of(p0.path)))
+            &&& forall|a: Addr|
+                #[trigger] k.proofs().contains(a) && !a.relayed() ==> proofs_of(
+                    core_of(p0.path),
+                ).contains(a)
         },
 {
     peer_learns(p0, p1, fed, out0, out, v, now, s, view, allowed);
     lemma_nothing_replied(fed, allowed);
+    lemma_tracks_inv(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed);
+    if p1.path is Some {
+        p1.path.unwrap().core.lemma_way_ok();
+    }
     assert forall|i: int| out0.len() <= i < out.len() implies !(#[trigger] out[i] is Path && (
-    out[i]->Path_0 is Probe || out[i]->Path_0 is Reply || out[i]->Path_0 is Punch)) by {
+    out[i]->Path_0 is Punch || out[i]->Path_0 is Probe && !out[i]->Path_0->Probe_to.relayed()
+        || out[i]->Path_0 is Reply && !out[i]->Path_0->Reply_to.relayed())) by {
         if out[i] is Path && out[i]->Path_0 is Punch {
-            let a = choose|a: Addr| #[trigger] allowed.ensures((a,), true);
+            let a = choose|a: Addr| !a.relayed() && #[trigger] allowed.ensures((a,), true);
         }
     }
 }
@@ -262,7 +338,8 @@ pub(crate) proof fn ratelimit_window(b: Bucket, r: Rate, ops: Seq<Op>, dt: nat)
     crate::ratelimit::granted_within_window(b, r, ops, dt);
 }
 
-/// Relay forwarding, acceptance, and selection rules (`relay::{forward, accept, pick}`):
+/// Relay forwarding and acceptance rules (`relay::{forward, accept}`; the
+/// relay is stateless and sends nothing back):
 /// 1. forwards stamp the authenticated sender (`sender[0]`), never `dest`;
 /// 2. only a relay forwards;
 /// 3. `dest` is in the relay's networks,
@@ -271,11 +348,11 @@ pub(crate) proof fn ratelimit_window(b: Bucket, r: Rate, ops: Seq<Op>, dt: nat)
 /// 6. forwarding requires a direct path;
 /// 7. budget is charged iff `dest` is valid and directly reachable, and
 ///    forwarding requires the charge to succeed;
-/// 8. unreachable destinations report `Unreachable` (`connect` iff `Missing`)
-///    without charging budget (`relay::notice` gates notifications);
+/// 8. a valid destination without a direct path is dropped (`Unreachable`)
+///    without charging budget;
 /// 9. destinations accept only from a trusted relay stamping one of the peer's
-///    addresses; and `pick` selects the first relay neither held nor unusable.
-pub(crate) proof fn relay_rules<A, F: FnOnce() -> bool, H: Fn(A) -> Option<u64>, U: Fn(A) -> bool>(
+///    addresses.
+pub(crate) proof fn relay_rules<A, F: FnOnce() -> bool>(
     am_relay: bool,
     in_networks: bool,
     is_me: bool,
@@ -289,15 +366,9 @@ pub(crate) proof fn relay_rules<A, F: FnOnce() -> bool, H: Fn(A) -> Option<u64>,
     ours_for_peer: bool,
     stamp: A,
     peer_addrs: Seq<A>,
-    relays: Seq<A>,
-    held_until: H,
-    now: u64,
-    usable: U,
-    i: Option<usize>,
 )
     requires
         forwarded(am_relay, in_networks, is_me, reach, sender, dest, b0, b1, r),
-        picked(relays, held_until, now, usable, i),
     ensures
         r is Send ==> {
             &&& r->stamp == sender[0] && r->stamp != dest  // 1
@@ -310,22 +381,12 @@ pub(crate) proof fn relay_rules<A, F: FnOnce() -> bool, H: Fn(A) -> Option<u64>,
         },
         (b1 is None) == (destination(am_relay, in_networks, is_me, sender, dest) && reach
             == Reach::Direct),  // 7
-        r is Unreachable ==> destination(am_relay, in_networks, is_me, sender, dest) && reach
-            != Reach::Direct && r->connect == (reach == Reach::Missing) && b1 == b0,  // 8
+        destination(am_relay, in_networks, is_me, sender, dest) && reach != Reach::Direct ==> r
+            == Forward::<A>::Drop(RelayWhy::Unreachable) && b1 == b0,  // 8
         accepts(own, ours_for_peer, stamp, peer_addrs) == ((own || ours_for_peer) && among(
             peer_addrs,
             stamp,
         )),  // 9
-        i matches Some(k) ==> {
-            &&& k < relays.len()
-            &&& exists|h: Option<u64>|
-                #![trigger held_until.ensures((relays[k as int],), h)]
-                held_until.ensures((relays[k as int],), h) && !relay_held(h, now)
-            &&& usable.ensures((relays[k as int],), true)
-            &&& forall|j: int| 0 <= j < k ==> passed(#[trigger] relays[j], held_until, now, usable)
-        },
-        i is None ==> forall|j: int|
-            0 <= j < relays.len() ==> passed(#[trigger] relays[j], held_until, now, usable),
 {
 }
 
@@ -402,7 +463,7 @@ pub(crate) proof fn prefix_cidr(ip4: u32, len4: u8, a4: u32, ip6: u128, len6: u8
 /// - Held network changes: `NetworkChange` without a primary session is held,
 ///   then cleared and replayed right before `TrafficCheck` once a primary
 ///   exists (unless the last session was dropped meanwhile).
-pub(crate) proof fn peer_hand_offs<A, C, H: Fn(u32) -> (Option<Addr>, Vec<Addr>)>(
+pub(crate) proof fn peer_hand_offs<A, C, H: Fn(u32) -> (Option<Addr>, Vec<Addr>, u16)>(
     p0: Peer,
     ev: In,
     v: Snapshot<A, C>,
@@ -447,8 +508,10 @@ pub(crate) proof fn peer_hand_offs<A, C, H: Fn(u32) -> (Option<Addr>, Vec<Addr>)
 }
 
 /// Outage recovery (path half): any path step expiring a remote is a tick
-/// starting on that challenged direct remote and leaving it for a proven
-/// allowed path, the relay, or none (`tunnel_outage` is the tunnel half).
+/// starting on that challenged remote (direct or relayed) and leaving it for
+/// a path it had proven (allowed if direct) at the full size `Facts::need`
+/// (capped at `RELAY_FULL` for a relay path: `full`), or none
+/// (`tunnel_outage` is the tunnel half).
 /// Non-vacuous: `Core::step` sets `expired` whenever `Facts::late` holds
 /// (`witness_expiry`).
 pub(crate) proof fn peer_recovers<A, C, F: Fn(Addr) -> bool>(
@@ -470,16 +533,28 @@ pub(crate) proof fn peer_recovers<A, C, F: Fn(Addr) -> bool>(
             0 <= i < fed.len() ==> match #[trigger] fed[i] {
                 Fed::Path { ev, c0, c1, expired: Some(r), .. } => {
                     &&& ev is Tick
-                    &&& c0.way() == Way::Direct(r)
-                    &&& c1.way() != Way::Direct(r)
-                    &&& c1.way() is Direct ==> c0.proofs().contains(c1.way()->Direct_0)
-                        && allowed.ensures((c1.way()->Direct_0,), true)
+                    &&& at_of(c0.way()) == Some(r)
+                    &&& at_of(c1.way()) != Some(r)
+                    &&& lands(c1.way(), c0.proofs(), allowed)
+                    &&& full(c1, s)
                 },
                 _ => true,
             },
 {
     lemma_tracks_inv(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed);
     lemma_path_steps(p0.tunnel, core_of(p0.path), fed, v, now, s, view, allowed);
+    assert forall|i: int| 0 <= i < fed.len() implies match #[trigger] fed[i] {
+        Fed::Path { ev, c0, c1, expired: Some(r), .. } => {
+            &&& ev is Tick
+            &&& at_of(c0.way()) == Some(r)
+            &&& at_of(c1.way()) != Some(r)
+            &&& lands(c1.way(), c0.proofs(), allowed)
+            &&& full(c1, s)
+        },
+        _ => true,
+    } by {
+        assert(path_kept(fed[i], s, allowed));
+    }
 }
 
 // ===================================================================
@@ -803,6 +878,7 @@ fn facts(id: u32, initiator: bool, t0: Instant, rx: Option<Instant>) -> (f: TFac
         created: t0,
         from: (),
         cands: (),
+        epoch: 0,
         last_rx: rx,
         expires: None,
         spent: false,
@@ -1008,12 +1084,27 @@ impl crate::path::kernel::Advice<Instant> for Still {
         self.now
     }
 
-    fn token(&mut self) -> u128 {
-        1
+    fn nanos(&self) -> u64 {
+        self.now.as_nanos()
     }
 
-    fn usable(&self, a: Addr) -> bool {
+    fn held(&self, c: &Core<Instant>, a: Addr) -> bool {
         false
+    }
+
+    fn size(&self, c: &Core<Instant>, a: Addr) -> u16 {
+        0
+    }
+
+    fn revert_due(&self, ch: &crate::path::kernel::Challenge<Instant>, live: Instant) -> bool {
+        false
+    }
+
+    fn strike(&mut self, a: Addr) {
+    }
+
+    fn token(&mut self) -> u128 {
+        1
     }
 
     fn public(&self, a: Addr) -> bool {
@@ -1054,6 +1145,10 @@ impl crate::path::kernel::Advice<Instant> for Still {
 
     fn recover_targets(&self, c: &Core<Instant>) -> Vec<Addr> {
         Vec::new()
+    }
+
+    fn usable(&self, a: Addr) -> bool {
+        false
     }
 
     fn trim(&self, c: &Core<Instant>) -> Vec<Addr> {
@@ -1131,7 +1226,7 @@ impl crate::path::kernel::Advice<Instant> for Still {
         false
     }
 
-    fn measured(&mut self, at: Instant) {
+    fn measured(&mut self, a: Addr, at: Instant) {
     }
 }
 
@@ -1151,7 +1246,8 @@ impl Env for Still {
 }
 
 /// `peer_hand_offs`' and `peer_learns`' premises hold of a real peer step,
-/// which reaches the hand-offs: a new peer answers a relayed handshake
+/// which reaches the hand-offs: a new peer answers a handshake from no known
+/// path
 /// (session 1), so the tunnel holds the session, a path starts, and the path
 /// hears the session's `Handshake`.
 #[allow(dead_code)]
@@ -1162,11 +1258,11 @@ fn witness_peer_step() {
     let ghost p0 = p;
     let v = snap(facts(1, false, t, None));
     let sight = Sight {
-        facts: Facts { hub: false, leads: false, relay: true, dead: false, late: false, may_punch: None },
+        facts: Facts { hub: false, leads: false, dead: false, late: false, may_punch: None, need: 0 },
         view: Vec::new(),
     };
     let allowed = |a: Addr| -> (r: bool) { true };
-    let hs = |s: u32| -> (r: (Option<Addr>, Vec<Addr>)) { (None, Vec::new()) };
+    let hs = |s: u32| -> (r: (Option<Addr>, Vec<Addr>, u16)) { (None, Vec::new(), 0) };
     let mut env = Still { now: t };
     let mut out: Vec<Out> = Vec::new();
     let ev = In::Tunnel(Event::Answered(1));
@@ -1211,11 +1307,17 @@ fn witness_expiry() {
         { true };
     let mut c: Core<Instant> = Core::new(t);
     let mut out: Vec<Effect> = Vec::new();
-    c.start(t, Some(a), &mut out, &allowed);
+    c.start(t, Some(a), 0, &mut out, &allowed);
     let mut adv = Still { now: t };
     let view: Vec<Addr> = Vec::new();
-    let calm = Facts { hub: false, leads: false, relay: true, dead: false, late: false, may_punch: None };
-    let hs = Ev::Handshake { from: Some(b), message2: false, cands: Vec::new(), dead: false };
+    let calm = Facts { hub: false, leads: false, dead: false, late: false, may_punch: None, need: 0 };
+    let hs = Ev::Handshake {
+        from: Some(b),
+        message2: false,
+        cands: Vec::new(),
+        dead: false,
+        epoch: 0,
+    };
     c.step(hs, calm, &view, &mut adv, &allowed, &mut out);
     let ghost c1 = c;
     let late = Facts { late: true, ..calm };
@@ -1223,7 +1325,85 @@ fn witness_expiry() {
     proof {
         assert(c1.expiry() is Some && c1.expiry().unwrap().0 == a);
         assert(expired == Some(a));
-        assert(c.way() != Way::Direct(a));
+        assert(at_of(c.way()) != Some(a));
+    }
+}
+
+/// `peer_roams`' roaming cases are reached (`roamed`), each on its strong
+/// branch: on a path to `a` at epoch 2, an older epoch from `b` is held
+/// (`NoYank`); a new source `b` at our epoch is followed on that very packet
+/// (`Roam0RTT`), and a newer epoch from `b` is adopted with its source on
+/// that very packet (`FollowEpoch`), since the policy admits `b`; a source
+/// the policy denies is not followed; with no path, an allowed source is
+/// adopted as a followed move, and the first acknowledgement of it from
+/// another source, itself marked followed, is the second hop of a mutual
+/// follow, which never moves us (`LooseNatStops`).
+#[allow(dead_code)]
+fn witness_roam() {
+    let t = Instant::from_nanos(1_000_000_000);
+    let a = Addr { tier: 1, ip: 1, port: 1, flow: 0, scope: 0 };
+    let b = Addr { tier: 1, ip: 2, port: 1, flow: 0, scope: 0 };
+    let allowed = |x: Addr| -> (r: bool)
+        ensures
+            r,
+        { true };
+    let only_a = |x: Addr| -> (r: bool)
+        ensures
+            r == (x == a),
+        { x == a };
+    let mut adv = Still { now: t };
+    let view: Vec<Addr> = Vec::new();
+    let calm = Facts { hub: false, leads: false, dead: false, late: false, may_punch: None, need: 0 };
+    let mut out: Vec<Effect> = Vec::new();
+    let old_tag = RouteTag { epoch: 1, followed: false, poll: false };
+    let our_tag = RouteTag { epoch: 2, followed: false, poll: false };
+    let new_tag = RouteTag { epoch: 5, followed: false, poll: false };
+    // NoYank.
+    let mut c: Core<Instant> = Core::new(t);
+    c.start(t, Some(a), 2, &mut out, &allowed);
+    let ghost c0 = c;
+    c.step(Ev::Rx { from: Some(b), tag: old_tag, first_ack: false }, calm, &view, &mut adv, &allowed, &mut out);
+    let ghost c1 = c;
+    // Roam0RTT, followed now.
+    let mut e: Core<Instant> = Core::new(t);
+    e.start(t, Some(a), 2, &mut out, &allowed);
+    let ghost e0 = e;
+    e.step(Ev::Rx { from: Some(b), tag: our_tag, first_ack: false }, calm, &view, &mut adv, &allowed, &mut out);
+    let ghost e1 = e;
+    // FollowEpoch, adopted with its source now.
+    let mut d: Core<Instant> = Core::new(t);
+    d.start(t, Some(a), 2, &mut out, &allowed);
+    let ghost d0 = d;
+    d.step(Ev::Rx { from: Some(b), tag: new_tag, first_ack: false }, calm, &view, &mut adv, &allowed, &mut out);
+    let ghost d1 = d;
+    // A source the policy denies: not followed.
+    let mut g: Core<Instant> = Core::new(t);
+    g.start(t, Some(a), 2, &mut out, &only_a);
+    let ghost g0 = g;
+    g.step(Ev::Rx { from: Some(b), tag: our_tag, first_ack: false }, calm, &view, &mut adv, &only_a, &mut out);
+    let ghost g1 = g;
+    // Adopt, then LooseNatStops.
+    let mut f: Core<Instant> = Core::new(t);
+    f.step(Ev::Rx { from: Some(a), tag: our_tag, first_ack: false }, calm, &view, &mut adv, &allowed, &mut out);
+    let ghost f1 = f;
+    let hop_tag = RouteTag { epoch: 2, followed: true, poll: false };
+    f.step(Ev::Rx { from: Some(b), tag: hop_tag, first_ack: true }, calm, &view, &mut adv, &allowed, &mut out);
+    let ghost f2 = f;
+    proof {
+        assert(c0.way() == Way::Direct(a) && c0.epoch_of() == 2 && c0.heard_of() == Some(a));
+        assert(!newer(1, 2));
+        assert(c1.way() == c0.way() && c1.epoch_of() == 2 && c1.heard_of() == Some(a));
+        assert(e0.way() == Way::Direct(a) && e0.epoch_of() == 2 && e0.heard_of() == Some(a));
+        assert(e1.way() == Way::Direct(b));
+        assert(d0.way() == Way::Direct(a) && d0.epoch_of() == 2);
+        assert(newer(5, 2));
+        assert(d1.epoch_of() == 5 && d1.way() == Way::Direct(b));
+        assert(g0.way() == Way::Direct(a) && g0.epoch_of() == 2);
+        assert(g1.way() == Way::Direct(a));
+        assert(newer(2, 0));
+        assert(f1.way() == Way::Direct(a) && f1.heard_of() == Some(a) && f1.epoch_of() == 2);
+        assert(f1.marked_of() && !f1.mine_of());
+        assert(f2.way() == Way::Direct(a));
     }
 }
 
@@ -1249,11 +1429,11 @@ fn witness_calm_forever() {
     }
     let later = Instant::from_nanos(u64::MAX);
     let sight = Sight {
-        facts: Facts { hub: false, leads: false, relay: true, dead: false, late: false, may_punch: None },
+        facts: Facts { hub: false, leads: false, dead: false, late: false, may_punch: None, need: 0 },
         view: Vec::new(),
     };
     let allowed = |a: Addr| -> (r: bool) { true };
-    let hs = |s: u32| -> (r: (Option<Addr>, Vec<Addr>)) { (None, Vec::new()) };
+    let hs = |s: u32| -> (r: (Option<Addr>, Vec<Addr>, u16)) { (None, Vec::new(), 0) };
     let mut env = Still { now: later };
     let mut out: Vec<Out> = Vec::new();
     let Ghost(fed) = p.step(

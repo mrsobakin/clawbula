@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::sim::{Ca, Datagram, Sim, merged, node_cfg, udp_packet};
 use super::*;
-use crate::node::path::RolePreference;
+use crate::node::path::{Remote, RolePreference};
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
@@ -449,22 +449,98 @@ fn dead_peer_starts_handshakes() {
     assert!(sim.ping_pong(a, b, 5, 6));
 }
 
+/// From cutting `b -> a`, right after `a`'s first challenge of a one-way
+/// flow is answered, to `a`'s next challenge; with `data`, `b` sends one
+/// data packet first (it ends the quiet grace).
+fn next_challenge(data: bool) -> Duration {
+    let Pair { mut sim, a, b } = pair();
+    assert!(sim.ping_pong(a, b, 1, 2));
+    let challenging = |sim: &Sim| {
+        sim.node(a)
+            .hostmap
+            .by_vpn_addr(ip("10.0.0.2"))
+            .and_then(|h| h.with_path(|m| m.challenging()))
+            == Some(true)
+    };
+    let mut i = 0u16;
+    let mut send_a = |sim: &mut Sim| {
+        i += 1;
+        sim.send_tun(
+            a,
+            &udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, i, b"a->b"),
+        );
+        sim.advance(ms(100), ms(100));
+    };
+    // `b` answers the one-way flow only by passive keepalive, later than
+    // the 3-RTT window: `a` challenges, and the challenge is answered (in
+    // one step: seen on the wire).
+    let replied = std::rc::Rc::new(std::cell::Cell::new(false));
+    let r = replied.clone();
+    sim.drop_fn = Some(Box::new(move |d| {
+        r.set(
+            r.get() || crate::wiretap::kind(&d.data) == Some(crate::wiretap::Sent::PathProbeReply),
+        );
+        false
+    }));
+    for _ in 0..300 {
+        send_a(&mut sim);
+        if replied.get() && !challenging(&sim) {
+            break;
+        }
+    }
+    assert!(replied.get() && !challenging(&sim), "a challenge answered");
+    if data {
+        let p = udp_packet(ip("10.0.0.2"), ip("10.0.0.1"), 2, 1, b"b->a");
+        sim.send_tun(b, &p);
+        assert!(sim.nodes[a].take_tun().contains(&p));
+    }
+    let pb = sim.nodes[b].addr;
+    sim.drop_fn = Some(Box::new(move |d| d.src == pb));
+    let cut = sim.now.mono;
+    for _ in 0..300 {
+        send_a(&mut sim);
+        if challenging(&sim) {
+            return sim.now.mono - cut;
+        }
+    }
+    panic!("never challenged again");
+}
+
+/// A peer that answered a challenge but sent no data since gets the quiet
+/// grace (`QUIET_SUSPECT`: it may answer only by passive keepalive); its
+/// next data packet ends the grace, so a cut is suspected within the 3-RTT
+/// window again.
+#[test]
+fn peer_data_ends_the_quiet_grace() {
+    let quiet = next_challenge(false);
+    let heard = next_challenge(true);
+    let slack = ms(500);
+    assert!(
+        quiet + slack >= super::path::QUIET_SUSPECT && quiet <= super::path::QUIET_SUSPECT + slack,
+        "quiet: {quiet:?}"
+    );
+    assert!(heard <= super::path::SUSPECT.1 + slack, "heard: {heard:?}");
+}
+
+/// A one-way flow is answered only by passive keepalives: its first
+/// unanswered data is challenged once, after which quiet-peer grace
+/// (`QUIET_SUSPECT > KEEPALIVE_LATEST`) prevents further challenges.
 #[test]
 fn passive_keepalive() {
+    use crate::wiretap::Sent;
+    type Log = std::rc::Rc<std::cell::RefCell<Vec<(Duration, usize, bool, Option<Sent>)>>>;
     let Pair { mut sim, a, b } = pair();
     assert!(sim.ping_pong(a, b, 1, 2));
     let a_addr = sim.nodes[a].addr;
-    let b_to_a: std::rc::Rc<std::cell::RefCell<Vec<(Duration, usize)>>> = Default::default();
-    let log = b_to_a.clone();
+    let log: Log = Default::default();
     let start = sim.now.mono;
     let clock = std::rc::Rc::new(std::cell::Cell::new(start));
-    let c = clock.clone();
+    let (l, c) = (log.clone(), clock.clone());
+    // Every datagram, unfiltered: (time, size, to a, kind).
     sim.drop_fn = Some(Box::new(move |d| {
-        // Exclude probe replies triggered by a's initial path challenge.
-        let reply = crate::wiretap::kind(&d.data) == Some(crate::wiretap::Sent::PathProbeReply);
-        if d.dst == a_addr && !reply {
-            log.borrow_mut().push((c.get() - start, d.data.len()));
-        }
+        let kind = crate::wiretap::kind(&d.data);
+        l.borrow_mut()
+            .push((c.get() - start, d.data.len(), d.dst == a_addr, kind));
         false
     }));
     for t in 0..60u64 {
@@ -473,26 +549,53 @@ fn passive_keepalive() {
         sim.advance(Duration::from_secs(1), ms(250));
         clock.set(sim.now.mono);
     }
-    let sent = b_to_a.borrow().clone();
-    // ~1 keepalive per 10 s (KEEPALIVE_TIMEOUT +/-20% plus check jitter).
-    assert!((3..=9).contains(&sent.len()), "{sent:?}");
-    for w in sent.windows(2) {
+    let flow = std::mem::take(&mut *log.borrow_mut());
+    let probes: Vec<Duration> = (flow.iter())
+        .filter(|x| !x.2 && x.3 == Some(Sent::PathProbe))
+        .map(|x| x.0)
+        .collect();
+    // One challenge, of the flow's first unanswered data, and no other.
+    assert_eq!(probes.len(), 1, "one initial challenge: {flow:?}");
+    assert!(
+        probes[0] <= super::path::SUSPECT.1 + Duration::from_secs(1),
+        "the initial one: {flow:?}"
+    );
+    let b_to_a: Vec<(Duration, usize)> =
+        (flow.iter()).filter(|x| x.2).map(|x| (x.0, x.1)).collect();
+    let replies = (flow.iter())
+        .filter(|x| x.2 && x.3 == Some(Sent::PathProbeReply))
+        .count();
+    assert_eq!(replies, 1, "the challenge is answered: {flow:?}");
+    // The reply, then ~1 keepalive per 10 s (KEEPALIVE_TIMEOUT +/-20% plus
+    // check jitter): nothing else goes back to a.
+    assert!((4..=10).contains(&b_to_a.len()), "{b_to_a:?}");
+    for w in b_to_a.windows(2) {
         let gap = w[1].0 - w[0].0;
         assert!(
             gap >= Duration::from_secs(6) && gap <= Duration::from_secs(15),
-            "{sent:?}"
+            "{b_to_a:?}"
         );
     }
-    let mut sizes: Vec<usize> = sent.iter().map(|x| x.1).collect();
+    let mut sizes: Vec<usize> = (flow.iter())
+        .filter(|x| x.2 && x.3 != Some(Sent::PathProbeReply))
+        .map(|x| x.1)
+        .collect();
     sizes.sort();
     sizes.dedup();
-    assert!(sizes.len() > 1, "keepalive sizes vary: {sent:?}");
+    assert!(sizes.len() > 1, "keepalive sizes vary: {b_to_a:?}");
     assert_eq!(sim.node(a).stats.rekeys_started.load(Ordering::Relaxed), 0);
 
-    b_to_a.borrow_mut().clear();
+    // Idle: at most one final keepalive and no challenge. Use 250 ms steps
+    // (< the 500 ms `QUIET_SUSPECT - KEEPALIVE_LATEST` margin; real wheels are 50 ms).
     let before = sim.delivered;
-    sim.advance(Duration::from_secs(60), Duration::from_secs(1));
-    assert!(b_to_a.borrow().len() <= 1, "at most the last keepalive");
+    sim.advance(Duration::from_secs(60), ms(250));
+    let idle = std::mem::take(&mut *log.borrow_mut());
+    assert!(idle.len() <= 1, "at most the last keepalive: {idle:?}");
+    assert!(
+        idle.iter()
+            .all(|x| x.2 && x.3 != Some(Sent::PathProbeReply)),
+        "{idle:?}"
+    );
     assert!(sim.delivered - before <= 1);
     assert!(sim.tunnel(a, b) && sim.tunnel(b, a));
     sim.advance(Duration::from_secs(120), Duration::from_secs(1));
@@ -1072,7 +1175,7 @@ fn unauthenticated_input_gets_no_answer() {
         &other,
         sim.node(b).pki.credential.keys.public(),
         9,
-        (sim.now.unix_nanos, RolePreference::Either),
+        (sim.now.unix_nanos, RolePreference::Either, 0),
         &[],
         crate::handshake::Pad::Random,
     )
@@ -1249,8 +1352,9 @@ mod session_helpers {
             reply: None,
             expires: false,
             peer: node.with_control(|ctl| ctl.tunnels.entry(vpn)),
-            remote: Some("203.0.113.9:31000".parse().unwrap()),
+            remote: Remote::Direct("203.0.113.9:31000".parse().unwrap()),
             cands: Default::default(),
+            peer_epoch: 0,
             roles: (RolePreference::Either, RolePreference::Either),
             level: crate::config::Level::Direct,
             epoch: 0,
@@ -1313,18 +1417,24 @@ fn connection_manager_timers() {
     tunnel_tick(&node, t30, vpn, &mut sink);
     assert!(sink.udp.is_empty());
 
+    // The dead-peer timer (`DEAD_PEER_TIMEOUT`, 20 s) runs from the first
+    // unanswered send: not yet past 19 s, and an answer disarms it.
     hi.timers.on_send(t30.mono, true);
-    let t44 = t30.advance(Duration::from_secs(14));
-    tunnel_tick(&node, t44, vpn, &mut sink);
+    let t49 = t30.advance(Duration::from_secs(19));
+    tunnel_tick(&node, t49, vpn, &mut sink);
     assert!(node.pending_handshake(vpn).is_none());
-    hi.timers.on_receive(t44.mono, false, true);
-    let t46 = t30.advance(Duration::from_secs(16));
-    tunnel_tick(&node, t46, vpn, &mut sink);
-    assert!(node.pending_handshake(vpn).is_none());
-    hi.timers.on_send(t46.mono, true);
-    hi.timers.on_send(t46.mono + Duration::from_secs(5), true);
-    let t62 = t46.advance(Duration::from_secs(16));
-    tunnel_tick(&node, t62, vpn, &mut sink);
+    hi.timers.on_receive(t49.mono, false, true);
+    let t51 = t30.advance(Duration::from_secs(21));
+    tunnel_tick(&node, t51, vpn, &mut sink);
+    assert!(node.pending_handshake(vpn).is_none(), "disarmed");
+    // Later sends do not push it back.
+    hi.timers.on_send(t51.mono, true);
+    hi.timers.on_send(t51.mono + Duration::from_secs(5), true);
+    let t70 = t51.advance(Duration::from_secs(19));
+    tunnel_tick(&node, t70, vpn, &mut sink);
+    assert!(node.pending_handshake(vpn).is_none(), "not yet");
+    let t72 = t51.advance(Duration::from_secs(21));
+    tunnel_tick(&node, t72, vpn, &mut sink);
     assert!(
         node.pending_handshake(vpn).is_some(),
         "dead peer: handshake"
@@ -1424,8 +1534,9 @@ fn connection_manager_disconnect_invalid() {
         reply: None,
         expires: false,
         peer: node.with_control(|ctl| ctl.tunnels.entry(hi.vpn_addrs[0])),
-        remote: None,
+        remote: Remote::None,
         cands: Default::default(),
+        peer_epoch: 0,
         roles: (RolePreference::Either, RolePreference::Either),
         level: crate::config::Level::Direct,
         epoch: 0,
@@ -2316,7 +2427,7 @@ fn max_size_host(ca: &Ca) -> (crate::pki::PkiMaterial, crate::cert::Certificate)
 }
 
 #[test]
-fn lighthouse_records_reflexive_and_holds_relay() {
+fn lighthouse_records_reflexive_and_relays() {
     let mut sim = Sim::new();
     let ca = Ca::new(sim.now);
     let (ml, _) = ca.host("lh", &["10.0.0.100/24"], &[], &[]);
@@ -2340,16 +2451,10 @@ fn lighthouse_records_reflexive_and_holds_relay() {
         "reflexive {nat_a} missing from {cands:?}"
     );
 
-    // Establish A <-> B through the relay, then verify a RelayControl unreachable
-    // notice from L holds back `lh`.
+    // A <-> B: the lighthouse is the tunnel's one relay path, and never a
+    // relay path of its own tunnel.
     assert!(sim.ping_pong(a, b, 1, 2));
     let hi_b = sim.node(a).hostmap.by_vpn_addr(ip("10.0.0.2")).unwrap();
-    let hi_l = sim.node(a).hostmap.by_vpn_addr(lh).unwrap();
-    assert_eq!(hi_b.relay_state.relay_addrs(), vec![lh]);
-    let notice = crate::codec::encode_relay_control(ip("10.0.0.2"));
-    let held = sim.with_node(a, |n, now, out| {
-        n.with_control(|c| n.handle_control_msg(c, now, &hi_l, &notice, out));
-        hi_b.relay_state.load().held_until(lh).is_some()
-    });
-    assert!(held, "relay held back after unreachable notice");
+    assert_eq!(sim.node(a).relays_for(&hi_b.vpn_addrs), vec![lh]);
+    assert!(sim.node(a).relays_for(&[lh]).is_empty());
 }

@@ -15,6 +15,7 @@ use std::net::IpAddr;
 
 use clawbula_machines::node::{self, Route};
 
+use super::path::Remote;
 pub use super::path::{IDLE_PUNCH_AFTER, PunchReason};
 use super::send::Msg;
 use super::{Control, Node, Transmit};
@@ -58,10 +59,21 @@ impl Node {
         let mut buf = Vec::new();
         let snap = hi.path.load();
         let (mut direct, mut relayed) = (false, false);
-        for to in node::punch(snap.remote(), self.find_relay(&hi, now.mono)) {
+        let relay = self.some_relay(&hi, &snap, now.mono);
+        // Anti-amplification: a direct remote that has not answered since we
+        // moved to it gets no punch request (it carries our candidates); the
+        // relay does.
+        let direct_to = snap.direct().filter(|_| snap.gates.confirmed);
+        for to in node::punch(direct_to, relay) {
             match to {
-                Route::To(a) => direct = self.send_to(now, &hi, &snap, Some(a), msg, &mut buf, out),
-                Route::Relay(_) => relayed = self.send_relayed(now, &hi, &snap, msg, &mut buf, out),
+                Route::To(a) => {
+                    let to = Some(Remote::Direct(a));
+                    direct = self.send_to(now, &hi, &snap, to, msg, &mut buf, out);
+                }
+                Route::Relay(r) => {
+                    let to = Some(Remote::Relay(r));
+                    relayed = self.send_to(now, &hi, &snap, to, msg, &mut buf, out);
+                }
                 Route::Nowhere => {}
             }
         }

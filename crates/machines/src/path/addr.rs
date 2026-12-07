@@ -7,15 +7,18 @@
 //! [`addr_order`](super::discovery::addr_order).
 
 use core::cmp::Ordering;
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use vstd::prelude::*;
 
+use super::Remote;
+
 verus! {
 
-/// A socket address ordered as `addr_order` orders it: IPv6 (`tier` 0), then
+/// A path address ordered as `addr_order` orders it: IPv6 (`tier` 0), then
 /// public IPv4 (1), then private IPv4 (2); then IP, port, IPv6 flow
-/// information, and scope.
+/// information, and scope. A relay path is tier [`RELAY_TIER`], named by the
+/// relay's IP (IPv4 as IPv4-mapped IPv6) with port, flow, and scope zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Structural)]
 pub struct Addr {
     pub tier: u8,
@@ -23,6 +26,23 @@ pub struct Addr {
     pub port: u16,
     pub flow: u32,
     pub scope: u32,
+}
+
+/// The tier of relay paths (after every direct tier).
+pub const RELAY_TIER: u8 = 3;
+
+impl Addr {
+    pub open spec fn relayed(self) -> bool {
+        self.tier == RELAY_TIER
+    }
+
+    /// Whether this names a relay path.
+    pub fn is_relay(self) -> (r: bool)
+        ensures
+            r == self.relayed(),
+    {
+        self.tier == RELAY_TIER
+    }
 }
 
 pub open spec fn p16() -> int {
@@ -135,8 +155,49 @@ impl Addr {
         }
     }
 
+    /// The path through relay `ip`.
+    pub fn relay(ip: IpAddr) -> Addr {
+        let ip = match ip {
+            IpAddr::V4(v4) => v4.to_ipv6_mapped(),
+            IpAddr::V6(v6) => v6,
+        };
+        Addr {
+            tier: RELAY_TIER,
+            ip: u128::from(ip),
+            port: 0,
+            flow: 0,
+            scope: 0,
+        }
+    }
+
+    /// The relay's IP of a relay path.
+    pub fn relay_ip(self) -> IpAddr {
+        Ipv6Addr::from(self.ip).to_canonical()
+    }
+
+    /// The [`Remote`] this address names.
+    pub fn remote(self) -> Remote {
+        if self.tier == RELAY_TIER {
+            Remote::Relay(self.relay_ip())
+        } else {
+            Remote::Direct(self.socket())
+        }
+    }
+
+    /// The path a [`Remote`] names, if any.
+    pub fn of_remote(r: Remote) -> Option<Addr> {
+        match r {
+            Remote::None => None,
+            Remote::Relay(ip) => Some(Addr::relay(ip)),
+            Remote::Direct(a) => Some(Addr::of(a)),
+        }
+    }
+
+    /// The socket address (for a relay path: the relay's IP, port 0).
     pub fn socket(self) -> SocketAddr {
-        if self.tier == 0 {
+        if self.tier == RELAY_TIER {
+            SocketAddr::new(self.relay_ip(), 0)
+        } else if self.tier == 0 {
             let ip = Ipv6Addr::from(self.ip);
             SocketAddr::V6(SocketAddrV6::new(ip, self.port, self.flow, self.scope))
         } else {
@@ -204,7 +265,33 @@ mod tests {
     fn round_trips() {
         for a in samples() {
             assert_eq!(Addr::of(a).socket(), a, "{a}");
+            assert_eq!(Addr::of(a).remote(), Remote::Direct(a), "{a}");
+            assert!(!Addr::of(a).is_relay(), "{a}");
         }
+    }
+
+    /// Relay paths round trip through [`Remote`], sort after every direct
+    /// address, and stay distinct per relay IP and family.
+    #[test]
+    fn relay_paths() {
+        let ips: [IpAddr; 3] = [
+            Ipv4Addr::new(192, 0, 2, 1).into(),
+            Ipv4Addr::new(10, 0, 0, 1).into(),
+            "2001:db8::1".parse().unwrap(),
+        ];
+        for ip in ips {
+            let r = Addr::relay(ip);
+            assert!(r.is_relay());
+            assert_eq!(r.remote(), Remote::Relay(ip));
+            assert_eq!(Addr::of_remote(Remote::Relay(ip)), Some(r));
+            for a in samples() {
+                assert_eq!(order(&Addr::of(a), &r), Ordering::Less, "{a} {ip}");
+            }
+            for other in ips {
+                assert_eq!(Addr::relay(other) == r, other == ip);
+            }
+        }
+        assert_eq!(Addr::of_remote(Remote::None), None);
     }
 
     /// An IPv4-mapped IPv6 address keeps its family, flow information, and

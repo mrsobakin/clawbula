@@ -126,6 +126,7 @@ impl Node {
             created: s.created,
             from: s.from,
             cands: s.cands,
+            epoch: s.peer_epoch,
             last_rx: s.last_rx(),
             expires: s.reject_at(),
             spent: s.cs.message_counter() >= REJECT_AFTER,
@@ -245,6 +246,7 @@ impl RoundBuilder<'_> {
                     self.node.settings.am_lighthouse,
                     self.lighthouse.is_static_host(self.vpn),
                 ),
+                self.node.path_epoch(self.vpn),
             ),
             &cands,
             Pad::Random,
@@ -590,7 +592,7 @@ impl Node {
                 let hi = named?;
                 tracing::trace!(peer = %hi.peer(), "sending a keepalive");
                 let mut buf = vec![0u8; 128];
-                self.send_keepalive(now, &hi, &d.snap(&hi), d.heard, &mut buf, out);
+                self.send_keepalive(now, &hi, &d.snap(&hi), &mut buf, out);
             }
             Action::Dead { disarm } => {
                 let timers = ctl
@@ -670,7 +672,7 @@ impl Node {
         };
         let primary = snap.and_then(|s| s.primary.as_ref());
         let level = self.sending_level(&ctl.book, vpn, now);
-        let remote = snap.and_then(|s| s.remote());
+        let remote = snap.and_then(|s| s.direct());
         let remote_addrs = match round_direct(level, scope, primary.is_some(), remote) {
             Direct::Nowhere => Vec::new(),
             Direct::To(r) => vec![r],
@@ -723,9 +725,6 @@ impl Node {
         if !relays.is_empty() {
             if relays != prior {
                 tracing::debug!(peer = %vpn, relays = %List(&relays), "trying relays");
-            }
-            if let Some(hi) = primary {
-                hi.relay_state.set_advertised(&relays);
             }
             for &relay in &relays {
                 if relay == vpn || self.pki.state.is_vpn_addr(relay) {
@@ -802,7 +801,7 @@ impl Node {
                 cert: None,
                 message_counter: 0,
                 current_remote: None,
-                current_relays_to_me: Vec::new(),
+                current_relay: None,
                 current_relays_through_me: Vec::new(),
                 psk_id: None,
             })

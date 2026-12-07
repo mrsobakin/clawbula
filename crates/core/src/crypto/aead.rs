@@ -156,7 +156,7 @@ mod tests {
             9,
             3,
             0,
-            wire::Clock::default()
+            wire::RouteTag::default()
         ));
         for (i, b) in buf[16..116].iter_mut().enumerate() {
             *b = i as u8;

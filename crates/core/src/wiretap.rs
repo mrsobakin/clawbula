@@ -4,7 +4,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 
 use crate::node::path::{Remote, Token, Why};
 use crate::time::Instant;
@@ -70,18 +70,18 @@ pub enum PathObs {
     },
     ProbeSent {
         token: Token,
-        to: SocketAddr,
+        to: Remote,
     },
     Reply {
         token: Token,
-        from: SocketAddr,
+        from: Remote,
     },
     Handshake {
-        from: SocketAddr,
+        from: Remote,
     },
     /// Authenticated non-probe packet received from `from`.
     Authenticated {
-        from: SocketAddr,
+        from: Remote,
     },
     Moved {
         from: Remote,
@@ -134,21 +134,16 @@ pub enum RelayObs {
     },
     Unforwardable {
         sender: IpAddr,
-        noticed: bool,
     },
     Connect {
         host: IpAddr,
     },
-    /// `ours` is true if the relay is one of our configured relays or assigned
-    /// for this peer.
+    /// `ours` is true if the relay is one of our configured relays or the
+    /// peer's path (its remote or the last source acted on).
     Accepted {
         stamp: IpAddr,
         ours: bool,
         origin: IpAddr,
-    },
-    NoticeHeard {
-        relay: IpAddr,
-        dest: IpAddr,
     },
 }
 

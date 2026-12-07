@@ -270,23 +270,32 @@ fn promotion_right_after_the_handshake() {
 }
 
 #[test]
-fn path_probes_are_small() {
+fn path_probes_open_flows_small() {
     let mut net = lan_net("", "");
     net.up();
-    let sizes = Rc::new(RefCell::new(Vec::new()));
-    let s = sizes.clone();
+    let probes = Rc::new(RefCell::new(Vec::new()));
+    let s = probes.clone();
     net.set_policy(move |d| {
         if wiretap::kind(&d.data) == Some(Sent::PathProbe) {
-            s.borrow_mut().push(d.data.len());
+            s.borrow_mut().push((d.dst, d.data.len()));
         }
         Fate::Deliver
     });
     assert!(net.run_until_lan(Duration::from_secs(30)));
-    let sizes = sizes.borrow();
-    assert!(!sizes.is_empty());
+    let probes = probes.borrow();
+    // A path's first probe may open a flow: small. Only a path that answered
+    // one is probed at full size (the promotion's proof).
+    let mut opened = Vec::new();
+    for &(to, n) in probes.iter() {
+        if !opened.contains(&to) {
+            assert!(n <= crate::obfs::FIRST_MAX_LEN, "{to}: {probes:?}");
+            opened.push(to);
+        }
+    }
+    // Full size: the largest packet the tunnel sent recently.
     assert!(
-        sizes.iter().all(|&n| n <= crate::obfs::FIRST_MAX_LEN),
-        "{sizes:?}"
+        probes.iter().any(|&(_, n)| n > crate::obfs::FIRST_MAX_LEN),
+        "a full-size proof: {probes:?}"
     );
 }
 
@@ -638,6 +647,83 @@ fn a_raced_copy_moves_the_remote_until_the_peers_next_packet() {
     assert_eq!(net.remote(a), Some(pub_addr(2)));
 }
 
+/// Unconfirmed remotes receive no firewall rejects (an ICMP reject can exceed
+/// `UNCONFIRMED_MAX`): raced copies holding `a` on the racer drop denied
+/// packets silently; rejects resume once the remote is confirmed again.
+#[test]
+fn no_firewall_reject_reaches_an_unconfirmed_remote() {
+    let fw = "[firewall]\ninbound_action = \"reject\"\noutbound = [{ port = \"any\", proto = \"any\", host = \"any\" }]\ninbound = [{ port = 1, proto = \"udp\", host = \"any\" }]\n";
+    let mut net = plain_pair("");
+    let attacker = sa("198.51.100.67:31337");
+    let a = net.a;
+    // a's firewall replaced (a merge would keep the allow-all rules).
+    let mut t = crate::config::parse_table(&net.sim.nodes[a].cfg.to_toml_string()).unwrap();
+    t.remove("firewall");
+    crate::config::merge_tables(&mut t, crate::config::parse_table(fw).unwrap());
+    let cfg = crate::config::Config::from_table(t).unwrap();
+    let material = net.sim.nodes[a].material.clone();
+    net.sim.rebuild(a, &cfg, material).unwrap();
+    let to_attacker = Rc::new(RefCell::new(Vec::new()));
+    let mut drop = net.sim.drop_fn.take().unwrap();
+    let log = to_attacker.clone();
+    net.sim.drop_fn = Some(Box::new(move |d| {
+        if d.dst == attacker {
+            log.borrow_mut().push(d.data.len());
+        }
+        drop(d)
+    }));
+    // A datagram of b's to a's UDP port `port`.
+    let datagram = |net: &mut Net, port: u16| {
+        let p = udp_packet(ip(B), ip(A), 7, port, b"to a");
+        let mut buf = vec![0u8; HEADROOM + p.len() + TAILROOM];
+        buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(&p);
+        let now = net.sim.now;
+        let n = &mut net.sim.nodes[net.b];
+        n.worker
+            .handle_tun(now, &mut buf, HEADROOM, p.len(), &mut n.out);
+        let (dst, data) = n.out.udp.pop().unwrap();
+        Datagram {
+            src: pub_addr(2),
+            dst,
+            data,
+        }
+    };
+    let race = |net: &mut Net, d: Datagram| {
+        let mut copy = d.clone();
+        copy.src = attacker;
+        net.sim.queue.push_back(copy);
+        net.sim.queue.push_back(d);
+        net.sim.run();
+    };
+    let drops = |net: &Net| net.sim.node(a).stats.fw_drops_in.load(Ordering::Relaxed);
+    let confirmed = |net: &Net| {
+        let hi = net.sim.node(a).hostmap.by_vpn_addr(ip(B)).unwrap();
+        hi.path.load().gates.confirmed
+    };
+    // Confirmed, a denied packet is rejected back to b.
+    let (before, d) = (drops(&net), datagram(&mut net, 2001));
+    net.sim.nodes[net.b].tun_rx.clear();
+    net.sim.queue.push_back(d);
+    net.sim.run();
+    assert_eq!(drops(&net), before + 1);
+    let rejects = net.sim.nodes[net.b].take_tun();
+    assert_eq!(rejects.len(), 1, "a reject to a confirmed remote");
+    assert_eq!(rejects[0][9], 1, "icmp");
+    // Raced: the first copy moves a to the racer, the second (denied) holds
+    // it there and is dropped without a reject.
+    let d = datagram(&mut net, 1);
+    race(&mut net, d);
+    assert_eq!(net.remote(a), Some(attacker));
+    assert!(!confirmed(&net));
+    let (before, d) = (drops(&net), datagram(&mut net, 2001));
+    race(&mut net, d);
+    assert_eq!(net.remote(a), Some(attacker));
+    assert_eq!(drops(&net), before + 1, "non-vacuous: denied on the racer");
+    let small = super::path::UNCONFIRMED_MAX;
+    let sent = to_attacker.borrow().clone();
+    assert!(sent.iter().all(|&n| n <= small), "{sent:?}");
+}
+
 #[test]
 fn moves_follow_the_peer() {
     let mut net = plain_pair("");
@@ -815,12 +901,60 @@ fn one_round_picks_the_best_class() {
     );
 }
 
+/// An on-path racer's copy may move the lighthouse (`Roam0RTT`), but the real
+/// source's next packet reclaims it at once (0 RTT). Meanwhile, the unconfirmed
+/// racer receives only small datagrams (`<= UNCONFIRMED_MAX`), no book
+/// answers, and is never remembered as a path.
 #[test]
-fn raced_copies_never_move_the_lighthouse() {
+fn raced_copies_never_keep_the_lighthouse() {
     let mut t = classes_net();
     let (a, lhn) = (t.a, 0usize);
     let attacker = sa("203.0.113.66:31337");
+    let to_attacker = Rc::new(RefCell::new(Vec::new()));
+    let lost = Rc::new(Cell::new(false));
+    let mut drop = t.sim.drop_fn.take().unwrap();
+    let (log, losing) = (to_attacker.clone(), lost.clone());
+    t.sim.drop_fn = Some(Box::new(move |d| {
+        if d.dst == attacker {
+            log.borrow_mut().push(d.data.len());
+        }
+        (losing.get() && d.dst == pub_addr(1)) || drop(d)
+    }));
+    let remote = |t: &Classes| t.sim.node(lhn).tunnel(ip(A)).unwrap().current_remote;
+    // The lighthouse answering a `BookList` from A (as if it came on its
+    // current remote); returns whether its rate limit or the unconfirmed
+    // remote refused it.
+    let ask_book = |t: &mut Classes| {
+        let limited = |t: &Classes| {
+            t.sim
+                .node(lhn)
+                .stats
+                .replies_limited
+                .load(Ordering::Relaxed)
+        };
+        let before = limited(t);
+        t.sim.with_node(lhn, |n, now, out| {
+            let hi = n.hostmap.by_vpn_addr(ip(A)).unwrap();
+            let ca_id = n.advert.load().cas[0].id;
+            let mut body = Vec::new();
+            crate::codec::book::BookList {
+                req_id: 1,
+                ca_id,
+                after: crate::book::Cursor::START,
+            }
+            .encode(&mut body);
+            let mut buf = vec![0u8; 4096];
+            n.answer_book_list(now, &hi, &body, &mut buf, out);
+        });
+        limited(t) > before
+    };
     for i in 0..20u16 {
+        // Data from the lighthouse that A never gets (so nothing of A's
+        // answers it, and no answer of A's to it overtakes the race).
+        lost.set(true);
+        t.sim
+            .send_tun(lhn, &udp_packet(ip(LHV), ip(A), 6, i, b"to a"));
+        lost.set(false);
         let p = udp_packet(ip(A), ip(LHV), 5, i, b"to lh");
         let mut buf = vec![0u8; HEADROOM + p.len() + TAILROOM];
         buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(&p);
@@ -829,6 +963,7 @@ fn raced_copies_never_move_the_lighthouse() {
         n.worker
             .handle_tun(now, &mut buf, HEADROOM, p.len(), &mut n.out);
         let (dst, data) = n.out.udp.pop().unwrap();
+        // The racer's copy lands first; the real one is then a replay.
         t.sim.queue.push_back(Datagram {
             src: attacker,
             dst,
@@ -840,12 +975,37 @@ fn raced_copies_never_move_the_lighthouse() {
             data,
         });
         t.sim.run();
+        assert_eq!(
+            remote(&t),
+            Some(attacker),
+            "step {i}: the raced copy moved it"
+        );
+        if i == 0 {
+            let sent = to_attacker.borrow().len();
+            assert!(ask_book(&mut t), "no book answer to an unconfirmed remote");
+            assert_eq!(to_attacker.borrow().len(), sent);
+        }
+        // A's very next packet takes it back, with no time passing.
         let q = udp_packet(ip(A), ip(LHV), 5, i, b"next");
         t.sim.send_tun(a, &q);
+        assert_eq!(remote(&t), Some(pub_addr(1)), "step {i}: back at once");
         t.sim.advance(ms(300), ms(100));
-        let lh = t.sim.node(lhn).tunnel(ip(A)).unwrap();
-        assert_eq!(lh.current_remote, Some(pub_addr(1)), "step {i}");
+        assert_eq!(remote(&t), Some(pub_addr(1)), "step {i}: stays back");
     }
+    // Once A answers there, the remote is confirmed and books are answered.
+    assert!(t.sim.ping_pong(a, lhn, 7, 8));
+    let hi = t.sim.node(lhn).hostmap.by_vpn_addr(ip(A)).unwrap();
+    assert!(hi.path.load().gates.confirmed);
+    let delivered = t.sim.delivered;
+    assert!(!ask_book(&mut t), "a book answer once confirmed");
+    assert!(t.sim.delivered > delivered);
+    let small = super::path::UNCONFIRMED_MAX;
+    let sent = to_attacker.borrow();
+    assert!(
+        !sent.is_empty(),
+        "non-vacuous: the racer was sent something"
+    );
+    assert!(sent.iter().all(|&n| n <= small), "{sent:?}");
     let seen = t
         .sim
         .node(lhn)
@@ -856,26 +1016,96 @@ fn raced_copies_never_move_the_lighthouse() {
     assert_eq!(seen, Some([Some(pub_addr(1)), None]));
 }
 
+/// Member side of a raced copy: a lighthouse keepalive (`TestRequest`) sent
+/// to an unconfirmed racer omits the book block and padding so it stays
+/// within `UNCONFIRMED_MAX`.
 #[test]
-fn path_snapshots_change_no_relay_state() {
+fn a_raced_members_lighthouse_test_request_stays_small() {
+    let mut t = classes_net();
+    let (a, lhn) = (t.a, 0usize);
+    let lh_addr = sa("192.0.2.100:4242");
+    let attacker = sa("203.0.113.67:31337");
+    // Every datagram a sends: (destination, size).
+    let sent = Rc::new(RefCell::new(Vec::new()));
+    let mut drop = t.sim.drop_fn.take().unwrap();
+    let (log, a_addr) = (sent.clone(), pub_addr(1));
+    t.sim.drop_fn = Some(Box::new(move |d| {
+        if d.src == a_addr {
+            log.borrow_mut().push((d.dst, d.data.len()));
+        }
+        drop(d)
+    }));
+    let remote = |t: &Classes| t.sim.node(a).tunnel(ip(LHV)).unwrap().current_remote;
+    let confirmed = |t: &Classes| {
+        let hi = t.sim.node(a).hostmap.by_vpn_addr(ip(LHV)).unwrap();
+        hi.path.load().gates.confirmed
+    };
+    // a's lighthouse keepalive now: the sizes of what it sent to `to`.
+    let keepalive = |t: &mut Classes, to: SocketAddr| {
+        sent.borrow_mut().clear();
+        t.sim.with_node(a, |n, now, out| {
+            let mut ctl = n.control.lock();
+            n.with_lighthouse(&mut ctl, now, out, |lh, io| lh.keepalive(now, io));
+        });
+        t.sim.run();
+        let to_lh = sent.borrow();
+        to_lh
+            .iter()
+            .filter(|x| x.0 == to)
+            .map(|x| x.1)
+            .collect::<Vec<usize>>()
+    };
+    let small = super::path::UNCONFIRMED_MAX;
+    assert!(t.sim.ping_pong(a, lhn, 1, 2));
+    assert_eq!(remote(&t), Some(lh_addr));
+    assert!(confirmed(&t));
+    // Confirmed, the request carries the block: above the bound, so the
+    // bound below is not met by accident.
+    let full = keepalive(&mut t, lh_addr);
+    assert!(full.iter().any(|&n| n > small), "{full:?}");
+    // The lighthouse's packet, raced to a by the attacker: the copy lands
+    // first, and the real one is then a replay.
+    let p = udp_packet(ip(LHV), ip(A), 6, 1, b"to a");
+    let mut buf = vec![0u8; HEADROOM + p.len() + TAILROOM];
+    buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(&p);
+    let now = t.sim.now;
+    let n = &mut t.sim.nodes[lhn];
+    n.worker
+        .handle_tun(now, &mut buf, HEADROOM, p.len(), &mut n.out);
+    let (dst, data) = n.out.udp.pop().unwrap();
+    t.sim.queue.push_back(Datagram {
+        src: attacker,
+        dst,
+        data: data.clone(),
+    });
+    t.sim.queue.push_back(Datagram {
+        src: lh_addr,
+        dst,
+        data,
+    });
+    t.sim.run();
+    assert_eq!(remote(&t), Some(attacker), "the raced copy moved it");
+    assert!(!confirmed(&t));
+    let raced = keepalive(&mut t, attacker);
+    assert!(
+        !raced.is_empty(),
+        "non-vacuous: the request went to the racer"
+    );
+    assert!(raced.iter().all(|&n| n <= small), "{raced:?}");
+}
+
+#[test]
+fn path_snapshots_list_the_relays() {
     use super::path_io::PathInputs;
 
     let mut net = lan_net("", "");
     assert!(net.sim.ping_pong(net.a, net.b, 1234, 4321));
     let node = net.sim.node(net.a);
     let hi = node.hostmap.by_vpn_addr(ip(B)).expect("peer tunnel");
-    let stale = ip("10.0.0.99");
-    hi.relay_state.learn(stale);
-    let before = hi.relay_state.relay_addrs();
-    let inputs = PathInputs::new(node);
-    for _ in 0..2 {
-        let v = inputs.snapshot(node, &hi, crate::time::Instant::now());
-        assert!(!v.relay);
-        assert_eq!(hi.relay_state.relay_addrs(), before);
-    }
-    // A relay without a tunnel to it is not usable, and stays listed.
-    assert!(node.find_relay(&hi, crate::time::Instant::now()).is_none());
-    assert_eq!(hi.relay_state.relay_addrs(), before);
+    let inputs = PathInputs::new(node, Some(&hi));
+    let v = inputs.snapshot(node, &hi, crate::time::Instant::now());
+    assert_eq!(v.relays, node.relays_for(&hi.vpn_addrs).as_slice());
+    assert!(!v.relays.contains(&ip(B)), "a peer is never its own relay");
 }
 
 /// Leaving the LAN the tunnel is on: the path machine leaves the vanished LAN
@@ -1029,20 +1259,13 @@ fn a_static_host_leads() {
     assert!(!sim.leads(y, x));
 }
 
-/// A leader on a reflection whose mapping closes finds out. Loose routers
-/// on both sides (the spec's `Nat::Loose`): a mapping per node and
-/// destination that lets anyone in, open only while its node sends
-/// through it. A node's own address is its mapping for its first flow.
-/// The follower's router rebinds: the two follow each other's new sources
-/// until the leader takes the follower's follow as a reflection of its
-/// own and stays (`route`). The follower sends on to the mapping it
-/// followed last, so the one the leader stays on closes 30 s later. The
-/// follower's packets still arrive, but acknowledge nothing the leader
-/// sent since (`node::answers`), so the leader challenges its remote,
-/// which dies, and the tunnel moves (here to a new handshake, with no
-/// relay). Each handshake sets off the same chase, so it comes round
-/// again: the leader's data stays lost at most suspicion, the death and a
-/// handshake (the follower's data, from wherever, ends the quiet grace).
+/// Both peers behind loose per-destination NATs (one open mapping per
+/// destination, 30 s idle timeout) with no lighthouse: after a rebind, the
+/// leader reflects and stays on a mapping the follower stops using. Once that
+/// mapping closes, the follower's packets no longer acknowledge the leader's
+/// sends (`node::answers`), so the leader reverts (`Why::Revert`) to the
+/// follower's live source with no rehandshake; data loss per cycle is bounded
+/// by suspicion plus death.
 #[test]
 fn a_leader_stays_on_a_reflection_whose_mapping_closes() {
     use std::collections::HashMap;
@@ -1109,8 +1332,12 @@ fn a_leader_stays_on_a_reflection_whose_mapping_closes() {
     });
     // The follower's router rebinds: its mappings close.
     maps.borrow_mut().retain(|(i, _), _| *i != fa);
+    wiretap::journal(true);
     let start = net.sim.now.mono;
     let hs = net.stat(l, |s| &s.handshakes_completed);
+    let rekeys =
+        |net: &Net| net.stat(l, |s| &s.rekeys_started) + net.stat(f, |s| &s.rekeys_started);
+    let rk = rekeys(&net);
     let payload = [7u8; 200];
     let mut n = 0u16;
     while net.sim.now.mono < start + Duration::from_secs(120) {
@@ -1134,13 +1361,36 @@ fn a_leader_stays_on_a_reflection_whose_mapping_closes() {
         n = n.wrapping_add(1);
     }
     let gap = gap.get().max(net.sim.now.mono - got.get());
+    let path = wiretap::take_path();
+    let reverted = path.iter().any(|(n, _, o)| {
+        *n == l
+            && matches!(
+                o,
+                wiretap::PathObs::Moved {
+                    why: super::path::Why::Revert,
+                    ..
+                }
+            )
+    });
+    // Neither side is ever left without a path (which would rehandshake).
+    let lost = path.iter().any(|(_, _, o)| {
+        matches!(
+            o,
+            wiretap::PathObs::Moved {
+                to: super::path::Remote::None,
+                ..
+            }
+        )
+    });
+    wiretap::journal(false);
     let found = super::path::SUSPECT.1 + super::path::DEATH.1;
     assert!(
         gap < found + Duration::from_secs(1),
         "the leader's data lost for {gap:?}"
     );
-    assert!(
-        net.stat(l, |s| &s.handshakes_completed) > hs,
-        "the leader left the closed mapping"
-    );
+    assert!(reverted, "the leader left the closed mapping");
+    assert!(!lost, "a revert, never a path lost");
+    // Any handshake is a rekey: the run outlasts `REKEY_AFTER_TIME`.
+    let made = net.stat(l, |s| &s.handshakes_completed) - hs;
+    assert!(made <= rekeys(&net) - rk, "{made} handshakes, not rekeys");
 }

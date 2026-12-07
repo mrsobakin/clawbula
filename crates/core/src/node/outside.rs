@@ -7,11 +7,10 @@ use std::sync::Arc;
 use clawbula_machines::node::{Body, Kind, Packet, Probed};
 
 use super::halves::{OrphanVia, PendingKind, fingerprint};
-use super::path::{Clock, Event as PathEvent, Snapshot};
+use super::path::{Event as PathEvent, Remote, RouteTag, Snapshot};
 use super::peer::{Event, PeerEntry};
 use super::peer_io::Step;
 use super::relay::{RelayCache, Relayed, Via};
-use super::send::Msg;
 use super::session::Session;
 use super::tunnel::Event as TunnelEvent;
 use super::worker::{Bufs, HostCache, WorkerState};
@@ -151,10 +150,10 @@ impl Node {
             return;
         }
         let wire_len = buf.len();
-        let (counter, ack, clock, newest, plain_len) = match hi.cs.decrypt(buf) {
+        let (counter, ack, tag, plain_len) = match hi.cs.decrypt(buf) {
             Ok(o) => {
                 hi.traffic.on_rx(wire_len);
-                (o.counter, o.ack, o.clock, o.newest, o.plain.len())
+                (o.counter, o.ack, o.tag, o.plain.len())
             }
             Err(e) => {
                 inc(&self.stats.rx_auth_failed);
@@ -167,19 +166,23 @@ impl Node {
             crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "dropping direct packets of a peer isolated to the lighthouses", peer = %hi.peer(), from = %via);
             return;
         }
-        // Relayed packets must come from an accepted relay naming this peer.
-        if !via.accepts(&hi.vpn_addrs, hi.relay_state.load().relays()) {
+        // The path the packet arrived on: a relay path is named by its relay.
+        let from = self.via_remote(via);
+        let snap = hi.path.load();
+        // Relayed packets must come from a trusted relay naming this peer:
+        // one of ours, or the relay the peer's path already uses.
+        let path =
+            |_: &super::relay::Relayed<'_>| from == snap.remote() || from == snap.gates.heard;
+        if !via.accepts(&hi.vpn_addrs, path) {
             inc(&self.stats.relay_drops);
-            crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "dropping relayed packets: not through one of our relays, or not from the peer the relay names", peer = %hi.peer(), from = %via);
+            crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "dropping relayed packets: not through one of our relays or the peer's path, or not from the peer the relay names", peer = %hi.peer(), from = %via);
             return;
         }
         #[cfg(test)]
         if let Some(r) = via.relay {
-            let snap = hi.relay_state.load();
-            let used = r.hop.vpn_addrs.iter().any(|a| snap.relays().contains(a));
             crate::wiretap::relay(crate::wiretap::RelayObs::Accepted {
                 stamp: r.stamp,
-                ours: r.own || used,
+                ours: r.own || path(&r),
                 origin: hi.vpn_addrs[0],
             });
         }
@@ -206,11 +209,8 @@ impl Node {
             plain.clone()
         };
 
-        let from = via.direct_addr();
         #[cfg(test)]
-        if let Some(from) = from
-            && !kind.is_path_probe()
-        {
+        if !kind.is_path_probe() {
             crate::wiretap::path(
                 hi.vpn_addrs[0],
                 crate::wiretap::PathObs::Authenticated { from },
@@ -219,23 +219,23 @@ impl Node {
         // Dry-run `rules::receive` with `Peek` on the current snapshot to check
         // whether this packet needs the peer lock (`Rx`, `FirstRx`, or probe
         // lookup). If so, run the full receive atomically inside `receive_step`;
-        // otherwise apply only lock-free atomic updates (timers, move echo,
-        // newest counter) directly against `snap`.
+        // otherwise apply only lock-free atomic updates (timers, newest
+        // counter) directly against `snap`.
         let rule = kind.rule_kind();
         let token = if kind == Inner::PathProbeReply {
             super::path::parse_probe(&buf[body.clone()])
         } else {
             None
         };
-        let snap = hi.path.load();
         let mut peek = Peek {
             snap: &snap,
             hi,
             counter,
+            ack,
             machines: false,
             first: false,
         };
-        clawbula_machines::node::receive(&mut peek, rule, from, clock, newest);
+        clawbula_machines::node::receive(&mut peek, rule, from, tag);
         let entry = if peek.machines || peek.first {
             hi.peer.upgrade()
         } else {
@@ -243,7 +243,7 @@ impl Node {
         };
         let after = match entry {
             Some(e) => self.receive_step(
-                now, hi, &e, peek.first, rule, from, clock, newest, counter, ack, token, out,
+                now, hi, &e, peek.first, rule, from, tag, counter, ack, token, out,
             ),
             None => {
                 let mut rx = SessionRx {
@@ -257,7 +257,7 @@ impl Node {
                     machines: Machines::Apart(out),
                     first: false,
                 };
-                clawbula_machines::node::receive(&mut rx, rule, from, clock, newest);
+                clawbula_machines::node::receive(&mut rx, rule, from, tag);
                 None
             }
         };
@@ -270,11 +270,16 @@ impl Node {
             self.promote_check(now, hi, snap);
         }
 
+        // The probe's size: its session packet's on the wire (relayed: the
+        // inner packet's, as the sender sized it).
+        let size = u16::try_from(wire_len).unwrap_or(u16::MAX);
+        // Packets with nothing to answer of their own still answer a poll.
+        let quiet = Body::Session(Packet::TestReply);
         let ask = match kind {
             Inner::Ip => {
                 let plain = &buf[plain];
                 self.handle_outside_message_packet(now, hi, snap, counter, plain, bufs, out);
-                return;
+                Body::Session(Packet::Data)
             }
             Inner::TestRequest | Inner::PathProbe if !hi.reply_allowed(now.mono) => {
                 inc(&self.stats.replies_limited);
@@ -293,9 +298,9 @@ impl Node {
                     return;
                 };
                 if kind == Inner::PathProbe {
-                    Body::Probe(token)
+                    Body::Probe(token, size)
                 } else {
-                    Body::ProbeReply(token)
+                    Body::ProbeReply(token, size)
                 }
             }
             Inner::Punch => {
@@ -325,64 +330,48 @@ impl Node {
                         self.path_event_all(&mut ctl, now, out, event);
                     }
                 }
-                return;
-            }
-            Inner::RelayControl => {
-                let body = &buf[body];
-                if !hi.relay_control_allowed(now.mono) {
-                    crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "dropping relay control messages: rate limited", peer = %hi.peer());
-                    return;
-                }
-                self.note_now(now);
-                let mut ctl = self.control.lock();
-                self.handle_control_msg(&mut ctl, now, hi, body, out);
-                return;
+                quiet
             }
             Inner::BookList => {
                 self.answer_book_list(now, hi, &buf[body], &mut bufs.scratch, out);
-                return;
+                quiet
             }
             Inner::BookGet => {
                 self.answer_book_get(now, hi, &buf[body], &mut bufs.scratch, out);
-                return;
+                quiet
             }
             Inner::BookSummary => {
                 self.on_book_summary(now, hi, &buf[body], out);
-                return;
+                quiet
             }
             Inner::BookCerts => {
                 self.on_book_certs(now, hi, &buf[body], out);
-                return;
+                quiet
             }
             Inner::RelayForward => {
-                if relays.is_some() {
-                    self.handle_relay_forward(cache, bufs, now, via, hi, buf, plain_len, out);
+                if relays.is_none() {
+                    return;
                 }
-                return;
+                self.handle_relay_forward(cache, bufs, now, via, hi, buf, plain_len, out);
+                quiet
             }
         };
-        let lighthouse = self.settings.am_lighthouse;
-        let move_heard = hi.path.move_heard(snap);
-        let then = clawbula_machines::node::then(ask, from, hi.level, move_heard, lighthouse);
-        if let Some(p) = then.answer {
+        // A main-lane packet with the `P` bit asks for an answer now; the
+        // peer's answers are spaced by `POLL_GAP` across all its sessions.
+        let poll = tag.poll
+            && matches!(ask, Body::Session(p) if p != Packet::TestRequest)
+            && hi.timers.take_poll(now.mono);
+        let then = clawbula_machines::node::then(ask, from, hi.level, poll);
+        if then.answer.is_some() {
             // Send on the primary session (not `hi` when superseded) so we do not
             // inadvertently confirm an orphaned pending session on the peer.
             let on = clawbula_machines::node::session(snap.primary.as_deref(), hi, hi.usable());
             if let Some(on) = on {
-                // A reply carries the observed candidates and our book
-                // digests; a request (answering a request whose sender has
-                // not heard our latest move) carries only the digests.
-                let block = self.book_block();
-                let body = if p == Packet::TestReply {
-                    let mut body = Vec::new();
-                    let seen = via.direct_addr();
-                    crate::codec::book::encode_test_reply(&mut body, seen.as_slice(), &block);
-                    body
-                } else {
-                    block
-                };
-                let msg = Msg::new(super::send::test_kind(p), &body);
-                self.send_to(now, on, snap, None, msg, &mut bufs.scratch, out);
+                // The reply carries the address we see the peer at and our
+                // book digests.
+                let seen = via.direct_addr();
+                let kind = Inner::TestReply;
+                self.send_test(now, on, snap, kind, seen, &mut bufs.scratch, out);
             }
         }
         if let Some(ev) = then.path {
@@ -639,11 +628,10 @@ impl Node {
         entry: &Arc<PeerEntry>,
         first: bool,
         rule: Kind,
-        from: Option<SocketAddr>,
-        clock: Clock,
-        newest: bool,
+        from: Remote,
+        tag: RouteTag,
         counter: u64,
-        ack: u32,
+        ack: u64,
         token: Option<super::path::Token>,
         out: &mut dyn Transmit,
     ) -> Option<Arc<Snapshot>> {
@@ -666,7 +654,7 @@ impl Node {
                 machines: Machines::Step(&mut *step),
                 first: false,
             };
-            clawbula_machines::node::receive(&mut rx, rule, from, clock, newest);
+            clawbula_machines::node::receive(&mut rx, rule, from, tag);
             let took = rx.first;
             (step.snapshot(), took)
         });
@@ -687,16 +675,25 @@ impl Node {
 /// determine whether the packet requires the peer lock (`machines`) or `control`
 /// (`first`). Because the inspected session atomics are monotonic, a negative
 /// result remains valid for `snap`.
+///
+/// `snap` may be stale by the time the packet is handled: a step can
+/// publish a newer snapshot concurrently. That is safe because a positive
+/// result reruns the whole receive under the peer lock against the same
+/// `snap` (whose `rx_needed` merely asks for the step; the path machine
+/// decides on its own state), and a negative one leaves only lock-free
+/// atomic updates, each monotonic on its own word (`roam_ctr`, the timer
+/// stamps, `rx_seen`).
 struct Peek<'a> {
     snap: &'a Snapshot,
     hi: &'a Session,
     counter: u64,
+    ack: u64,
     machines: bool,
     first: bool,
 }
 
 impl clawbula_machines::node::Receive for Peek<'_> {
-    type Addr = SocketAddr;
+    type Addr = Remote;
 
     fn peer_data(&mut self) {}
 
@@ -704,24 +701,26 @@ impl clawbula_machines::node::Receive for Peek<'_> {
         self.hi.roam_newer(self.counter)
     }
 
-    fn rx_needed(&mut self, from: Option<SocketAddr>, roams: bool, clock: Clock) -> bool {
+    fn rx_needed(&mut self, from: Remote, roams: bool, tag: RouteTag, first_ack: bool) -> bool {
         let hi = self.hi;
         self.snap
-            .rx_needed(from, hi.local_index, hi.seq, roams, clock)
+            .rx_needed(from, hi.local_index, hi.seq, roams, tag, first_ack)
     }
 
-    fn path_rx(&mut self, _from: Option<SocketAddr>, _clock: Clock) {
+    fn path_rx(&mut self, _from: Remote, _tag: RouteTag, _first_ack: bool) {
         self.machines = true;
     }
 
-    fn acked(&mut self) -> bool {
+    fn acked(&mut self, _tag: RouteTag) -> bool {
         false
     }
 
-    fn echoed(&mut self, _echo: u16) {}
+    fn first_ack(&mut self) -> bool {
+        self.hi.first_ack(self.snap.generation(), self.ack)
+    }
 
     // Looking up an in-flight probe requires the peer lock.
-    fn probed(&mut self) -> Option<Probed<SocketAddr>> {
+    fn probed(&mut self) -> Option<Probed> {
         self.machines = true;
         None
     }
@@ -750,14 +749,14 @@ struct SessionRx<'a, 's, 'n> {
     hi: &'a Arc<Session>,
     snap: &'a Snapshot,
     counter: u64,
-    ack: u32,
+    ack: u64,
     token: Option<super::path::Token>,
     machines: Machines<'a, 's, 'n>,
     first: bool,
 }
 
 impl clawbula_machines::node::Receive for SessionRx<'_, '_, '_> {
-    type Addr = SocketAddr;
+    type Addr = Remote;
 
     fn peer_data(&mut self) {
         self.hi.timers.on_peer_data(self.now.mono);
@@ -767,28 +766,61 @@ impl clawbula_machines::node::Receive for SessionRx<'_, '_, '_> {
         self.hi.roam_newest(self.counter)
     }
 
-    fn rx_needed(&mut self, from: Option<SocketAddr>, roams: bool, clock: Clock) -> bool {
+    fn rx_needed(&mut self, from: Remote, roams: bool, tag: RouteTag, first_ack: bool) -> bool {
         let hi = self.hi;
         self.snap
-            .rx_needed(from, hi.local_index, hi.seq, roams, clock)
+            .rx_needed(from, hi.local_index, hi.seq, roams, tag, first_ack)
     }
 
-    fn path_rx(&mut self, from: Option<SocketAddr>, clock: Clock) {
+    fn path_rx(&mut self, from: Remote, tag: RouteTag, first_ack: bool) {
         match &mut self.machines {
-            Machines::Step(s) => s.event(Event::Path(PathEvent::Rx { from, clock })),
-            Machines::Apart(out) => self.node.path_rx(self.now, self.hi, from, clock, *out),
+            Machines::Step(s) => s.event(Event::Path(PathEvent::Rx {
+                from,
+                tag,
+                first_ack,
+            })),
+            // `Apart` runs only when `Peek` found no step needed on this
+            // same snapshot, or the peer entry is gone (no machine to step).
+            // `rx_needed` is monotone in `roams` and `first_ack`. `roams`
+            // only moves toward false (`roam_ctr` only grows), and so does
+            // `first_ack` (the mark for `snap`'s generation only rises),
+            // but for one window: the worker that lifts the counter word to
+            // `snap`'s generation arms the move mark just after its
+            // allocation, so another worker's later counter may leave and
+            // be acknowledged first. A first ack `Peek` missed in that
+            // window is dropped here; acks are cumulative, so a later
+            // packet confirms the move instead. A path event built from
+            // these lock-free reads would be stale under the lock anyway.
+            // So nothing is applied.
+            Machines::Apart(_) => {}
         }
     }
 
-    fn acked(&mut self) -> bool {
-        self.hi.acked(self.ack)
+    /// An acknowledgement counts only from a peer not behind our epoch. A
+    /// peer behind it has not taken our last decision, so its ack may cover
+    /// only packets sent along the path we left. A peer follows
+    /// a move on the first packet that brings it, so it is behind only
+    /// until one lands, or for as long as its policy refuses our new source
+    /// (it then stays put, epoch and all); its data still clears quiet
+    /// grace (`peer_data`) meanwhile.
+    ///
+    /// Reads `snap`'s epoch and the session's arming mark (`Session::acked`)
+    /// without the lock. The mark and `armed_at` only advance (the mark's
+    /// commit point is its CAS), and a mark of another arming never
+    /// matches, so a stale pair can only miss an answer a later packet
+    /// sees. A snapshot older than a concurrent move may credit a packet
+    /// racing that move by the epoch before it: the answer the step would
+    /// have taken had the packet arrived an instant earlier.
+    fn acked(&mut self, tag: RouteTag) -> bool {
+        let ours = self.snap.tag().epoch;
+        !super::path::serial_gt(ours, tag.epoch) && self.hi.acked(self.ack)
     }
 
-    fn echoed(&mut self, echo: u16) {
-        self.hi.path.echoed(self.snap, echo);
+    fn first_ack(&mut self) -> bool {
+        self.hi.first_ack(self.snap.generation(), self.ack)
     }
 
-    fn probed(&mut self) -> Option<Probed<SocketAddr>> {
+    fn probed(&mut self) -> Option<Probed> {
         match (&self.machines, &self.token) {
             (Machines::Step(s), Some(t)) => s.probed(t),
             _ => None,

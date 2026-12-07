@@ -346,7 +346,10 @@ fn junk_before_a_relayed_packet_on_new_sockets() {
     sim.advance(Duration::from_secs(5), ms(100));
     assert!(sim.ping_pong(a, b, 1, 2));
     let hi = sim.node(a).hostmap.by_vpn_addr(ip("10.0.0.2")).unwrap();
-    assert!(hi.remote().is_none(), "relayed");
+    assert!(
+        matches!(hi.remote(), crate::node::path::Remote::Relay(_)),
+        "relayed"
+    );
     sim.advance(Duration::from_secs(3), ms(500));
     seen.borrow_mut().clear();
     sim.nodes[a].out.epoch += 1;

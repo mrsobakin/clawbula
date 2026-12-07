@@ -1,54 +1,25 @@
-//! Active remote selection, roaming, and path-clock synchronization.
+//! Active remote ranking and upward-climb selection (heuristics).
 //!
-//! Every session packet carries a [`Clock`] with three fields:
-//! - `moves`: the sender's 15-bit path-change counter (incremented on every
-//!   non-`None` remote change, whether initiated locally or by following the
-//!   peer; moving to `Remote::None` does not advance it).
-//! - `follows`: whether the sender's last move was a follow of a peer move.
-//! - `echo`: the `moves` value from the newest peer packet accepted.
+//! Roaming verdicts and the 16-bit route word ([`RouteTag`]) are specified
+//! and verified in [`gates`](super::gates); the [`kernel`](super::kernel)
+//! executes moves and tracks liveness via acknowledgements (`node::answers`).
 //!
-//! Because only the newest packets (by session counter) are processed, equality
-//! comparisons on `Clock` suffice even across counter wraparound.
-//!
-//! When the newest roaming packet arrives from source `S` with clock `c` while
-//! we have an active remote (if `remote == Remote::None`, any packet is
-//! followed immediately):
-//!
-//! - If `c` equals the last accepted peer clock: ignore if from the same
-//!   source; otherwise follow (the peer's source address changed, as in
-//!   WireGuard).
-//! - If the peer is the leader: follow unconditionally (a crossing move by the
-//!   leader wins).
-//! - Otherwise (we are the leader):
-//!   - Ignore if `c.echo != self.clock.moves`: the packet predates our latest
-//!     move and following it would oscillate between paths.
-//!   - If `c.follows && self.clock.follows`: this is a reflection of our own
-//!     follow behind a loose per-destination NAT (a router that maps per
-//!     destination while still accepting inbound packets from any source, so
-//!     each side's follow creates a new mapping). Record `(c, S)` and stay on
-//!     the current remote to prevent chasing.
-//!   - Otherwise: the follower made a new move after hearing ours (or followed
-//!     our decision once); follow it.
-//!
-//! Liveness is tracked independently via packet acknowledgements
-//! (`node::answers`), not via the path clock. Until the peer echoes our latest
-//! move, keepalives are sent as `TestRequest` (`node::keepalive`). Local moves
-//! always emit a keepalive on the new path; roaming follows emit one only when
-//! outbound data is unanswered.
-//!
-//! The [`kernel`](super::kernel) follows packets through the verified
-//! [`follow`](super::gates::follow) gate and moves the remote; these
-//! functions rank paths and pick the one to climb to.
+//! Follows are never deferred, rate limited, or stalled by flap holds (holds
+//! steer only our own choices: promotion, failover, and revert), so genuine
+//! peer traffic reclaims the tunnel on the next packet. Instead, keepalives
+//! emitted by follows or reflections share a [`REPLY_GAP`](super::REPLY_GAP)
+//! pace, and unconfirmed remotes receive nothing unsolicited past
+//! [`UNCONFIRMED_MAX`](super::UNCONFIRMED_MAX) bytes until they answer.
 
 use core::time::Duration;
 
-use super::kernel::Core;
+use super::kernel::{self, Core};
 use super::*;
 
 vstd::prelude::verus! {
 
 /// Maximum upward path moves by the leader per [`MOVE_WINDOW`].
-/// Failover moves and roaming follows are never rate-limited.
+/// Failover moves and roaming follows are not limited by it.
 pub const MAX_MOVES: usize = 6;
 
 } // verus!
@@ -59,7 +30,7 @@ pub const MOVE_WINDOW: Duration = Duration::from_secs(60);
 pub(super) fn key_of(r: Way, v: &Snapshot) -> Option<Key> {
     match r {
         Way::None => None,
-        Way::Relay => Some(RELAY_KEY),
+        Way::Relay(_) => Some(RELAY_KEY),
         Way::Direct(a) => {
             let a = a.socket();
             Some(Key(v.class(a), is_v6(a)))
@@ -72,16 +43,33 @@ pub(super) fn key(c: &Core<Instant>, v: &Snapshot) -> Option<Key> {
     key_of(c.remote(), v)
 }
 
-/// The best freshly proven path, if it strictly outranks the current remote
-/// and (unless we have no path) the upward-move rate limit has room.
+/// The freshly proven path to climb to, if it strictly outranks the current
+/// remote and (unless we have no path) the upward-move rate limit has room:
+/// the best path proven at its full size (moved to now), else the best path
+/// proven only small (probed at full size first: make-before-break, step
+/// two) that outranks both the remote and every path proven at full size.
+/// A path whose step two failed (backed off) is skipped, so the climb falls
+/// through to the next one instead of being pinned below it.
 pub(super) fn climb_to(
     c: &Core<Instant>,
     now: Instant,
     v: &Snapshot,
-    limits: &mut Limits,
+    heur: &mut Heur,
 ) -> Option<Addr> {
-    let (k, a) = best(c, now, v, |_| true)?;
-    let a = Addr::of(a);
-    let up = Some(k) > key(c, v) && c.remote() != Way::Direct(a);
-    (up && (c.remote() == Way::None || limits.room(Limit::Moves, now))).then_some(a)
+    let need = need_of(v);
+    let full = |a: Addr| kernel::need_for(need, a);
+    let current = key(c, v);
+    let at = c.remote().at();
+    let whole = best(c, now, v, heur, |a, size| size >= full(a));
+    let (k, a) = match whole {
+        Some((k, a)) if Some(k) > current && at != Some(a) => (k, a),
+        _ => {
+            let floor = current.max(whole.map(|(k, _)| k));
+            best(c, now, v, heur, |a, size| {
+                size < full(a) && key_of(Way::of_addr(a), v) > floor && !backed_off(c, now, a)
+            })?
+        }
+    };
+    let up = Some(k) > current && at != Some(a);
+    (up && (c.remote() == Way::None || heur.limits.room(Limit::Moves, now))).then_some(a)
 }

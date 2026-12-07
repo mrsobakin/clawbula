@@ -68,7 +68,7 @@ use super::halves::{
     Unstored, fingerprint, same_bytes,
 };
 pub(crate) use super::halves::{HALF_TTL, PendingIndexes};
-use super::path::role_preference;
+use super::path::{Remote, role_preference};
 use super::relay::{OwnedVia, Via};
 use super::replay::{ReplayTable, Stale};
 use super::send::Msg;
@@ -479,14 +479,14 @@ impl Node {
         if !isolation::takes(level, from.is_relayed()) {
             return false;
         }
-        !from.is_relayed() || {
-            let used = self
-                .hostmap
-                .by_vpn_addr(vpn_addrs[0])
-                .map(|h| h.relay_state.relay_addrs())
-                .unwrap_or_default();
-            from.accepts(vpn_addrs, &used)
-        }
+        // A relay that is not ours is trusted only as the peer's path.
+        from.accepts(vpn_addrs, |r| {
+            let relay = Remote::Relay(self.relay_id(r.hop));
+            self.hostmap.by_vpn_addr(vpn_addrs[0]).is_some_and(|h| {
+                let snap = h.path.load();
+                relay == snap.remote() || relay == snap.gates.heard
+            })
+        })
     }
 
     /// Handles a datagram under the ephemeral key `e` of a head that already
@@ -840,7 +840,12 @@ impl Node {
             vpn_addrs.iter().any(|a| ctl.lighthouse.is_static_host(*a)),
         );
         let pki = self.pki.clone();
-        let respond = msg1.respond(&pki.credential, (local_index, role), &cands, Pad2::Random);
+        let hello = (
+            local_index,
+            role,
+            self.answer_epoch(vpn_addrs[0], payload.epoch),
+        );
+        let respond = msg1.respond(&pki.credential, hello, &cands, Pad2::Random);
         let (p1, p2, completed) = match respond {
             Ok(x) => x,
             Err(e) => {
@@ -855,12 +860,13 @@ impl Node {
         }
         let remote_index = completed.peer.index;
         let roles = (completed.role, completed.peer.role);
+        let peer_epoch = completed.peer.epoch;
         // Prefer a direct path: the first head's, else the tail's.
         let remote = pending
             .vias
             .iter()
             .find_map(|v| v.as_via().direct_addr())
-            .or(from.direct_addr());
+            .map_or_else(|| self.via_remote(from), Remote::Direct);
         let cs = self.session_from(
             &pki,
             now.mono,
@@ -888,13 +894,12 @@ impl Node {
             expires: true,
             remote,
             cands: peer_cands,
+            peer_epoch,
             roles,
             level,
             epoch: out.epoch(),
             now: now.mono,
         }));
-        hi.relay_state
-            .set_advertised(&self.relays_for(&hi.vpn_addrs));
         tracing::debug!(
             peer = %hi.peer(), %from,
             fingerprint = %hi.cs.peer_cert.fingerprint,
@@ -921,8 +926,8 @@ impl Node {
             ctl.hs.by_index.forget_reply(id, local_index);
         }
         #[cfg(test)]
-        if let Some(a) = remote {
-            let obs = crate::wiretap::PathObs::Handshake { from: a };
+        {
+            let obs = crate::wiretap::PathObs::Handshake { from: remote };
             crate::wiretap::path(key, obs);
         }
         let reply = hi.reply.as_ref().expect("just cached");
@@ -1281,6 +1286,7 @@ impl Node {
             return;
         }
         let roles = (completed.role, completed.peer.role);
+        let peer_epoch = completed.peer.epoch;
         let cs = self.session_from(&pki, now.mono, completed, peer.clone(), my_cert, &vpn_addrs);
         let Some((tries, started, rekey)) = ctl
             .tunnels
@@ -1318,26 +1324,22 @@ impl Node {
             remotes,
             reply: None,
             expires: true,
-            remote: via.direct_addr(),
+            remote: self.via_remote(via),
             cands: peer_cands,
+            peer_epoch,
             roles,
             level,
             epoch: out.epoch(),
             now: now.mono,
         }));
-        hi.relay_state
-            .set_advertised(&self.relays_for(&hi.vpn_addrs));
-        for v in &vias {
-            if let Some((hop, _, _)) = &v.relay {
-                hi.relay_state.learn(self.relay_id(hop));
-            }
-        }
         inc(&self.stats.handshakes_completed);
         // Install the session, send confirmation to the responder, and flush queued packets.
         let key = hi.vpn_addrs[0];
         #[cfg(test)]
-        if let Some(a) = via.direct_addr() {
-            let obs = crate::wiretap::PathObs::Handshake { from: a };
+        {
+            let obs = crate::wiretap::PathObs::Handshake {
+                from: self.via_remote(via),
+            };
             crate::wiretap::path(key, obs);
         }
         if key == vpn {
@@ -1417,10 +1419,7 @@ impl Node {
     ) {
         match to.relay {
             None => out.send_udp(to.addr, msg),
-            Some(r) => {
-                hi.relay_state.learn(self.relay_id(r.hop));
-                self.send_via(now, &r.hop.path.load(), r.hop, r.stamp, msg, out);
-            }
+            Some(r) => self.send_via(now, &r.hop.path.load(), r.hop, r.stamp, msg, out),
         }
         tracing::trace!(peer = %hi.peer(), to = %to, "handshake answer sent");
     }

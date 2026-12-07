@@ -1,15 +1,15 @@
 //! Outbound encryption and transmission helpers for control messages and the TUN fast path.
 
-use clawbula_machines::node::{self, Dest, Route};
+use clawbula_machines::node::{self, Dest};
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 use std::sync::Arc;
 
 use super::conn_state::REJECT_AFTER;
 use super::handshake_mgr::CachedPacket;
-use super::path::Snapshot;
+use super::path::{Remote, Snapshot};
 use super::punch::IDLE_PUNCH_AFTER;
-use super::relay::{RELAY_HEAD, RelayCache, pick_hop};
+use super::relay::{RELAY_HEAD, RelayCache};
 use super::session::{PeerTimers, Session};
 use super::settings::RuntimeSettings;
 use super::{Control, Node, Transmit, inc};
@@ -20,14 +20,31 @@ use crate::packet::gso::Segmenter;
 use crate::time::Now;
 use crate::wire::{FRAME_LEN, HEADER_LEN, Inner};
 
+/// Anti-amplification: the largest test message to an unconfirmed remote,
+/// a `TestReply` naming one address (count byte, longest candidate) with an
+/// empty block, unpadded, fits
+/// [`UNCONFIRMED_MAX`](super::path::UNCONFIRMED_MAX); a `TestRequest`
+/// carries the empty block alone ([`Node::send_test`]).
+const _: () = assert!(
+    HEADER_LEN
+        + FRAME_LEN
+        + 1
+        + crate::codec::CAND_MAX_LEN
+        + crate::codec::book::EMPTY_BLOCK.len()
+        + TAG_LEN
+        <= super::path::UNCONFIRMED_MAX
+);
+
 /// Outbound message payload before encryption. Framed types receive a frame
 /// header and random padding ([`crate::wire`]); [`Inner::Ip`] is sent unframed.
 #[derive(Clone, Copy)]
 pub(crate) struct Msg<'a> {
     pub kind: Inner,
     pub payload: &'a [u8],
-    /// Caps wire size to [`obfs::FIRST_MAX_LEN`] for messages that may open a flow.
-    first: bool,
+    /// The exact wire size of the session packet (zero padding instead of
+    /// random; at least what the payload needs): path probes and replies
+    /// measure a path by it, and sends to an unconfirmed remote stay small.
+    size: Option<u16>,
 }
 
 impl<'a> Msg<'a> {
@@ -36,18 +53,25 @@ impl<'a> Msg<'a> {
         Msg {
             kind,
             payload,
-            first: false,
+            size: None,
         }
     }
 
-    /// Marks the message as a potential flow opener (e.g. path probes), capping
-    /// its padded wire length to [`obfs::FIRST_MAX_LEN`].
-    pub fn first(kind: Inner, payload: &'a [u8]) -> Msg<'a> {
+    /// A framed message whose session packet is exactly `size` bytes on the
+    /// wire (or as small as its payload allows, if larger).
+    pub fn sized(kind: Inner, payload: &'a [u8], size: u16) -> Msg<'a> {
+        debug_assert!(kind.is_framed());
         Msg {
-            kind,
-            payload,
-            first: true,
+            size: Some(size),
+            ..Msg::new(kind, payload)
         }
+    }
+
+    /// The plaintext length of a sized message with a `body`-byte payload.
+    fn sized_plain(size: u16, body: usize) -> usize {
+        usize::from(size)
+            .saturating_sub(HEADER_LEN + TAG_LEN)
+            .max(FRAME_LEN + body)
     }
 
     pub fn ip(packet: &'a [u8]) -> Msg<'a> {
@@ -63,7 +87,10 @@ impl<'a> Msg<'a> {
                 out[0] = t;
                 out[1..FRAME_LEN].copy_from_slice(&(body as u16).to_be_bytes());
                 out[FRAME_LEN..FRAME_LEN + body].copy_from_slice(self.payload);
-                let pad = obfs::frame_pad(self.kind, self.first, body);
+                let pad = match self.size {
+                    Some(n) => Self::sized_plain(n, body) - FRAME_LEN - body,
+                    None => obfs::frame_pad(self.kind),
+                };
                 out[FRAME_LEN + body..FRAME_LEN + body + pad].fill(0);
                 FRAME_LEN + body + pad
             }
@@ -75,10 +102,10 @@ impl<'a> Msg<'a> {
     }
 
     pub fn max_plain_len(&self) -> usize {
-        if self.kind.is_framed() {
-            FRAME_LEN + self.payload.len() + obfs::MAX_PAD
-        } else {
-            self.payload.len()
+        match self.size {
+            Some(n) => Self::sized_plain(n, self.payload.len()),
+            None if self.kind.is_framed() => FRAME_LEN + self.payload.len() + obfs::MAX_PAD,
+            None => self.payload.len(),
         }
     }
 
@@ -89,46 +116,18 @@ impl<'a> Msg<'a> {
 }
 
 impl Node {
-    /// Encrypts and sends `msg` on `hi` using `snap`'s path clock, targeting
-    /// `remote`, `snap.remote()`, or a relay hop. Allocates a temporary buffer
-    /// if `buf` is too small. Returns true if a datagram was sent.
+    /// Encrypts and sends `msg` on `hi` by `snap`, to `to` or else the
+    /// snapshot's remote: directly, or through the relay a relay path names.
+    /// Side-lane packets (probes, replies, punch requests) carry no
+    /// acknowledgement. Allocates a temporary buffer if `buf` is too small.
+    /// Returns true if a datagram was sent.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_to(
         &self,
         now: Now,
         hi: &Session,
         snap: &Snapshot,
-        remote: Option<SocketAddr>,
-        msg: Msg<'_>,
-        buf: &mut [u8],
-        out: &mut dyn Transmit,
-    ) -> bool {
-        self.send_session(now, hi, snap, remote, false, msg, buf, out)
-    }
-
-    /// Like [`Node::send_to`], but forces transmission through a relay hop even
-    /// when a direct remote exists.
-    pub(crate) fn send_relayed(
-        &self,
-        now: Now,
-        hi: &Session,
-        snap: &Snapshot,
-        msg: Msg<'_>,
-        buf: &mut [u8],
-        out: &mut dyn Transmit,
-    ) -> bool {
-        self.find_relay(hi, now.mono).is_some()
-            && self.send_session(now, hi, snap, None, true, msg, buf, out)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn send_session(
-        &self,
-        now: Now,
-        hi: &Session,
-        snap: &Snapshot,
-        remote: Option<SocketAddr>,
-        relayed: bool,
+        to: Option<Remote>,
         msg: Msg<'_>,
         buf: &mut [u8],
         out: &mut dyn Transmit,
@@ -137,17 +136,29 @@ impl Node {
             tracing::trace!(peer = %hi.peer(), local_index = hi.local_index, "session expired, dropping packet");
             return false;
         }
-        let dst = if relayed {
-            None
+        let target = to.unwrap_or_else(|| snap.remote());
+        let kind = msg.kind.rule_kind();
+        let dest = if target == snap.remote() {
+            Dest::Remote
         } else {
-            remote.or_else(|| snap.remote())
+            Dest::Elsewhere
         };
-        let relay = match node::route(dst, || self.find_relay(hi, now.mono)) {
-            Route::To(_) => None,
-            Route::Relay(r) => Some(r),
-            Route::Nowhere => {
-                crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no remote and no relay for the tunnel, dropping packets", peer = %hi.peer());
-                if let Some(data) = node::sent(msg.kind.rule_kind(), Dest::Relay) {
+        let hop = match target {
+            Remote::Direct(_) => None,
+            Remote::Relay(r) => match self.relay_hop(r, now.mono) {
+                Some(h) => Some(h),
+                None => {
+                    crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no session with the relay, dropping packets", peer = %hi.peer(), relay = %r);
+                    if let Some(data) = node::sent(kind, dest) {
+                        hi.timers.on_send(now.mono, data);
+                    }
+                    self.queue_relay_connect(now, r);
+                    return false;
+                }
+            },
+            Remote::None => {
+                crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no path for the tunnel, dropping packets", peer = %hi.peer());
+                if let Some(data) = node::sent(kind, Dest::Relay) {
                     hi.timers.on_send(now.mono, data);
                 }
                 self.request_rehandshake(now, hi);
@@ -162,8 +173,8 @@ impl Node {
             buf
         };
         // Reserve leading space for the relay hop header when relaying.
-        let base = if relay.is_some() { RELAY_HEAD } else { 0 };
-        let c = match hi.cs.next_message_counter() {
+        let base = if hop.is_some() { RELAY_HEAD } else { 0 };
+        let c = match hi.next_counter(snap.generation()) {
             Ok(c) => c,
             Err(c) => {
                 self.drop_exhausted(
@@ -177,29 +188,30 @@ impl Node {
         let pkt = &mut buf[base..];
         let len = msg.write_plain(&mut pkt[HEADER_LEN..]);
         self.mark_out(now, hi);
-        // Only emit fresh-flow junk for non-probe traffic to the active remote.
-        let dest = match dst {
-            Some(d) if snap.remote() == Some(d) => Dest::Remote,
-            Some(_) => Dest::Elsewhere,
-            None => Dest::Relay,
-        };
-        let kind = msg.kind.rule_kind();
+        let roams = kind.roams();
+        // Only emit fresh-flow junk for non-probe traffic to a direct remote.
         let probe = matches!(kind, node::Kind::Probe | node::Kind::ProbeReply);
         let fresh = dest == Dest::Remote
             && !probe
+            && hop.is_none()
             && hi
                 .timers
                 .fresh_flow(now.mono, FRESH_FLOW_AFTER, out.epoch());
         if let Some(data) = node::sent(kind, dest) {
             hi.timers.on_send(now.mono, data);
         }
-        hi.tx_mark(c);
-        let n = match hi
-            .cs
-            .seal(hi.remote_index, c, hi.ack(), snap.clock(), pkt, len)
-        {
+        let ack = if roams {
+            hi.tx_mark(c);
+            hi.ack()
+        } else {
+            0
+        };
+        let n = match hi.cs.seal(hi.remote_index, c, ack, snap.tag(), pkt, len) {
             Ok(n) => {
                 hi.traffic.on_tx(n);
+                if roams {
+                    hi.timers.on_tx_size(now.mono, n);
+                }
                 n
             }
             Err(e) => {
@@ -207,42 +219,41 @@ impl Node {
                 return false;
             }
         };
-        match (dst, relay) {
-            (Some(dst), _) => {
-                #[cfg(test)]
-                if !msg.kind.is_path_probe() && dest == Dest::Remote {
-                    data_obs(hi, dst);
+        #[cfg(test)]
+        {
+            if roams && dest == Dest::Remote {
+                data_obs(hi, target);
+            }
+            let sealed = &buf[base..base + n];
+            if msg.kind == Inner::Ip {
+                crate::wiretap::data_sent(sealed);
+            }
+            match msg.kind {
+                Inner::PathProbe => crate::wiretap::record(crate::wiretap::Sent::PathProbe, sealed),
+                Inner::PathProbeReply => {
+                    crate::wiretap::record(crate::wiretap::Sent::PathProbeReply, sealed)
                 }
-                #[cfg(test)]
-                if msg.kind == Inner::Ip {
-                    crate::wiretap::data_sent(&buf[..n]);
+                Inner::BookList | Inner::BookSummary | Inner::BookGet | Inner::BookCerts => {
+                    crate::wiretap::record(crate::wiretap::Sent::Book(msg.kind), sealed)
                 }
-                #[cfg(test)]
-                match msg.kind {
-                    Inner::PathProbe => {
-                        crate::wiretap::record(crate::wiretap::Sent::PathProbe, &buf[..n])
-                    }
-                    Inner::PathProbeReply => {
-                        crate::wiretap::record(crate::wiretap::Sent::PathProbeReply, &buf[..n])
-                    }
-                    Inner::BookList | Inner::BookSummary | Inner::BookGet | Inner::BookCerts => {
-                        crate::wiretap::record(crate::wiretap::Sent::Book(msg.kind), &buf[..n])
-                    }
-                    _ => {}
-                }
+                _ => {}
+            }
+        }
+        match (target, hop) {
+            (Remote::Direct(dst), _) => {
                 if fresh {
                     self.fresh_flow_junk(&hi.timers, dst, out);
                 }
                 out.send_udp(dst, &buf[..n]);
                 true
             }
-            (None, Some(via)) => match via.hop(now.mono) {
+            (_, Some(via)) => match via.hop(now.mono) {
                 Some(via_hi) => {
                     self.send_via_in_place(now, &via, via_hi, hi.vpn_addrs[0], buf, n, out)
                 }
                 None => false,
             },
-            (None, None) => false,
+            _ => false,
         }
     }
 
@@ -281,7 +292,7 @@ impl Node {
         let len = len + pad;
         // Check rekey before path lookup so sessions still rekey when no path exists.
         self.mark_out(now, hi);
-        let Some(dst) = snap.remote() else {
+        let Some(dst) = snap.direct() else {
             hi.timers.on_send(now.mono, true);
             self.send_inside_relayed(now, snap, hi, relays, buf, off, len, out);
             return;
@@ -291,7 +302,7 @@ impl Node {
             .on_send_flow(now.mono, true, FRESH_FLOW_AFTER, out.epoch());
         let start = off - HEADER_LEN;
         let pkt = &mut buf[start..off + len + TAG_LEN];
-        let Some(n) = self.seal_inside(snap, hi, pkt, len) else {
+        let Some(n) = self.seal_inside(now, snap, hi, pkt, len) else {
             return;
         };
         if fresh {
@@ -299,7 +310,7 @@ impl Node {
         }
         #[cfg(test)]
         {
-            data_obs(hi, dst);
+            data_obs(hi, snap.remote());
             crate::wiretap::data_sent(&pkt[..n]);
         }
         out.send_udp(dst, &pkt[..n]);
@@ -319,7 +330,7 @@ impl Node {
         out: &mut dyn Transmit,
     ) {
         self.mark_out(now, hi);
-        let dst = snap.remote();
+        let dst = snap.direct();
         match dst {
             Some(dst) => {
                 if hi
@@ -332,8 +343,8 @@ impl Node {
             None => hi.timers.on_send(now.mono, true),
         }
         #[cfg(test)]
-        if let Some(dst) = dst {
-            data_obs(hi, dst);
+        if dst.is_some() {
+            data_obs(hi, snap.remote());
         }
         let at = super::HEADROOM;
         // Use a single pad length across all segments (based on the first,
@@ -351,7 +362,7 @@ impl Node {
                     slot[at + len..at + len + pad].fill(0);
                     let len = len + pad;
                     let start = at - HEADER_LEN;
-                    let Some(n) = self.seal_inside(snap, hi, &mut slot[start..], len) else {
+                    let Some(n) = self.seal_inside(now, snap, hi, &mut slot[start..], len) else {
                         return;
                     };
                     #[cfg(test)]
@@ -380,7 +391,8 @@ impl Node {
             match dst {
                 Some(dst) => {
                     let start = at - HEADER_LEN;
-                    let Some(n) = self.seal_inside(snap, hi, &mut scratch[start..], len) else {
+                    let Some(n) = self.seal_inside(now, snap, hi, &mut scratch[start..], len)
+                    else {
                         return;
                     };
                     #[cfg(test)]
@@ -414,12 +426,13 @@ impl Node {
     #[inline]
     fn seal_inside(
         &self,
+        now: Now,
         snap: &Snapshot,
         hi: &Session,
         pkt: &mut [u8],
         len: usize,
     ) -> Option<usize> {
-        let c = match hi.cs.next_message_counter() {
+        let c = match hi.next_counter(snap.generation()) {
             Ok(c) => c,
             Err(c) => {
                 self.drop_exhausted(
@@ -433,10 +446,11 @@ impl Node {
         hi.tx_mark(c);
         match hi
             .cs
-            .seal(hi.remote_index, c, hi.ack(), snap.clock(), pkt, len)
+            .seal(hi.remote_index, c, hi.ack(), snap.tag(), pkt, len)
         {
             Ok(n) => {
                 hi.traffic.on_tx(n);
+                hi.timers.on_tx_size(now.mono, n);
                 Some(n)
             }
             Err(e) => {
@@ -475,20 +489,26 @@ impl Node {
             inc(&self.stats.tun_drops);
             return;
         }
-        let via = pick_hop(&hi.relay_state.load(), now.mono, |r| {
-            relays.hop(&self.hostmap, r, now.mono)
-        });
-        let Some((via, via_hi)) = via.as_ref().and_then(|v| Some((v, v.hop(now.mono)?))) else {
-            crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no remote and no relay for the tunnel, dropping packets", peer = %hi.peer());
-            inc(&self.stats.relay_drops);
+        let Remote::Relay(relay) = snap.remote() else {
+            crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no path for the tunnel, dropping packets", peer = %hi.peer());
+            inc(&self.stats.tun_drops);
             self.request_rehandshake(now, hi);
+            return;
+        };
+        let via = relays.hop(&self.hostmap, relay, now.mono);
+        let Some((via, via_hi)) = via.as_ref().and_then(|v| Some((v, v.hop(now.mono)?))) else {
+            crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no session with the relay, dropping packets", peer = %hi.peer(), %relay);
+            inc(&self.stats.relay_drops);
+            self.queue_relay_connect(now, relay);
             return;
         };
         let start = off - head;
         let frame = &mut buf[start..off + len + 2 * TAG_LEN];
-        let Some(n) = self.seal_inside(snap, hi, &mut frame[inner_at..], len) else {
+        let Some(n) = self.seal_inside(now, snap, hi, &mut frame[inner_at..], len) else {
             return;
         };
+        #[cfg(test)]
+        data_obs(hi, snap.remote());
         self.send_via_in_place(now, via, via_hi, peer, frame, n, out);
     }
 
@@ -557,33 +577,58 @@ impl Node {
         buf: &mut [u8],
         out: &mut dyn Transmit,
     ) {
-        let body = self.book_block();
-        let msg = Msg::new(Inner::TestRequest, &body);
-        self.send_to(now, hi, snap, None, msg, buf, out);
+        self.send_test(now, hi, snap, Inner::TestRequest, None, buf, out);
     }
 
-    /// Sends a keepalive (`TestRequest` if our latest move is still unheard, else
-    /// `TestReply`; see [`clawbula_machines::node::keepalive`]). A request
-    /// carries our `book_block`, a reply no candidates and the block.
+    /// Sends a keepalive (`TestRequest` while our route word polls, else
+    /// `TestReply`; see [`clawbula_machines::node::keepalive`]).
     pub(crate) fn send_keepalive(
         &self,
         now: Now,
         hi: &Session,
         snap: &Snapshot,
-        heard: bool,
         buf: &mut [u8],
         out: &mut dyn Transmit,
     ) {
-        let kind = test_kind(clawbula_machines::node::keepalive(heard));
-        let block = self.book_block();
+        let kind = test_kind(clawbula_machines::node::keepalive(snap.tag().poll));
+        self.send_test(now, hi, snap, kind, None, buf, out);
+    }
+
+    /// Sends a `TestRequest` (carrying our `book_block`) or a `TestReply`
+    /// (carrying `seen`, the address we see the peer at, and the block). To
+    /// a remote that has not answered since we moved to it (see
+    /// `Gates::confirmed`; it may be a victim's address), the block is empty and the packet unpadded,
+    /// within [`UNCONFIRMED_MAX`](super::path::UNCONFIRMED_MAX) bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_test(
+        &self,
+        now: Now,
+        hi: &Session,
+        snap: &Snapshot,
+        kind: Inner,
+        seen: Option<SocketAddr>,
+        buf: &mut [u8],
+        out: &mut dyn Transmit,
+    ) -> bool {
+        let small = !snap.gates.confirmed;
+        let block = if small {
+            crate::codec::book::EMPTY_BLOCK.to_vec()
+        } else {
+            self.book_block()
+        };
         let body = if kind == Inner::TestRequest {
             block
         } else {
-            let mut b = Vec::with_capacity(1 + block.len());
-            crate::codec::book::encode_test_reply(&mut b, &[], &block);
+            let mut b = Vec::with_capacity(32 + block.len());
+            crate::codec::book::encode_test_reply(&mut b, seen.as_slice(), &block);
             b
         };
-        self.send_to(now, hi, snap, None, Msg::new(kind, &body), buf, out);
+        let msg = if small {
+            Msg::sized(kind, &body, 0)
+        } else {
+            Msg::new(kind, &body)
+        };
+        self.send_to(now, hi, snap, None, msg, buf, out)
     }
 
     /// Sends `msg` on the primary session for `vpn`, or starts a handshake and
@@ -674,7 +719,10 @@ impl Node {
         scratch: &mut [u8],
         out: &mut dyn Transmit,
     ) {
-        if !self.firewall.inbound_send_reject() {
+        // A remote that has not answered since we moved to it may be a
+        // victim's address: it gets nothing of ours beyond
+        // `UNCONFIRMED_MAX`, so no reject (an ICMP reject can exceed it).
+        if !self.firewall.inbound_send_reject() || !snap.gates.confirmed {
             return;
         }
         let Some(n) = create_reject_packet(packet, reject) else {
@@ -685,13 +733,8 @@ impl Node {
 }
 
 #[cfg(test)]
-fn data_obs(hi: &Session, dst: SocketAddr) {
-    crate::wiretap::path(
-        hi.vpn_addrs[0],
-        crate::wiretap::PathObs::Data {
-            to: super::path::Remote::Direct(dst),
-        },
-    );
+fn data_obs(hi: &Session, to: Remote) {
+    crate::wiretap::path(hi.vpn_addrs[0], crate::wiretap::PathObs::Data { to });
 }
 
 pub(crate) fn test_kind(p: clawbula_machines::node::Packet) -> Inner {

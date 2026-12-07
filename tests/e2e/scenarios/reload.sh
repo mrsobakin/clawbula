@@ -9,6 +9,12 @@ ROLES=(lighthouse a b)
 
 hs_total() { echo $(($(ctr_get b b_hs_in) + $(ctr_get b b_hs_out))); }
 
+# Both ends of a <-> b are on a direct path.
+direct_ab() {
+	status_ok a 'peer("b") is not None and peer("b")["remote"] and peer("b")["relay"] is None' &&
+		status_ok b 'peer("a") is not None and peer("a")["remote"] and peer("a")["relay"] is None'
+}
+
 scenario_main() {
 	lan_topology lighthouse a b
 	pki_ca
@@ -29,6 +35,9 @@ scenario_main() {
 	must "a -> b tunnel up" wait_ping a "$B" 15
 	check "before reload: tcp/5001 allowed" expect_tcp a "$B" 5001 open 2
 	check "before reload: tcp/5002 rejected" expect_tcp a "$B" 5002 refused 1
+	# Handshake-sized datagrams are counted only once the tunnel left the
+	# relay: a promotion probes the direct path at full size first.
+	must "a <-> b on a direct path" wait_until 15 direct_ab
 
 	# A config that does not load is refused and changes nothing.
 	local good_cfg="$RUN_DIR/b-good.toml"

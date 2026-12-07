@@ -41,7 +41,7 @@ fn bench(name: &str, key: &AeadKey, hp: &HpKey, threads: usize) {
     };
 
     let enc = run(&|c, buf| {
-        assert!(wire::write_header(buf, 1, c, 0, wire::Clock::default()));
+        assert!(wire::write_header(buf, 1, c, 0, wire::RouteTag::default()));
         let n = key.encrypt_packet(c, buf, PAYLOAD).unwrap();
         assert!(wire::protect(hp, &mut buf[..n]));
         std::hint::black_box(n);
@@ -55,7 +55,7 @@ fn bench(name: &str, key: &AeadKey, hp: &HpKey, threads: usize) {
         1,
         3,
         0,
-        wire::Clock::default()
+        wire::RouteTag::default()
     ));
     key.encrypt_packet(3, &mut pkt, PAYLOAD).unwrap();
     assert!(wire::protect(hp, &mut pkt));

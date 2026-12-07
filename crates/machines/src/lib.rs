@@ -5,7 +5,7 @@
 //! - [`peer`]: combined tunnel and path state machine with hand-offs
 //! - [`isolation`]: per-peer traffic isolation policy
 //! - [`node`]: pure decision functions shared with `clawbula-core`
-//! - [`relay`]: lighthouse relay forwarding, acceptance, notices, and choice
+//! - [`relay`]: stateless lighthouse relay forwarding and acceptance
 //! - [`prefix`]: CIDR prefix matching for the firewall and overlay
 //! - [`ratelimit`]: the integer token bucket
 //! - [`replay`]: anti-replay window math and a sequential window model

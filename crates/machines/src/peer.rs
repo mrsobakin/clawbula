@@ -15,7 +15,6 @@
 )]
 
 use alloc::vec::Vec;
-use core::net::SocketAddr;
 
 use vstd::prelude::*;
 
@@ -25,7 +24,8 @@ use crate::path::Way;
 use crate::path::kernel::{Advice, Core, Effect, Ev, Facts};
 #[cfg(verus_keep_ghost)]
 use crate::path::kernel::{
-    Budget, aimed, calm, heard, is_send, lands, le, lt, opt, out_ok, quiet, replied, token_of,
+    Budget, aimed, at_of, calm, full, heard, is_send, lands, le, lt, newer, opt, out_ok, prober,
+    promoted, quiet, replied, roamed, spaced, token_of, way_of,
 };
 use crate::path::{self, Addr, Heur, PeerPath, Random};
 #[cfg(verus_keep_ghost)]
@@ -181,9 +181,10 @@ pub(crate) open spec fn kstart<F: Fn(Addr) -> bool>(
     &&& c.inv()
     &&& out_ok(Seq::empty(), effs, allowed)
     &&& quiet(effs, 0)
-    &&& c.way() == Way::Relay || (from is Some && c.way() == Way::Direct(from.unwrap()))
+    &&& c.way() == Way::None || (from is Some && c.way() == way_of(from.unwrap()))
     &&& lands(c.way(), opt(from), allowed)
     &&& c.proofs() == Set::<Addr>::empty()
+    &&& c.known().subset_of(opt(from))
 }
 
 /// What `Core::step` guarantees (its postcondition).
@@ -200,20 +201,30 @@ pub(crate) open spec fn kstep<F: Fn(Addr) -> bool>(
 ) -> bool {
     &&& c1.inv()
     &&& out_ok(Seq::empty(), effs, allowed)
-    &&& c1.way() != c0.way() ==> lands(c1.way(), c0.proofs() + heard(ev), allowed)
+    &&& c1.way() != c0.way() ==> lands(c1.way(), c0.known() + heard(ev), allowed)
+    &&& c1.known().subset_of(c0.known() + heard(ev))
     &&& forall|a: Addr|
         #![trigger c1.proofs().contains(a)]
         c1.proofs().contains(a) && !c0.proofs().contains(a) ==> replied(ev, a) && allowed.ensures(
             (a,),
             true,
         ) && c0.carries(a, token_of(ev))
-    &&& c0.unechoed(ev, v) ==> c1.way() == c0.way()
+    &&& ev matches Ev::Rx { from, tag, first_ack } ==> roamed(c0, c1, from, tag, first_ack, allowed)
+    &&& ev is Probe || ev is Reply ==> if c1.way() != c0.way() {
+        promoted(c0, c1, v)
+    } else {
+        c1.lane() == c0.lane()
+    }
+    &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev))
+    &&& c1.epoch_of() == c0.epoch_of() || newer(c1.epoch_of(), c0.epoch_of()) || (ev is Handshake
+        && c0.way() == Way::None)
     &&& ev is Tick ==> calm(c0.budget(view), c1.budget(view), Seq::empty(), effs)
     &&& expired matches Some(r) ==> {
         &&& ev is Tick
-        &&& c0.way() == Way::Direct(r)
-        &&& c1.way() != Way::Direct(r)
+        &&& at_of(c0.way()) == Some(r)
+        &&& at_of(c1.way()) != Some(r)
         &&& lands(c1.way(), c0.proofs(), allowed)
+        &&& full(c1, v)
     }
 }
 
@@ -357,7 +368,7 @@ pub(crate) open spec fn path_shaped(fed: Seq<Fed>, e: Ev) -> bool {
 /// starts the path machine on the session's source if there is none, and
 /// then feeds it the session's `Handshake` (source, candidates, deadness).
 #[verifier::prophetic]
-pub(crate) open spec fn newsy<H: Fn(u32) -> (Option<Addr>, Vec<Addr>)>(
+pub(crate) open spec fn newsy<H: Fn(u32) -> (Option<Addr>, Vec<Addr>, u16)>(
     p0: Peer,
     e: tunnel::Event,
     dead: bool,
@@ -374,9 +385,9 @@ pub(crate) open spec fn newsy<H: Fn(u32) -> (Option<Addr>, Vec<Addr>)>(
             &&& i < fed.len()
             &&& (fed[1] is Start ==> path_after(core_of(p0.path), fed.take(1)) is None)
             &&& match path_ev(fed[i]) {
-                Some(Ev::Handshake { from, message2, cands, dead: d }) => {
+                Some(Ev::Handshake { from, message2, cands, dead: d, epoch }) => {
                     &&& message2 == m2 && d == dead
-                    &&& hs.ensures((s,), (from, cands))
+                    &&& hs.ensures((s,), (from, cands, epoch))
                     &&& match fed[1] {
                         Fed::Start { from: f, .. } => f == from,
                         _ => true,
@@ -455,7 +466,7 @@ pub(crate) open spec fn accepted(p0: Peer, ev: In) -> bool {
 ///   then replayed right before `TrafficCheck` (`replays`) and cleared once a
 ///   primary exists (unless the last session was dropped meanwhile).
 #[verifier::prophetic]
-pub(crate) open spec fn handed<A, C, H: Fn(u32) -> (Option<Addr>, Vec<Addr>)>(
+pub(crate) open spec fn handed<A, C, H: Fn(u32) -> (Option<Addr>, Vec<Addr>, u16)>(
     p0: Peer,
     ev: In,
     v: tunnel::Snapshot<A, C>,
@@ -491,6 +502,13 @@ pub(crate) open spec fn proofs_of(c: Option<Core<Instant>>) -> Set<Addr> {
     }
 }
 
+pub(crate) open spec fn known_of(c: Option<Core<Instant>>) -> Set<Addr> {
+    match c {
+        Some(k) => k.known(),
+        None => Set::empty(),
+    }
+}
+
 /// The addresses packets in a trace came from: path events' sources and
 /// started paths' handshake sources.
 pub(crate) open spec fn heard_all(fed: Seq<Fed>) -> Set<Addr>
@@ -518,7 +536,7 @@ pub(crate) open spec fn replied_all<F: Fn(Addr) -> bool>(fed: Seq<Fed>, allowed:
         Set::empty()
     } else {
         replied_all(fed.drop_last(), allowed) + match fed.last() {
-            Fed::Path { ev: Ev::Reply { from: Some(a), token }, c0, .. } => if allowed.ensures(
+            Fed::Path { ev: Ev::Reply { from: Some(a), token, .. }, c0, .. } => if allowed.ensures(
                 (a,),
                 true,
             ) && c0.carries(a, token) {
@@ -532,8 +550,8 @@ pub(crate) open spec fn replied_all<F: Fn(Addr) -> bool>(fed: Seq<Fed>, allowed:
 }
 
 /// What a path `k` that a trace led to from `c` learned: its proofs are
-/// `c`'s or replied ones, and a direct remote it moved to is allowed and was
-/// proven or heard from.
+/// `c`'s or replied ones, it knows only what `c` knew or heard, and a remote
+/// it moved to was known or heard from (and is allowed if direct).
 #[verifier::prophetic]
 pub(crate) open spec fn learned<F: Fn(Addr) -> bool>(
     c: Option<Core<Instant>>,
@@ -544,9 +562,10 @@ pub(crate) open spec fn learned<F: Fn(Addr) -> bool>(
     match k {
         Some(k) => {
             &&& k.proofs().subset_of(proofs_of(c) + replied_all(fed, allowed))
-            &&& k.way() is Direct && (c is None || k.way() != c.unwrap().way()) ==> lands(
+            &&& k.known().subset_of(known_of(c) + heard_all(fed))
+            &&& c is None || k.way() != c.unwrap().way() ==> lands(
                 k.way(),
-                proofs_of(c) + heard_all(fed),
+                known_of(c) + heard_all(fed),
                 allowed,
             )
         },
@@ -706,7 +725,7 @@ pub(crate) open spec fn sending_steps(outs: Seq<Seq<Out>>) -> int
 /// proofs): each proof counts two, a direct remote one.
 pub(crate) open spec fn moves_bound(p: Peer) -> int {
     match p.path {
-        Some(q) => (2 * q.core.proofs().len() + 1) as int,
+        Some(q) => (3 * q.core.proofs().len() + 2) as int,
         None => 0,
     }
 }
@@ -720,7 +739,7 @@ pub open spec fn dig(h: int, x: int, r: int) -> int {
 pub(crate) open spec fn peer_rank(b: (int, Budget, B5), m: int) -> int {
     let p = b.1;
     dig(
-        dig(dig(dig(dig(dig(b.0, p.0, 4), p.1, m + 1), p.2, 5), p.3, 4), p.4, 97),
+        dig(dig(dig(dig(dig(b.0, p.0, 6), p.1, m + 1), p.2, 5), p.3, 4), p.4, 97),
         enc(b.2),
         24672,
     )
@@ -729,7 +748,7 @@ pub(crate) open spec fn peer_rank(b: (int, Budget, B5), m: int) -> int {
 /// The peer budget's digits fit their radices.
 pub(crate) open spec fn ranked(b: (int, Budget, B5), m: int) -> bool {
     &&& 0 <= b.0 <= 1
-    &&& 0 <= b.1.0 <= 3
+    &&& 0 <= b.1.0 <= 5
     &&& 0 <= b.1.1 <= m
     &&& 0 <= b.1.2 <= 4
     &&& 0 <= b.1.3 <= 3
@@ -1227,7 +1246,7 @@ fn count_rehandshakes(effs: &Vec<Effect>) -> (n: usize)
 impl Peer {
     /// Processes one event and runs the hand-offs between the tunnel and
     /// path machines (see [`Peer::handle`]); `fed` is its trace.
-    pub(crate) fn step<A, C, E: Env, F: Fn(Addr) -> bool, H: Fn(u32) -> (Option<Addr>, Vec<Addr>)>(
+    pub(crate) fn step<A, C, E: Env, F: Fn(Addr) -> bool, H: Fn(u32) -> (Option<Addr>, Vec<Addr>, u16)>(
         &mut self,
         now: Instant,
         ev: In,
@@ -1377,7 +1396,7 @@ impl Peer {
         }
     }
 
-    fn on_tunnel<A, C, E: Env, F: Fn(Addr) -> bool, H: Fn(u32) -> (Option<Addr>, Vec<Addr>)>(
+    fn on_tunnel<A, C, E: Env, F: Fn(Addr) -> bool, H: Fn(u32) -> (Option<Addr>, Vec<Addr>, u16)>(
         &mut self,
         now: Instant,
         e: tunnel::Event,
@@ -1508,7 +1527,7 @@ impl Peer {
 
     /// Starts the path on a handed-over session if there is none, and feeds
     /// the path its handshake.
-    fn hand_news<A, C, E: Env, F: Fn(Addr) -> bool, H: Fn(u32) -> (Option<Addr>, Vec<Addr>)>(
+    fn hand_news<A, C, E: Env, F: Fn(Addr) -> bool, H: Fn(u32) -> (Option<Addr>, Vec<Addr>, u16)>(
         &mut self,
         now: Instant,
         e: tunnel::Event,
@@ -1572,12 +1591,12 @@ impl Peer {
             lemma_tracks_light(*self, t, c, o, fed, out@, *v, now, sight.facts, view, *allowed);
         }
         if let Some((s, message2)) = news(e) {
-            let (from, cands) = hs(s);
+            let (from, cands, epoch) = hs(s);
             if self.path.is_none() && self.tunnel.session(s).is_some() {
                 let ghost p0 = *self;
                 let mut k = Core::new(now);
                 let mut effs: Vec<Effect> = Vec::new();
-                k.start(now, from, &mut effs, allowed);
+                k.start(now, from, epoch, &mut effs, allowed);
                 let heur = env.fresh();
                 self.path = Some(PeerPath { core: k, heur });
                 let ghost g = Fed::Start { from, c: k, effs: effs@ };
@@ -1595,11 +1614,11 @@ impl Peer {
             }
             let ghost n1 = fed.len();
             let ghost had = self.path is Some;
-            let ghost hev = Ev::Handshake { from, message2, cands, dead };
+            let ghost hev = Ev::Handshake { from, message2, cands, dead, epoch };
             let ghost tc = self.tunnel;
             let Ghost(r) = self.path_step(
                 now,
-                Ev::Handshake { from, message2, cands, dead },
+                Ev::Handshake { from, message2, cands, dead, epoch },
                 sight,
                 v,
                 allowed,
@@ -1804,8 +1823,8 @@ pub(crate) proof fn lemma_rank_peer(a: (int, Budget, B5), b: (int, Budget, B5), 
     if a.0 == b.0 && a.1 == b.1 {
         lemma_rank(a.2, b.2);
     }
-    let (a1, b1) = (dig(a.0, p.0, 4), dig(b.0, q.0, 4));
-    lemma_dig(a.0, p.0, b.0, q.0, 4);
+    let (a1, b1) = (dig(a.0, p.0, 6), dig(b.0, q.0, 6));
+    lemma_dig(a.0, p.0, b.0, q.0, 6);
     let (a2, b2) = (dig(a1, p.1, m + 1), dig(b1, q.1, m + 1));
     lemma_dig(a1, p.1, b1, q.1, m + 1);
     let (a3, b3) = (dig(a2, p.2, 5), dig(b2, q.2, 5));
@@ -1821,7 +1840,7 @@ pub(crate) proof fn lemma_rank_peer(a: (int, Budget, B5), b: (int, Budget, B5), 
 proof fn lemma_ranked<A, C>(p: Peer, v: tunnel::Snapshot<A, C>, view: Set<Addr>, m: int)
     requires
         p.inv(),
-        p.path is Some ==> 2 * p.path.unwrap().core.proofs().len() + 1 <= m,
+        p.path is Some ==> 3 * p.path.unwrap().core.proofs().len() + 2 <= m,
         m >= 0,
     ensures
         ranked(peer_budget(p, v, view), m),
@@ -2327,7 +2346,7 @@ proof fn lemma_early_extend<A, C>(
 }
 
 /// Extending a trace keeps `newsy`.
-proof fn lemma_newsy_extend<H: Fn(u32) -> (Option<Addr>, Vec<Addr>)>(
+proof fn lemma_newsy_extend<H: Fn(u32) -> (Option<Addr>, Vec<Addr>, u16)>(
     p0: Peer,
     e: tunnel::Event,
     dead: bool,
@@ -2498,7 +2517,7 @@ pub(crate) proof fn lemma_tracks_inv<A, C, F: Fn(Addr) -> bool>(
 #[verifier::prophetic]
 pub(crate) open spec fn replied_at<F: Fn(Addr) -> bool>(f: Fed, a: Addr, allowed: F) -> bool {
     match f {
-        Fed::Path { ev: Ev::Reply { from: Some(b), token }, c0, .. } => b == a && allowed.ensures(
+        Fed::Path { ev: Ev::Reply { from: Some(b), token, .. }, c0, .. } => b == a && allowed.ensures(
             (a,),
             true,
         ) && c0.carries(a, token),
@@ -2524,9 +2543,10 @@ pub(crate) proof fn lemma_replied_witness<F: Fn(Addr) -> bool>(fed: Seq<Fed>, al
     }
 }
 
-/// Each path sub-step of a wired trace kept its kernel's guarantees: no
-/// move on an unechoed packet (`NoEcho`), and past a challenge's deadline a
-/// move off the challenged remote, to a proven path, the relay, or none.
+/// Each path sub-step of a wired trace kept its kernel's guarantees: the
+/// path roaming rules (`roamed`), side-lane isolation and sound promotion,
+/// spaced answers, and past a challenge's deadline a move off the challenged
+/// remote to a known path (allowed if direct) or none.
 pub(crate) proof fn lemma_path_steps<A, C, F: Fn(Addr) -> bool>(
     t: Tunnel,
     c: Option<Core<Instant>>,
@@ -2540,27 +2560,12 @@ pub(crate) proof fn lemma_path_steps<A, C, F: Fn(Addr) -> bool>(
     requires
         wired(t, c, fed, v, now, s, view, allowed),
     ensures
-        forall|i: int|
-            0 <= i < fed.len() ==> match #[trigger] fed[i] {
-                Fed::Path { ev, c0, c1, expired, .. } => {
-                    &&& c0.unechoed(ev, s) ==> c1.way() == c0.way()
-                    &&& expired matches Some(r) ==> ev is Tick && c1.way() != Way::Direct(r)
-                        && lands(c1.way(), c0.proofs(), allowed)
-                },
-                _ => true,
-            },
+        forall|i: int| 0 <= i < fed.len() ==> #[trigger] path_kept(fed[i], s, allowed),
 {
-    assert forall|i: int| 0 <= i < fed.len() implies match #[trigger] fed[i] {
-        Fed::Path { ev, c0, c1, expired, .. } => {
-            &&& c0.unechoed(ev, s) ==> c1.way() == c0.way()
-            &&& expired matches Some(r) ==> ev is Tick && c1.way() != Way::Direct(r) && lands(
-                c1.way(),
-                c0.proofs(),
-                allowed,
-            )
-        },
-        _ => true,
-    } by {
+    assert forall|i: int| 0 <= i < fed.len() implies #[trigger] path_kept(fed[i], s, allowed) by {
+        if let Fed::Path { ev: Ev::Tick, c0, .. } = fed[i] {
+            assert(c0.known() + heard(Ev::Tick) =~= c0.known());
+        }
         assert(fits(
             fed[i],
             tunnel_after(t, fed.take(i)),
@@ -2574,16 +2579,47 @@ pub(crate) proof fn lemma_path_steps<A, C, F: Fn(Addr) -> bool>(
     }
 }
 
-/// With nothing allowed, no reply source counts.
+/// The guarantees of path sub-step `f` that `lemma_path_steps` collects.
+#[verifier::prophetic]
+pub(crate) open spec fn path_kept<F: Fn(Addr) -> bool>(f: Fed, s: Facts, allowed: F) -> bool {
+    match f {
+        Fed::Path { ev, c0, c1, effs, expired, .. } => {
+            &&& ev matches Ev::Rx { from, tag, first_ack } ==> roamed(c0, c1, from, tag, first_ack, allowed)
+            &&& ev is Probe || ev is Reply ==> if c1.way() != c0.way() {
+                promoted(c0, c1, s)
+            } else {
+                c1.lane() == c0.lane()
+            }
+            &&& ev is Probe ==> spaced(c0, Seq::empty(), effs, prober(ev))
+            &&& c1.epoch_of() == c0.epoch_of() || newer(c1.epoch_of(), c0.epoch_of()) || (
+            ev is Handshake && c0.way() == Way::None)
+            &&& expired matches Some(r) ==> {
+                &&& ev is Tick
+                &&& at_of(c0.way()) == Some(r)
+                &&& at_of(c1.way()) != Some(r)
+                &&& lands(c1.way(), c0.proofs(), allowed)
+                &&& full(c1, s)
+            }
+        },
+        _ => true,
+    }
+}
+
+/// With no direct address allowed, no direct reply source counts.
 pub(crate) proof fn lemma_nothing_replied<F: Fn(Addr) -> bool>(fed: Seq<Fed>, allowed: F)
     requires
-        forall|a: Addr, b: bool| allowed.ensures((a,), b) ==> !b,
+        forall|a: Addr, b: bool| !a.relayed() && allowed.ensures((a,), b) ==> !b,
     ensures
-        replied_all(fed, allowed) == Set::<Addr>::empty(),
+        forall|a: Addr| #[trigger] replied_all(fed, allowed).contains(a) ==> a.relayed(),
     decreases fed.len(),
 {
     if fed.len() > 0 {
         lemma_nothing_replied(fed.drop_last(), allowed);
+        assert forall|a: Addr| #[trigger] replied_all(fed, allowed).contains(a) implies a.relayed() by {
+            if !replied_all(fed.drop_last(), allowed).contains(a) {
+                assert(allowed.ensures((a,), true));
+            }
+        }
     }
 }
 
@@ -2610,14 +2646,14 @@ pub(crate) proof fn lemma_rank_nonneg<A, C>(
     lemma_ranked(p, v, view, m);
     let b = peer_budget(p, v, view);
     let q = b.1;
-    let h1 = dig(b.0, q.0, 4);
+    let h1 = dig(b.0, q.0, 6);
     let h2 = dig(h1, q.1, m + 1);
     let h3 = dig(h2, q.2, 5);
     let h4 = dig(h3, q.3, 4);
     let h5 = dig(h4, q.4, 97);
     assert(h1 >= 0) by (nonlinear_arith)
         requires
-            h1 == b.0 * 4 + q.0,
+            h1 == b.0 * 6 + q.0,
             b.0 >= 0,
             q.0 >= 0,
     ;
@@ -2877,11 +2913,14 @@ impl Peer {
             view: path::view_of(pv),
         };
         let has = v.path.is_some();
-        let allowed = |a: Addr| has && pv.allowed(a.socket());
+        let allowed = |a: Addr| has && path::allows(pv, a);
         let hs = |s: u32| {
             let f = v.tunnel.facts(s);
-            let from: Option<SocketAddr> = f.from;
-            (from.map(Addr::of), f.cands.iter().map(Addr::of).collect())
+            (
+                Addr::of_remote(f.from),
+                f.cands.iter().map(Addr::of).collect(),
+                f.epoch,
+            )
         };
         let ev = match ev {
             Event::Tunnel(e) => In::Tunnel(e),
@@ -2923,11 +2962,16 @@ mod tests {
 
     const FROM: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 4242);
     const OTHER: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 4242);
+    const RELAYS: [IpAddr; 1] = [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))];
+    const RELAY: path::Remote = path::Remote::Relay(RELAYS[0]);
 
-    /// Responder sessions 1 (from [`FROM`]) and 2 (relayed), created at `t0`.
+    /// Responder sessions 1 (from [`FROM`]) and 2 (through [`RELAY`]),
+    /// created at `t0`.
     struct V {
         t0: Instant,
         rx: Cell<Option<Instant>>,
+        /// Our data unanswered since.
+        dead: Cell<Option<Instant>>,
     }
 
     impl V {
@@ -2936,7 +2980,12 @@ mod tests {
                 id,
                 initiator: false,
                 created: self.t0,
-                from: (id == 1).then_some(FROM),
+                from: if id == 1 {
+                    path::Remote::Direct(FROM)
+                } else {
+                    RELAY
+                },
+                epoch: 0,
                 cands: Candidates::default(),
                 last_rx: self.rx.get(),
                 expires: None,
@@ -2954,10 +3003,11 @@ mod tests {
                 path: Some(path::Snapshot {
                     hub: false,
                     leads: false,
-                    relay: false,
+                    relays: &RELAYS,
                     candidates: Addrs::of([OTHER]),
-                    dead_since: None,
+                    dead_since: self.dead.get(),
                     last_peer_data: None,
+                    big: 0,
                     last_tx: Some(self.t0),
                     last_rx: self.rx.get(),
                     local: &[],
@@ -2999,6 +3049,7 @@ mod tests {
         let v = V {
             t0,
             rx: Cell::new(None),
+            dead: Cell::new(None),
         };
         let mut p = Peer::new(tunnel::Timing::new(Duration::from_millis(100), 10));
         let mut out = Vec::new();
@@ -3029,7 +3080,9 @@ mod tests {
             &mut R,
             &mut out,
         );
-        assert_eq!(sends(&out), (2, true), "its round: {out:?}");
+        // The round probes the candidate, the handshake's source, and the
+        // relay (relays are paths too).
+        assert_eq!(sends(&out), (3, true), "its round: {out:?}");
     }
 
     /// When a responder answers a direct handshake (session 1) and later a
@@ -3043,6 +3096,7 @@ mod tests {
         let v = V {
             t0,
             rx: Cell::new(None),
+            dead: Cell::new(None),
         };
         let mut p = Peer::new(tunnel::Timing::new(Duration::from_millis(100), 10));
         let mut out = Vec::new();
@@ -3091,19 +3145,21 @@ mod tests {
         );
         assert!(
             out.iter()
-                .any(|a| matches!(a, Action::Path(path::Action::Probe { to: FROM, .. }))),
+                .any(|a| matches!(a, Action::Path(path::Action::Probe { to, .. }) if *to == path::Remote::Direct(FROM))),
             "its next try: {out:?}"
         );
     }
 
-    /// A relayed path whose relay goes down asks for a new handshake, and the
-    /// tunnel hears it (`NoPath`): the peer is marked dead and a rekey starts.
+    /// A relayed path whose relay stops answering (with no other path proven)
+    /// asks for a new handshake, and the tunnel hears it (`NoPath`): the peer
+    /// is marked dead and a rekey starts.
     #[test]
     fn a_rehandshake_feeds_the_tunnel() {
         let t0 = Instant::from_nanos(1 << 40);
         let v = V {
             t0,
             rx: Cell::new(None),
+            dead: Cell::new(None),
         };
         let mut p = Peer::new(tunnel::Timing::new(Duration::from_millis(100), 10));
         let mut out = Vec::new();
@@ -3114,10 +3170,7 @@ mod tests {
             &mut R,
             &mut out,
         );
-        assert_eq!(
-            p.path.as_ref().map(PeerPath::remote),
-            Some(path::Remote::Relay)
-        );
+        assert_eq!(p.path.as_ref().map(PeerPath::remote), Some(RELAY));
         let t = t0 + Duration::from_millis(10);
         v.rx.set(Some(t));
         p.handle(
@@ -3129,12 +3182,25 @@ mod tests {
         );
         assert_eq!(p.tunnel.primary(t, &v.snap().tunnel), Some(2));
         out.clear();
-        p.handle(
-            t,
-            Event::Path(path::Event::RelayDown),
-            &v.snap(),
-            &mut R,
-            &mut out,
+        v.dead.set(Some(t));
+        let mut t = t;
+        for _ in 0..1000 {
+            if out.contains(&Action::Path(path::Action::Rehandshake)) {
+                break;
+            }
+            t += Duration::from_millis(100);
+            p.handle(
+                t,
+                Event::Path(path::Event::Tick),
+                &v.snap(),
+                &mut R,
+                &mut out,
+            );
+        }
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, Action::Path(path::Action::Probe { to, .. }) if *to == RELAY)),
+            "the relay was challenged: {out:?}"
         );
         let at = |a: &Action| out.iter().position(|b| b == a);
         let rehandshake = at(&Action::Path(path::Action::Rehandshake));

@@ -275,7 +275,7 @@ impl World for Run {
     fn key(&self, x: usize, r: Remote) -> Option<Key> {
         match r {
             Remote::None => None,
-            Remote::Relay => Some(RELAY_KEY),
+            Remote::Relay(_) => Some(RELAY_KEY),
             Remote::Direct(a) => self.path_of(x, Some(a)).map(|p| self.key(Some(p))),
         }
     }
@@ -283,7 +283,15 @@ impl World for Run {
     fn delivers(&self, x: usize, r: Remote) -> bool {
         match r {
             Remote::None => false,
-            Remote::Relay => self.relay,
+            // A stateless relay forwards only over sessions it has: the
+            // relay path delivers while the lighthouse loses nothing and has
+            // a tunnel to both sides (none right after a crash or reload,
+            // until each side handshakes it again).
+            Remote::Relay(_) => {
+                self.relay
+                    && self.wire.borrow().lh_loss == 0
+                    && self.ab.iter().all(|&i| self.sim.tunnel(LH_NODE, i))
+            }
             Remote::Direct(a) => {
                 self.wire.borrow().loss == 0
                     && self
@@ -500,7 +508,7 @@ impl Run {
             .node(self.ab[x])
             .hostmap
             .by_vpn_addr(self.vpn(1 - x))
-            .and_then(|h| h.remote())
+            .and_then(|h| h.remote().addr())
     }
 
     fn path_of(&self, x: usize, r: Option<SocketAddr>) -> Option<Path> {
@@ -636,7 +644,6 @@ impl Run {
 
     fn observe_relay(&mut self) {
         let now = self.sim.now.mono;
-        let side = |r: &Run, a: IpAddr| (0..2).find(|&x| r.vpn(x) == a);
         let print = std::env::var("EXPLORE_OBS").is_ok();
         for (i, o) in wiretap::take_relay() {
             if print {
@@ -652,44 +659,28 @@ impl Run {
                         stamp,
                         dest,
                         direct,
-                    } => {
-                        self.rl.forwarded(now, sender, stamp, dest, direct, pps);
-                        if side(self, dest).is_some() {
-                            self.rl.reaches_again();
-                        }
-                    }
-                    RelayObs::Unforwardable { sender, noticed } => {
-                        let x = side(self, sender);
-                        self.rl
-                            .unforwardable(now, sender, x, noticed, super::relay::NOTICE_GAP);
-                    }
+                    } => self.rl.forwarded(now, sender, stamp, dest, direct, pps),
                     RelayObs::Connect { host } => {
-                        let ours = matches!(host, IpAddr::V4(v) if v.octets()[..3] == [10, 0, 0]);
-                        self.rl.connect(host, ours);
+                        let own = self.sim.node(i).settings.relays.contains(&host);
+                        self.rl.dialed(host, own);
                     }
-                    RelayObs::Accepted { .. } | RelayObs::NoticeHeard { .. } => {}
+                    RelayObs::Unforwardable { .. } | RelayObs::Accepted { .. } => {}
                 }
                 continue;
             }
             let Some(x) = (0..2).find(|&x| self.ab[x] == i) else {
                 continue;
             };
-            match o {
-                RelayObs::Accepted {
-                    stamp,
-                    ours,
-                    origin,
-                } => self.rl.accepted(x, ours, stamp, origin),
-                RelayObs::NoticeHeard { relay, dest }
-                    if relay == ip(LH) && dest == self.vpn(1 - x) =>
-                {
-                    self.rl.notice_heard(now, x);
-                }
-                _ => {}
+            if let RelayObs::Accepted {
+                stamp,
+                ours,
+                origin,
+            } = o
+            {
+                self.rl.accepted(x, ours, stamp, origin);
             }
         }
-        self.rl
-            .tick(now, super::relay::NOTICE_GAP, super::relay::HOLD);
+        self.rl.tick(now);
     }
 
     fn observe_sessions(&mut self) {
@@ -821,8 +812,8 @@ impl Run {
             let pa = udp_packet(a, b, 100, self.n, &Self::payload(0, self.n));
             let pb = udp_packet(b, a, self.n, 100, &Self::payload(1, self.n));
             if self.judged.is_some() {
-                let relayed =
-                    [0, 1].map(|x| self.machine(x, |m| m.remote()) == Some(Remote::Relay));
+                let relayed = [0, 1]
+                    .map(|x| matches!(self.machine(x, |m| m.remote()), Some(Remote::Relay(_))));
                 for (x, relayed) in relayed.into_iter().enumerate() {
                     let id = Self::id(x, self.n);
                     self.sessions.app_sent(x, id);
@@ -1043,19 +1034,6 @@ fn explore_scenario(s: Scenario, seed: u64) -> Outcome {
             let t = run.sim.now.mono.saturating_duration_since(run.t0);
             writeln!(run.log.lines, "{t:?} after a silent opening: {conv:?}").unwrap();
         }
-    }
-    if run.relay {
-        let on_relay = [0, 1].map(|x| run.machine(x, |m| m.remote()) == Some(Remote::Relay));
-        run.rl
-            .unreachability(run.sim.now.mono, super::relay::HOLD, on_relay, [true, true]);
-        run.log.note(
-            "relay",
-            run.rl
-                .violation
-                .as_ref()
-                .map(|v| format!("{}: {v:?}", v.property())),
-            None,
-        );
     }
     if any {
         run.sessions
