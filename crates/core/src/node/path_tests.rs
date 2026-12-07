@@ -887,18 +887,19 @@ fn class_order_on_link_beats_private_beats_public() {
     assert_eq!(seen, vec![sa("172.20.0.2:4242")]);
 }
 
+/// With every direct class reachable for probes while handshakes to the
+/// private and LAN addresses are dropped, the session starts on the lighthouse
+/// relay and the first direct remote seen at any 20 ms tick boundary is
+/// already the LAN, never parked on the public or private path.
 #[test]
 fn one_round_picks_the_best_class() {
     let mut t = classes_net();
     t.handshakes_only.set(true);
     let p = udp_packet(ip(A), ip(B), 1, 2, b"up");
     t.sim.send_tun(t.a, &p);
-    let seen = t.run_until(sa("172.20.0.2:4242"), Duration::from_secs(10));
-    assert_eq!(seen.last(), Some(&sa("172.20.0.2:4242")));
-    assert!(
-        !seen.contains(&routed(2)),
-        "straight to the LAN, never via the private path: {seen:?}"
-    );
+    let lan = sa("172.20.0.2:4242");
+    let seen = t.run_until(lan, Duration::from_secs(10));
+    assert_eq!(seen, vec![lan], "straight to the LAN");
 }
 
 /// An on-path racer's copy may move the lighthouse (`Roam0RTT`), but the real

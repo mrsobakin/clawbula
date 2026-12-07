@@ -141,7 +141,7 @@ impl T {
         };
         let mut out = Vec::new();
         t.m.start(t0, d(R), 0, &t.w.snap(), &mut out);
-        t.prove(R, FULL_FALLBACK);
+        t.prove(R, FULL_MIN);
         t.m.core.set_rounds(false, None);
         *t.m.core.probes_mut() = Default::default();
         t.out.clear();
@@ -282,7 +282,7 @@ impl T {
     /// Promotes to on-link `a` (proven at full size): a decision of ours.
     fn climb_to(&mut self, a: &str) {
         self.w.on_link(a);
-        self.prove(a, FULL_FALLBACK);
+        self.prove(a, FULL_MIN);
         self.m
             .climb(self.now, &self.w.snap(), &mut self.rng, &mut self.out);
         assert_eq!(self.remote(), d(a));
@@ -523,7 +523,7 @@ fn reflections_and_follows_share_the_keepalive_pace() {
 fn a_follow_of_our_decision_is_followed() {
     let mut t = T::new();
     t.w.on_link(X);
-    t.prove(X, FULL_FALLBACK);
+    t.prove(X, FULL_MIN);
     t.at(1000);
     t.m.climb(t.now, &t.w.snap(), &mut t.rng, &mut t.out);
     assert_eq!(t.remote(), d(X));
@@ -600,7 +600,7 @@ fn an_up_move_mints_an_epoch() {
     t.at(1050);
     t.answer(X);
     assert_eq!(t.remote(), d(R), "proven small");
-    assert_eq!(t.token_to(d(X)).1, FULL_FALLBACK, "step two");
+    assert_eq!(t.token_to(d(X)).1, FULL_MIN, "step two");
     t.at(1100);
     t.answer(X);
     assert_eq!(t.remote(), d(X));
@@ -717,7 +717,7 @@ fn no_up_move_past_the_rate_bound() {
         t.m.heur.limits.moves.push(t.t0);
     }
     t.w.on_link(X);
-    t.prove(X, FULL_FALLBACK);
+    t.prove(X, FULL_MIN);
     t.at(1000);
     t.ev(Event::TrafficCheck);
     t.m.climb(t.now, &t.w.snap(), &mut t.rng, &mut Vec::new());
@@ -797,12 +797,38 @@ fn followers_do_not_climb() {
         t.w.hub = hub;
         t.w.leads = false;
         t.w.on_link(X);
-        t.prove(X, FULL_FALLBACK);
+        t.prove(X, FULL_MIN);
         t.at(1000);
         t.m.climb(t.now, &t.w.snap(), &mut t.rng, &mut t.out);
         assert_eq!(t.remote(), d(R), "hub {hub}");
         assert!(!t.m.mine());
     }
+}
+
+/// Even when the largest recent packet is small (`0 < big < FULL_MIN`), full
+/// size is floored at `FULL_MIN`: a path proven only at `big` is not promoted
+/// and instead triggers a step-two probe at `FULL_MIN`.
+#[test]
+fn full_size_has_a_floor_of_full_min() {
+    let mut t = T::new();
+    t.w.big = 200;
+    t.w.on_link(X);
+    t.prove(X, 200);
+    t.at(1000);
+    t.m.climb(t.now, &t.w.snap(), &mut t.rng, &mut t.out);
+    assert_eq!(t.remote(), d(R), "200 B proof is below FULL_MIN");
+    let sizes: Vec<u16> = t
+        .out
+        .iter()
+        .filter_map(|a| match a {
+            Action::Probe { to, size, .. } if *to == d(X) => Some(*size),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sizes, [FULL_MIN], "step-two probe uses FULL_MIN");
+    t.at(1050);
+    t.answer(X);
+    assert_eq!(t.remote(), d(X));
 }
 
 // ---- liveness ----------------------------------------------------------
@@ -824,7 +850,7 @@ fn a_death_decides_unless_no_path_is_left() {
 
     let mut t = T::new();
     t.w.candidates = vec![sa(X)];
-    t.prove(X, FULL_FALLBACK);
+    t.prove(X, FULL_MIN);
     t.at(5000);
     t.suspect();
     t.run_to(20_000);
@@ -1021,7 +1047,7 @@ fn flap_strikes_escalate_and_are_forgotten() {
     );
     // A proof since the strike lifts the hold.
     t.at(again - 2000);
-    t.prove(X, FULL_FALLBACK);
+    t.prove(X, FULL_MIN);
     assert!(!t.m.held(d(X), t.now), "answered since its strike");
 }
 
@@ -1442,7 +1468,7 @@ fn a_pathless_round_probes_the_relays() {
     t.at(2050);
     t.answer_to(relay());
     assert_eq!(t.remote(), Remote::None, "proven small");
-    assert_eq!(t.token_to(relay()).1, FULL_FALLBACK, "step two");
+    assert_eq!(t.token_to(relay()).1, FULL_MIN, "step two");
     t.at(2100);
     t.answer_to(relay());
     assert_eq!(t.remote(), relay());

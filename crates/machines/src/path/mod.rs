@@ -60,11 +60,11 @@ pub type Challenge = kernel::Challenge<Instant>;
 /// Default RTT assumed before any probe reply is measured.
 pub const RTT: Duration = Duration::from_millis(330);
 
-/// The size a path must carry to be promoted to when the tunnel sent
-/// nothing recently (`Snapshot::big` is 0): the largest session packet that
-/// fits the IPv6 minimum MTU of 1,280 B even over a relay hop
-/// ([`RELAY_FULL`]).
-pub const FULL_FALLBACK: u16 = RELAY_FULL;
+/// The least full size a path must carry to be promoted to, whatever the
+/// tunnel sent recently: the largest session packet that fits the IPv6
+/// minimum MTU of 1,280 B even over a relay hop ([`RELAY_FULL`]). Control
+/// traffic (tests, book frames) stays within it.
+pub const FULL_MIN: u16 = RELAY_FULL;
 
 /// The size of a discovery probe (the first step of make-before-break; a
 /// path proven only this big is probed again at full size before a move).
@@ -245,9 +245,9 @@ fn warm_small(c: &Core<Instant>, now: Instant, a: Addr, need: u16) -> bool {
 }
 
 /// The full size a path must carry (`Facts::need`): the largest recent
-/// packet, or [`FULL_FALLBACK`] if none.
+/// packet, but at least [`FULL_MIN`].
 pub fn need_of(v: &Snapshot) -> u16 {
-    if v.big == 0 { FULL_FALLBACK } else { v.big }
+    v.big.max(FULL_MIN)
 }
 
 /// The facts the kernel decides on at `now`: the snapshot's (with an address

@@ -35,6 +35,36 @@ const _: () = assert!(
         <= super::path::UNCONFIRMED_MAX
 );
 
+/// Control traffic fits every path promoted to: the largest `TestReply`,
+/// `Punch`, and book message, even at `MAX_PAD`, stay within
+/// [`RELAY_FULL`](super::path::RELAY_FULL), which
+/// [`FULL_MIN`](super::path::FULL_MIN) floors the full size at.
+const _: () = {
+    use crate::codec::book::{MAX_BLOCK, MAX_BOOK_BODY};
+    let full = super::path::RELAY_FULL as usize;
+    assert!(super::path::FULL_MIN as usize == full);
+    assert!(
+        HEADER_LEN
+            + FRAME_LEN
+            + 1
+            + crate::codec::CAND_MAX_LEN
+            + MAX_BLOCK
+            + obfs::MAX_PAD
+            + TAG_LEN
+            <= full
+    );
+    assert!(
+        HEADER_LEN
+            + FRAME_LEN
+            + 1
+            + super::path::MAX_CANDIDATES * crate::codec::CAND_MAX_LEN
+            + obfs::MAX_PAD
+            + TAG_LEN
+            <= full
+    );
+    assert!(HEADER_LEN + FRAME_LEN + MAX_BOOK_BODY + obfs::MAX_PAD + TAG_LEN <= full);
+};
+
 /// Outbound message payload before encryption. Framed types receive a frame
 /// header and random padding ([`crate::wire`]); [`Inner::Ip`] is sent unframed.
 #[derive(Clone, Copy)]
