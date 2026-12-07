@@ -1,0 +1,23 @@
+(* Reachability sanity check for the forward-secrecy world of member_fs.pv
+   (expect false = reachable): both sides derive both session keys (i2r and
+   r2i) between A and B, and the phase 1 leaks and Comp events for both
+   static keys take effect, so member_fs.pv is not vacuous. *)
+query ki: key, kr: key;
+  (* expect: false *)
+  event(InitKey(aA, aB, ki));
+  (* expect: false *)
+  event(RespKey(aB, aA, ki));
+  (* expect: false *)
+  event(InitKr(aA, aB, kr));
+  (* expect: false *)
+  event(RespKr(aB, aA, kr));
+  (* expect: false *)
+  attacker(sA);
+  (* expect: false *)
+  attacker(sB);
+  (* expect: false *)
+  event(Comp(aA));
+  (* expect: false *)
+  event(Comp(aB)).
+
+process FixedMemberWorldLate(false, false, true, true)

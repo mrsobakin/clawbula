@@ -239,7 +239,8 @@ impl fmt::Debug for PrivateKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertState {
     cert: Arc<Certificate>,
-    handshake_cert: Vec<u8>,
+    /// The DER form carried in handshake payloads.
+    der: Vec<u8>,
     private_key: PrivateKey,
     vpn_networks: Vec<IpNet>,
     vpn_addrs: Vec<IpAddr>,
@@ -250,7 +251,7 @@ impl CertState {
     fn new(cert: Certificate, private_key: Vec<u8>) -> Result<CertState, PkiError> {
         cert.verify_private_key(&private_key)
             .map_err(PkiError::KeyMismatch)?;
-        let handshake_cert = cert.marshal_for_handshakes();
+        let der = cert.marshal();
         let vpn_networks = cert.networks().to_vec();
         let vpn_addrs = vpn_networks.iter().map(IpNet::addr).collect();
         let vpn_broadcast_addrs = vpn_networks
@@ -262,7 +263,7 @@ impl CertState {
             .collect();
         Ok(CertState {
             cert: Arc::new(cert),
-            handshake_cert,
+            der,
             private_key: PrivateKey(private_key),
             vpn_networks,
             vpn_addrs,
@@ -433,9 +434,9 @@ impl PkiState {
         &self.cert_state.cert
     }
 
-    /// Certificate encoded for handshake payloads (without the public key).
-    pub fn handshake_cert(&self) -> &[u8] {
-        &self.cert_state.handshake_cert
+    /// Our certificate's DER form, as carried in handshake payloads.
+    pub fn cert_der(&self) -> &[u8] {
+        &self.cert_state.der
     }
 
     /// Static X25519 private key matching the host certificate.
@@ -638,7 +639,7 @@ mod tests {
         assert!(st.is_vpn_addr("10.1.2.3".parse().unwrap()));
         assert!(st.in_vpn_networks("10.1.9.9".parse().unwrap()));
         assert!(st.is_vpn_broadcast_addr("10.1.255.255".parse().unwrap()));
-        let c = Certificate::recombine(st.handshake_cert(), st.certificate().public_key()).unwrap();
+        let c = Certificate::unmarshal(st.cert_der()).unwrap();
         assert_eq!(&c, st.certificate().as_ref());
         st.certificate()
             .verify_private_key(st.private_key())

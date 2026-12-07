@@ -404,10 +404,11 @@ fn promotion_to_external_asks_for_a_punch() {
 }
 
 #[test]
-fn a_hub_that_relays_one_a_second() {
+fn a_hub_that_relays_two_a_second() {
+    // Two: message 1 is a head and a tail, sent back to back.
     let (mut sim, l, a, b) = nat_net("");
     let mut s = (**sim.node(l).settings.load()).clone();
-    s.relay_pps = 0;
+    s.relay_pps = 2;
     sim.node(l).settings.store(std::sync::Arc::new(s));
     let got = resume_time(&mut sim, a, b, Duration::from_secs(300));
     assert!(got.is_some(), "a's data never reached b");

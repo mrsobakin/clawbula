@@ -35,10 +35,11 @@ pub enum CertError {
     CaNotFound,
     #[error("no issuer in certificate")]
     NoIssuer,
-    #[error("certificate has unexpected pubkey present")]
-    CertPubkeyPresent,
     #[error("certificate has restrictions this version does not know; upgrade clawbula")]
     UnknownCritical,
+    /// A handshake certificate whose key is not the sender's Noise static key.
+    #[error("certificate public key is not the handshake's static key")]
+    StaticKeyMismatch,
     /// A key-less certificate (a revocation) where a usable one is needed.
     #[error("certificate has no public key (a revocation)")]
     EmptyPublicKey,
@@ -72,8 +73,6 @@ pub enum CertError {
     #[error("invalid {what}: expected {expected} bytes")]
     InvalidKeyLength { expected: usize, what: String },
 
-    #[error("provided payload was empty")]
-    NoPayload,
     #[error("certificate did not contain details")]
     MissingDetails,
     #[error("empty signature")]

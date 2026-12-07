@@ -1,11 +1,15 @@
 (* Forward secrecy against a malicious member: both static keys leak in
-   phase 1 after handshakes complete, while session keys remain secret. *)
+   phase 1 after handshakes complete, while both session keys (i2r and r2i,
+   on both sides) remain secret. *)
 
-(* expect: true *)
-query ki: key;
-  event(InitKey(aA, aB, ki)) && attacker(ki) ==> false.
-(* expect: true *)
-query ki: key;
-  event(RespKey(aB, aA, ki)) && attacker(ki) ==> false.
+query ki: key, kr: key;
+  (* expect: true *)
+  event(InitKey(aA, aB, ki)) && attacker(ki) ==> false;
+  (* expect: true *)
+  event(RespKey(aB, aA, ki)) && attacker(ki) ==> false;
+  (* expect: true *)
+  event(InitKr(aA, aB, kr)) && attacker(kr) ==> false;
+  (* expect: true *)
+  event(RespKr(aB, aA, kr)) && attacker(kr) ==> false.
 
-process FixedMemberWorld(false, false, true, true, true)
+process FixedMemberWorldLate(false, false, true, true)

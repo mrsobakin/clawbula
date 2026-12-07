@@ -66,14 +66,6 @@ impl KeyCache {
             .filter(|c| valid_at(c, now_secs))
     }
 
-    /// Minimum `Msg1` wire length needed for `vpn`'s `Msg2` reply under
-    /// anti-amplification (`MSG2_BASE + peer_handshake_cert_len`).
-    pub fn peer_msg2_min(&self, vpn: IpAddr, now_secs: u64) -> usize {
-        self.cert(vpn, now_secs).map_or(0, |p| {
-            crate::wire::MSG2_BASE + p.certificate.marshal_for_handshakes().len()
-        })
-    }
-
     /// Records a certificate proven by a handshake for all of its addresses,
     /// clearing any doubt.
     pub fn proven(&mut self, cert: &Peer, now: Instant) {

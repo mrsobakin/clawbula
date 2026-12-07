@@ -1,0 +1,23 @@
+(* Reachability sanity check for HndlWorld (expect false = reachable): both
+   sides derive both session keys (i2r and r2i) between A and B, and the
+   phase 1 leaks of the static keys and of the ephemeral exponents of
+   completed sessions take effect. *)
+query ki: key, kr: key, x: exponent;
+  (* expect: false *)
+  event(InitKey(aA, aB, ki));
+  (* expect: false *)
+  event(RespKey(aB, aA, ki));
+  (* expect: false *)
+  event(InitKr(aA, aB, kr));
+  (* expect: false *)
+  event(RespKr(aB, aA, kr));
+  (* expect: false *)
+  attacker(sA);
+  (* expect: false *)
+  attacker(sB);
+  (* expect: false *)
+  event(InitEph(aA, aB, x)) && attacker(x) ==> false;
+  (* expect: false *)
+  event(RespEph(aB, aA, x)) && attacker(x) ==> false.
+
+process HndlWorld

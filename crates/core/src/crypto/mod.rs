@@ -1,9 +1,12 @@
-//! Cryptography: the one cipher suite (X25519, AES-256-GCM, SHA-256, and
-//! AES-128 for header protection) and the keys built on it.
+//! Cryptography: the one cipher suite (X25519 + ML-KEM-768, AES-256-GCM,
+//! SHA-256, and AES-128 for header protection) and the keys built on it.
 
 mod aead;
 pub mod dh;
 pub mod hp;
+pub mod kem;
+#[cfg(test)]
+mod kem_tests;
 pub mod noise;
 #[cfg(test)]
 mod noise_psk_tests;

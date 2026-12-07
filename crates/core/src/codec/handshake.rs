@@ -1,8 +1,10 @@
-//! Plaintext payload layout for Noise handshake messages 1 and 2:
+//! Plaintext payload layout for handshake payloads 1 (in message 1's head)
+//! and 2 (in message 2):
 //!
 //! ```text
-//! message 1: | index (4) | role (1) | stamp (8) | cert_len (2) | cert (n) | cands | padding
-//! message 2: | index (4) | role (1) | cert_len (2) | cert (n) | cands | padding
+//! payload 1: | index (4) | role (1) | flags (1) | stamp (8) | cert_len (2) | cert (n)
+//!            | cands | ek1_len (2) | ek1 | padding
+//! payload 2: | index (4) | role (1) | flags (1) | cert_len (2) | cert (n) | cands | padding
 //! cands:     | count (1) | (4 | ip (4) | port (2)) or (6 | ip (16) | port (2)), count times
 //! ```
 //!
@@ -10,8 +12,11 @@
 //! `stamp` is the initiator's Unix nanosecond timestamp (strictly increasing
 //! per static key for replay protection, see `node::replay`); `role` is the
 //! sender's [`RolePreference`] (`clawbula_machines::path::View::leads`);
-//! `cert` is the handshake-encoded certificate (omitting the public key, which
-//! comes from Noise); `cands` lists up to [`MAX_CANDS`] underlay addresses.
+//! `flags` is 0 (unknown bits are ignored, reserved for later versions);
+//! `cert` is the full DER certificate, whose public key the receiver checks
+//! against the Noise static key; `cands` lists up to [`MAX_CANDS`] underlay
+//! addresses; `ek1` is the first part of the initiator's ML-KEM encapsulation
+//! key (the tail carries the rest), [`EK1_MIN`]`..=`[`EK1_MAX`] bytes.
 //! Trailing zero padding only adjusts datagram size. Protocol versioning is
 //! mixed into the PSK-derived keys (`crypto::noise::VERSION`).
 
@@ -19,7 +24,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::node::path::MAX_CANDIDATES as MAX_CANDS;
 use crate::node::path::RolePreference;
-use crate::wire::{HS_PAYLOAD_FIXED, HS_STAMP_LEN};
+use crate::wire::{EK1_LEN_LEN, EK1_MAX, EK1_MIN, HS_PAYLOAD_FIXED, HS_STAMP_LEN};
 
 /// Encoded lengths of an IPv4 and an IPv6 candidate: tag, address, port.
 const V4_CAND: usize = 1 + 4 + 2;
@@ -33,8 +38,8 @@ pub fn cand_len(a: &SocketAddr) -> usize {
     }
 }
 
-/// Fixed bytes of message 1's payload ([`HS_PAYLOAD_FIXED`] plus the stamp).
-const MSG1_FIXED: usize = HS_PAYLOAD_FIXED + HS_STAMP_LEN;
+/// Fixed bytes of payload 1 ([`HS_PAYLOAD_FIXED`] plus the stamp and `ek1_len`).
+const MSG1_FIXED: usize = HS_PAYLOAD_FIXED + HS_STAMP_LEN + EK1_LEN_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PayloadError {
@@ -50,6 +55,8 @@ pub enum PayloadError {
     BadCandidate,
     #[error("handshake payload carries an unknown role preference")]
     BadRole,
+    #[error("handshake payload splits the ML-KEM key out of bounds")]
+    BadKemSplit,
 }
 
 /// A decoded handshake payload.
@@ -61,6 +68,8 @@ pub struct HandshakePayload {
     pub role: RolePreference,
     pub cert: Vec<u8>,
     pub cands: Vec<SocketAddr>,
+    /// Payload 1's part of the initiator's ML-KEM key; empty in payload 2.
+    pub ek1: Vec<u8>,
 }
 
 impl HandshakePayload {
@@ -70,6 +79,7 @@ impl HandshakePayload {
         role: RolePreference,
         cert: Vec<u8>,
         cands: Vec<SocketAddr>,
+        ek1: Vec<u8>,
     ) -> HandshakePayload {
         HandshakePayload {
             index,
@@ -77,6 +87,7 @@ impl HandshakePayload {
             role,
             cert,
             cands,
+            ek1,
         }
     }
 
@@ -92,6 +103,7 @@ impl HandshakePayload {
             role,
             cert,
             cands,
+            ek1: Vec::new(),
         }
     }
 
@@ -102,7 +114,15 @@ impl HandshakePayload {
             HS_PAYLOAD_FIXED
         };
         let cands = self.cands.iter().take(MAX_CANDS).map(cand_len);
-        cands.fold(fixed.saturating_add(self.cert.len()), usize::saturating_add)
+        let ek1 = if self.time.is_some() {
+            self.ek1.len()
+        } else {
+            0
+        };
+        cands.fold(
+            fixed.saturating_add(self.cert.len()).saturating_add(ek1),
+            usize::saturating_add,
+        )
     }
 
     /// Appends the encoding and `pad` zero bytes of padding to `out`.
@@ -111,18 +131,27 @@ impl HandshakePayload {
         out.reserve(self.encoded_len().saturating_add(pad));
         out.extend_from_slice(&self.index.to_be_bytes());
         out.push(self.role as u8);
+        out.push(0); // flags
         if let Some(t) = self.time {
             out.extend_from_slice(&t.to_be_bytes());
         }
         out.extend_from_slice(&cert_len.to_be_bytes());
         out.extend_from_slice(&self.cert);
         encode_cands(out, &self.cands);
+        if self.time.is_some() {
+            if !(EK1_MIN..=EK1_MAX).contains(&self.ek1.len()) {
+                return Err(PayloadError::BadKemSplit);
+            }
+            let n = u16::try_from(self.ek1.len()).map_err(|_| PayloadError::BadKemSplit)?;
+            out.extend_from_slice(&n.to_be_bytes());
+            out.extend_from_slice(&self.ek1);
+        }
         out.resize(out.len().saturating_add(pad), 0);
         Ok(())
     }
 
-    /// Decodes a payload, message 1's if `stamped`; trailing bytes are
-    /// padding.
+    /// Decodes a payload, payload 1 if `stamped`; trailing bytes are
+    /// padding, unknown flag bits are ignored.
     pub fn decode(b: &[u8], stamped: bool) -> Result<HandshakePayload, PayloadError> {
         use PayloadError::Truncated;
         let fixed = if stamped {
@@ -145,6 +174,7 @@ impl HandshakePayload {
             2 => RolePreference::Follow,
             _ => return Err(PayloadError::BadRole),
         };
+        let (_flags, b) = b.split_first().ok_or(Truncated)?;
         let (time, b) = match stamped {
             true => {
                 let (t, b) = b.split_first_chunk().ok_or(Truncated)?;
@@ -159,13 +189,25 @@ impl HandshakePayload {
         if cert.is_empty() {
             return Err(PayloadError::NoCertificate);
         }
-        let (cands, _) = decode_cands(b)?;
+        let (cands, b) = decode_cands(b)?;
+        let ek1 = match stamped {
+            true => {
+                let (n, b) = b.split_first_chunk().ok_or(Truncated)?;
+                let n = usize::from(u16::from_be_bytes(*n));
+                if !(EK1_MIN..=EK1_MAX).contains(&n) {
+                    return Err(PayloadError::BadKemSplit);
+                }
+                b.get(..n).ok_or(Truncated)?.to_vec()
+            }
+            false => Vec::new(),
+        };
         Ok(HandshakePayload {
             index,
             time,
             role,
             cert: cert.to_vec(),
             cands,
+            ek1,
         })
     }
 }

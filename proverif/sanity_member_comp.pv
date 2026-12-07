@@ -1,0 +1,20 @@
+(* Reachability sanity check for the phase 0 compromise world of
+   member_msg2.pv, member_secrecy.pv, and member_cands.pv (expect false =
+   reachable): A's static key leaks, Comp(aA) happens, and A and B still
+   derive both session keys in both initiator and responder roles, so the
+   compromise-resilience queries are not vacuous. *)
+query ki: key, kr: key;
+  (* expect: false *)
+  attacker(sA);
+  (* expect: false *)
+  event(Comp(aA));
+  (* expect: false *)
+  event(InitKey(aA, aB, ki));
+  (* expect: false *)
+  event(RespKey(aA, aB, ki));
+  (* expect: false *)
+  event(InitKr(aA, aB, kr));
+  (* expect: false *)
+  event(RespKr(aA, aB, kr)).
+
+process FixedMemberWorld0(false, false, true, false)

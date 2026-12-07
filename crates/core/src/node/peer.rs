@@ -64,6 +64,17 @@ impl PeerState {
             .flatten()
     }
 
+    /// [`PeerState::round`], mutably (to buffer half of a message 2).
+    pub(crate) fn round_mut(&mut self, index: u32) -> Option<&mut Round> {
+        if self.peer.tunnel().open_round() != Some(index) {
+            return None;
+        }
+        self.rounds
+            .iter_mut()
+            .find(|(i, _)| *i == index)
+            .map(|(_, r)| r)
+    }
+
     pub(crate) fn payload(&self) -> Option<&Pending> {
         self.pending.as_ref()
     }

@@ -68,37 +68,6 @@ fn marshal_unmarshal() {
 }
 
 #[test]
-fn unmarshal_handshake_form() {
-    let nc = sample(&["10.1.1.2/16"], &[]);
-    let with_pub = nc.marshal();
-    let without_pub = nc.marshal_for_handshakes();
-    let pk = nc.public_key().to_vec();
-
-    assert_eq!(
-        Certificate::recombine(&with_pub, &pk).unwrap_err(),
-        CertError::CertPubkeyPresent
-    );
-    // Without its key it reads as a revocation, with another signed message
-    // (details alone) and so another fingerprint.
-    let keyless = Certificate::unmarshal(&without_pub).unwrap();
-    assert!(keyless.is_keyless() && !nc.is_keyless());
-    assert_ne!(keyless.fingerprint(), nc.fingerprint());
-    assert_eq!(keyless.marshal(), without_pub);
-    let nc2 = Certificate::recombine(&without_pub, &pk).unwrap();
-    assert_eq!(nc2.public_key(), &pk[..]);
-    assert_eq!(nc2.fingerprint(), nc.fingerprint());
-
-    assert_eq!(
-        Certificate::recombine(&without_pub, &[]).unwrap_err(),
-        CertError::EmptyPublicKey
-    );
-    assert_eq!(
-        Certificate::recombine(&[], &pk).unwrap_err(),
-        CertError::NoPayload
-    );
-}
-
-#[test]
 fn public_key_pem() {
     let mut nc = sample(&["10.1.1.2/16"], &[]);
     assert_eq!(

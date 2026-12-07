@@ -303,6 +303,9 @@ fn proverif(args: &[&str]) -> Result {
                     .filter(|(e, g)| !proverif_matches(e, g))
                     .map(|(e, g)| format!("expected {e}: {g}"))
                     .collect();
+                if !out.status.success() {
+                    wrong.push(format!("proverif exited with {}", out.status));
+                }
                 if got.len() != expected.len() {
                     wrong.push(format!(
                         "{} results for {} queries ({})",
@@ -332,36 +335,126 @@ fn proverif(args: &[&str]) -> Result {
     }
 }
 
-// Extracts expected verdicts from `(* expect: ... *)` comments preceding each `query`.
+// Extracts expected verdicts from `(* expect: ... *)` comments. Each formula
+// in a `query` statement must have its own preceding `(* expect: <verdict> *)`
+// comment (placed before `query` for a single-formula query, or before each
+// `;`-separated formula inside a multi-formula query).
 fn proverif_expected(path: &Path) -> Result<Vec<&'static str>> {
     let text = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    proverif_expected_str(&path.display().to_string(), &text)
+}
+
+fn proverif_expected_str(label: &str, text: &str) -> Result<Vec<&'static str>> {
     let mut expected = Vec::new();
-    let mut queries = 0;
-    let mut pending = None;
-    for (i, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if let Some(v) = line
-            .strip_prefix("(* expect: ")
-            .and_then(|v| v.strip_suffix(" *)"))
-        {
+    let mut comment_depth = 0usize;
+    let mut in_query = false;
+    let mut pre_query_expect = false;
+    let mut pending: Option<&'static str> = None;
+    let mut seg = String::new();
+
+    for (i, raw_line) in text.lines().enumerate() {
+        let line_no = i + 1;
+        let trimmed = raw_line.trim();
+        if comment_depth == 0 && trimmed.starts_with("(* expect:") {
+            let v = trimmed
+                .strip_prefix("(* expect: ")
+                .and_then(|s| s.strip_suffix(" *)"))
+                .ok_or(format!("{label}:{line_no}: malformed expect comment"))?;
             let v = PROVERIF_VERDICTS
                 .iter()
                 .find(|(n, _)| *n == v)
-                .ok_or(format!("{}:{}: unknown verdict {v}", path.display(), i + 1))?;
-            pending = Some(v.0);
-        } else if line.starts_with("query ") {
-            queries += 1;
-            expected.push(pending.take().ok_or(format!(
-                "{}:{}: a query without an expect comment before it",
-                path.display(),
-                i + 1
-            ))?);
+                .ok_or(format!("{label}:{line_no}: unknown verdict {v}"))?
+                .0;
+            if pending.is_some() || !seg.trim().is_empty() {
+                return Err(format!("{label}:{line_no}: stray expect comment"));
+            }
+            pending = Some(v);
+            continue;
         }
+
+        // Strip `(* ... *)` comments from the line, tracking nesting.
+        let bytes = raw_line.as_bytes();
+        let mut code = String::new();
+        let mut j = 0;
+        while j < bytes.len() {
+            if j + 1 < bytes.len() && bytes[j] == b'(' && bytes[j + 1] == b'*' {
+                comment_depth += 1;
+                j += 2;
+            } else if j + 1 < bytes.len()
+                && bytes[j] == b'*'
+                && bytes[j + 1] == b')'
+                && comment_depth > 0
+            {
+                comment_depth -= 1;
+                j += 2;
+            } else if comment_depth == 0 {
+                let ch = raw_line[j..].chars().next().unwrap();
+                code.push(ch);
+                j += ch.len_utf8();
+            } else {
+                j += 1;
+            }
+        }
+
+        let mut rest = code.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        if !in_query {
+            if let Some(after) = rest
+                .strip_prefix("query")
+                .filter(|r| r.is_empty() || r.starts_with(char::is_whitespace))
+            {
+                in_query = true;
+                pre_query_expect = pending.is_some();
+                rest = after.trim();
+            } else if pending.is_some() {
+                return Err(format!(
+                    "{label}:{line_no}: expect comment not followed by a query"
+                ));
+            } else {
+                continue;
+            }
+        }
+
+        for ch in rest.chars() {
+            match ch {
+                ';' => {
+                    let s = seg.trim();
+                    // A variable declaration header (`x: G, y: key;`) has no `(`.
+                    if s.contains('(') {
+                        if pre_query_expect {
+                            return Err(format!(
+                                "{label}:{line_no}: multi-formula query must place expect comments before each formula"
+                            ));
+                        }
+                        expected.push(pending.take().ok_or(format!(
+                            "{label}:{line_no}: query formula without an expect comment"
+                        ))?);
+                    }
+                    seg.clear();
+                }
+                '.' => {
+                    let s = seg.trim();
+                    if s.is_empty() {
+                        return Err(format!("{label}:{line_no}: empty query formula"));
+                    }
+                    expected.push(pending.take().ok_or(format!(
+                        "{label}:{line_no}: query formula without an expect comment"
+                    ))?);
+                    seg.clear();
+                    in_query = false;
+                    pre_query_expect = false;
+                }
+                _ => seg.push(ch),
+            }
+        }
+        seg.push(' ');
     }
-    if expected.is_empty() || pending.is_some() || queries != expected.len() {
+
+    if in_query || pending.is_some() || expected.is_empty() {
         return Err(format!(
-            "{}: every query needs one expect comment",
-            path.display()
+            "{label}: every query formula needs one expect comment"
         ));
     }
     Ok(expected)
@@ -863,4 +956,78 @@ fn workspace_version() -> String {
                 .map(|v| v.trim_matches('"').to_string())
         })
         .unwrap_or_else(|| "0.0.0".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proverif_expected_parses_single_and_multi_queries() {
+        let single = "(* expect: true *)\nquery x: G;\n  event(A(x)).\n";
+        assert_eq!(proverif_expected_str("t", single).unwrap(), vec!["true"]);
+
+        let multi = "\
+query x: G, y: key;
+  (* expect: true *)
+  event(A(x));
+  (* expect: false *)
+  event(B(y)).
+";
+        assert_eq!(
+            proverif_expected_str("t", multi).unwrap(),
+            vec!["true", "false"]
+        );
+
+        let no_vars =
+            "query\n  (* expect: true *)\n  attacker(a);\n  (* expect: true *)\n  attacker(b).\n";
+        assert_eq!(
+            proverif_expected_str("t", no_vars).unwrap(),
+            vec!["true", "true"]
+        );
+
+        // Expect inside a multi-line comment is ignored.
+        let commented = "(*\n(* expect: false *)\nquery attacker(x).\n*)\n(* expect: true *)\nquery attacker(y).\n";
+        assert_eq!(proverif_expected_str("t", commented).unwrap(), vec!["true"]);
+    }
+
+    #[test]
+    fn proverif_expected_rejects_mismatched_and_stray_expects() {
+        // Missing expect on second formula.
+        let missing = "query x: G;\n  (* expect: true *)\n  event(A(x));\n  event(B(x)).\n";
+        assert!(proverif_expected_str("t", missing).is_err());
+
+        // Stray expect above a commented-out query cannot mask a missing one later.
+        let stray = "\
+(* expect: false *)
+(* query event(Old()). *)
+query
+  event(A());
+  (* expect: true *)
+  event(B()).
+";
+        assert!(proverif_expected_str("t", stray).is_err());
+
+        // Malformed expect line.
+        let malformed = "(* expect: true\nquery attacker(a).\n";
+        assert!(proverif_expected_str("t", malformed).is_err());
+    }
+
+    #[test]
+    fn proverif_expected_accepts_every_checked_in_model() {
+        let dir = root().join("proverif");
+        let mut count = 0;
+        for e in fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension() == Some(OsStr::new("pv")) {
+                assert!(
+                    !proverif_expected(&p).unwrap().is_empty(),
+                    "{}",
+                    p.display()
+                );
+                count += 1;
+            }
+        }
+        assert!(count >= 25);
+    }
 }

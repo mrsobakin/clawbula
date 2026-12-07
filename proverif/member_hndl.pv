@@ -1,0 +1,18 @@
+(* Harvest now, decrypt later against a malicious member or future quantum
+   attacker: psk is known from the start, and in phase 1 both static keys
+   and every ephemeral DH exponent of A and B leak (all classical secrets),
+   while both session keys (i2r and r2i, on both sides) remain secret
+   because the ML-KEM decapsulation keys and encapsulation randomness stay
+   secret. Message 1 payloads are not covered (see docs/KNOWN-ISSUES.md). *)
+
+query ki: key, kr: key;
+  (* expect: true *)
+  event(InitKey(aA, aB, ki)) && attacker(ki) ==> false;
+  (* expect: true *)
+  event(RespKey(aB, aA, ki)) && attacker(ki) ==> false;
+  (* expect: true *)
+  event(InitKr(aA, aB, kr)) && attacker(kr) ==> false;
+  (* expect: true *)
+  event(RespKr(aB, aA, kr)) && attacker(kr) ==> false.
+
+process HndlWorld

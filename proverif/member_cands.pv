@@ -1,13 +1,13 @@
 (* Candidate address secrecy against a malicious member or relaying
-   lighthouse: candidates in message 1 and message 2 remain secret from
-   everyone except the intended peer, unless that peer's static key is
-   compromised. *)
+   lighthouse: candidates sent by A to honest B in message 1 and message 2
+   remain secret from everyone except B, even when A's own static key
+   leaks in phase 0. By exact A/B symmetry this is trace-equivalent to
+   allowing both leaks with `==> event(Comp(peer))`. *)
 
-(* expect: true *)
-query Sb: G, Si: G, Ei: G, t: stamp, r: bitstring, cd: bitstring;
-  event(InitSent(aA, aB, Si, Sb, Ei, t, r, cd)) && attacker(cd) ==> event(Comp(aB)).
-(* expect: true *)
-query Sb: G, Si: G, Ei: G, Er: G, r2: bitstring, c2: bitstring;
-  event(RespSent(aB, aA, Sb, Si, Ei, Er, r2, c2)) && attacker(c2) ==> event(Comp(aA)).
+query Sb: G, Si: G, Ei: G, Er: G, t: stamp, r: bitstring, cd: bitstring, r2: bitstring, c2: bitstring;
+  (* expect: true *)
+  event(InitSent(aA, aB, Si, Sb, Ei, t, r, cd)) && attacker(cd) ==> false;
+  (* expect: true *)
+  event(RespSent(aA, aB, Si, Sb, Ei, Er, r2, c2)) && attacker(c2) ==> false.
 
-process FixedMemberWorld(false, false, true, true, false)
+process FixedMemberWorld0(false, false, true, false)

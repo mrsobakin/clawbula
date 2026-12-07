@@ -13,6 +13,9 @@ ed25519-dalek = "2"
 hex.workspace = true
 humantime-serde = "1.1.1"
 ipnet = { workspace = true, features = ["serde"] }
+# FIPS 203 ML-KEM-768, pinned: called through `mlkem768::portable` (formally
+# verified), pure Rust with no C toolchain, so Android and every target build alike.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
 parking_lot.workspace = true
 rand = "0.9"
 regex = "1.13.1"
@@ -30,4 +33,6 @@ zeroize.workspace = true
 tracing-subscriber.workspace = true
 # Independent Noise implementation for cross-testing the handshake.
 snow = { version = "0.10", features = ["risky-raw-split"] }
+# Independent ML-KEM implementation for cross-testing the KEM.
+ml-kem = "0.3"
 serde_json.workspace = true

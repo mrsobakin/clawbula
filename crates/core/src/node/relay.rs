@@ -102,6 +102,48 @@ impl<'a> Via<'a> {
     }
 }
 
+impl Via<'_> {
+    /// An owned copy, for keeping past the packet.
+    pub fn to_owned(self) -> OwnedVia {
+        OwnedVia {
+            addr: self.addr,
+            relay: self.relay.map(|r| (r.hop.clone(), r.stamp, r.own)),
+        }
+    }
+}
+
+/// A [`Via`] kept past its packet (message 1 heads waiting for their tail,
+/// half of a message 2).
+#[derive(Clone)]
+pub(crate) struct OwnedVia {
+    pub addr: SocketAddr,
+    /// The relay hop, its stamp, and whether it is one of our lighthouses.
+    pub relay: Option<(Arc<Session>, IpAddr, bool)>,
+}
+
+impl OwnedVia {
+    pub fn as_via(&self) -> Via<'_> {
+        Via {
+            addr: self.addr,
+            relay: self.relay.as_ref().map(|(hop, stamp, own)| Relayed {
+                hop,
+                stamp: *stamp,
+                own: *own,
+            }),
+        }
+    }
+
+    /// The same path: the same address, through the same hop if relayed.
+    pub fn same(&self, via: Via<'_>) -> bool {
+        self.addr == via.addr
+            && match (&self.relay, via.relay) {
+                (None, None) => true,
+                (Some((h, s, _)), Some(r)) => Arc::ptr_eq(h, r.hop) && *s == r.stamp,
+                _ => false,
+            }
+    }
+}
+
 impl std::fmt::Display for Via<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.relay {

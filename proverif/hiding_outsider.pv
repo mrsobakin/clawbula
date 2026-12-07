@@ -3,14 +3,15 @@
    and static keys are not published. Models term secrecy (offline
    dictionary guessing against a known candidate key is not covered). *)
 
-(* expect: true *)
-query attacker(dh(g, sA)).
-(* expect: true *)
-query attacker(dh(g, sB)).
-(* expect: true *)
-query attacker(sign(cask, (aA, dh(g, sA)))).
-(* expect: true *)
-query attacker(sign(cask, (aB, dh(g, sB)))).
+query
+  (* expect: true *)
+  attacker(dh(g, sA));
+  (* expect: true *)
+  attacker(dh(g, sB));
+  (* expect: true *)
+  attacker(sign(cask, (aA, dh(g, sA))));
+  (* expect: true *)
+  attacker(sign(cask, (aB, dh(g, sB)))).
 
 process
   out(c, spk(cask));

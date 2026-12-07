@@ -1038,7 +1038,7 @@ fn unauthenticated_input_gets_no_answer() {
         psks: crate::crypto::PskSet::configured(vec![other.clone()]).unwrap(),
         ..(*sim.node(a).pki.load().credential).clone()
     };
-    let (_, wrong) = crate::handshake::Initiator::new(
+    let (_, wrong, wrong_tail) = crate::handshake::Initiator::new(
         &cred,
         &other,
         sim.node(b).pki.load().credential.keys.public(),
@@ -1049,6 +1049,7 @@ fn unauthenticated_input_gets_no_answer() {
     )
     .unwrap();
     probes.push(wrong);
+    probes.push(wrong_tail);
 
     let now = sim.now;
     for p in &probes {
@@ -2198,23 +2199,18 @@ fn old_cert_reply_cannot_pin_key_rotation() {
 }
 
 #[test]
-fn large_cert_responder_handshakes_via_retry_escalation() {
-    // A cold initiator asks for the cert first; a maximum-size cert reply does not fit
-    // some first-try request lengths. Every seed must connect, and some must retry.
-    let mut req_counts = Vec::new();
+fn large_cert_responder_handshakes_on_first_request() {
+    // A cold initiator asks for the cert first; every request is long enough
+    // for a maximum-size cert reply, and every message 1 for a maximum-size
+    // cert in message 2, so every seed connects on its first request.
     for seed in 0..16 {
         crate::random::seed(Some(seed));
         let mut sim = Sim::new();
         let ca = Ca::new(sim.now);
         let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
         let (mb, cb) = max_size_host(&ca);
-        let hs_len = cb.marshal_for_handshakes().len();
         assert!(
-            crate::wire::MSG2_BASE + hs_len > crate::wire::MSG1_MIN,
-            "hs_len = {hs_len}"
-        );
-        assert!(
-            crate::handshake::cert_request::REPLY_OVERHEAD + cb.der_len() > crate::wire::MSG1_MIN
+            crate::handshake::cert_request::REPLY_OVERHEAD + cb.der_len() <= crate::wire::HS_FLOOR
         );
         let (addr_a, addr_b) = (sim.alloc_addr(), sim.alloc_addr());
         let ya = node_cfg(&[(ip("10.0.0.2"), addr_b)], &[], "");
@@ -2222,23 +2218,22 @@ fn large_cert_responder_handshakes_via_retry_escalation() {
         let a = sim.add_node_at("a", &ya, ma, addr_a);
         let b = sim.add_node_at("b", &yb, mb, addr_b);
         let reqs = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let m = reqs.clone();
+        let heads = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let (m, h) = (reqs.clone(), heads.clone());
         sim.drop_fn = Some(Box::new(move |d| {
-            if crate::wiretap::kind(&d.data) == Some(crate::wiretap::Sent::CertRequest) {
-                m.set(m.get() + 1);
+            match crate::wiretap::kind(&d.data) {
+                Some(crate::wiretap::Sent::CertRequest) => m.set(m.get() + 1),
+                Some(crate::wiretap::Sent::Msg1) => h.set(h.get() + 1),
+                _ => {}
             }
             false
         }));
         sim.send_tun(a, &udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"big"));
         sim.advance(Duration::from_secs(5), ms(100));
         assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 3, 4), "seed {seed}");
-        req_counts.push(reqs.get());
+        assert_eq!((reqs.get(), heads.get()), (1, 1), "seed {seed}");
     }
     crate::random::seed(None);
-    assert!(req_counts.contains(&1), "{req_counts:?}");
-    assert!(req_counts.iter().any(|&n| n > 1), "{req_counts:?}");
-    // The escalated second try always fits the reply.
-    assert!(req_counts.iter().all(|&n| n <= 2), "{req_counts:?}");
 }
 
 /// A host cert padded with groups to within a few bytes of `MAX_CERT_DER`.

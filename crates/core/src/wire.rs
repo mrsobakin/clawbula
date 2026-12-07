@@ -2,8 +2,8 @@
 //!
 //! Datagrams carry no outer type byte and fall into two categories:
 //!
-//! - **Session packets** (and handshake message 2, dispatched the same way
-//!   via the first 4 bytes):
+//! - **Session packets** (and handshake message 2's two datagrams, `p1` and
+//!   `p2`, dispatched the same way via the first 4 bytes):
 //!
 //!   ```text
 //!   0      4         9     12      16                 len-16      len
@@ -24,12 +24,23 @@
 //!   optionally be masked (`obfuscation.mask_index`) with the receiver's
 //!   [`index_key`] so packets share no plaintext bytes; receivers accept both
 //!   masked and unmasked indices.
-//! - **Handshake message 1** and **certificate requests**
+//! - **Handshake message 1 heads** and **certificate requests**
 //!   (`handshake::cert_request`): carry no session header, are recognized by
 //!   length ([`MSG1_MIN`]..=[`MSG1_MAX`]) when the leading 4 bytes match no
-//!   known session index, and are distinguished by their trailing MACs.
-//!   Certificate replies match by an unmasked, single-use 4-byte index
-//!   (requests are anonymous, so the responder lacks the sender's static key).
+//!   known session or pending index, and are distinguished by their trailing
+//!   MACs. Message 1 **tails** start with their unmasked, single-use tail id,
+//!   registered when the head was accepted. Certificate replies match by an
+//!   unmasked, single-use 4-byte index (requests are anonymous, so the
+//!   responder lacks the sender's static key).
+//!
+//! Handshake datagram layouts (`handshake`; `~` marks a masked field):
+//!
+//! ```text
+//! head:  e~ (32) | sbox (48) | p1box (payload 1 + 16) | mac1 (16)       HEAD_BASE + cert + cands + ek1 + pad
+//! tail:  tail_id (4) | tbox (ek2 + pad + 16)                           TAIL_BASE + ek2 + pad
+//! p1:    idx~ (4) | e_r~ (32) | ctbox[..x] | m2mac1 (16)                P1_BASE + x
+//! p2:    idx~ (4) | ctbox[x..] | p2box (payload 2 + 16) | m2mac2 (16)  P2_BASE - x + cert + cands + pad
+//! ```
 //!
 //! All other datagrams are silently dropped as junk.
 //!
@@ -114,21 +125,61 @@ pub fn get_relay_prefix(plain: &[u8]) -> Option<std::net::IpAddr> {
 
 // ---- handshake ------------------------------------------------------
 
-/// Minimum datagram size treated as handshake message 1; shorter unknown-index
-/// datagrams are discarded as junk.
+/// Minimum datagram size treated as a message 1 head or certificate request;
+/// shorter unknown-index datagrams are discarded as junk.
 pub const MSG1_MIN: usize = 400;
-/// Maximum datagram size treated as handshake message 1 (fits in a single UDP
-/// datagram on typical paths).
-pub const MSG1_MAX: usize = 1200;
-/// Fixed bytes in a handshake payload: index (4), role (1), cert length (2),
-/// candidate count (1). Message 1 appends an 8-byte timestamp ([`HS_STAMP_LEN`]).
-pub const HS_PAYLOAD_FIXED: usize = 4 + 1 + 2 + 1;
+/// Maximum size of every pre-session datagram (head, tail, certificate
+/// request, message 2 parts): with a relay hop, IPv6 and UDP it fits the
+/// IPv6 minimum MTU of 1,280 B.
+pub const MSG1_MAX: usize = 1100;
+pub const HS_MAX: usize = MSG1_MAX;
+const _: () = assert!(HS_MAX + RELAY_OVERHEAD + 40 + 8 <= 1280);
+/// Shortest head, tail or certificate request an initiator sends: every
+/// reply then fits on the first try (see `handshake::machine`).
+pub const HS_FLOOR: usize = 933;
+/// Fixed bytes in a handshake payload: index (4), role (1), flags (1), cert
+/// length (2), candidate count (1). Payload 1 adds an 8-byte timestamp
+/// ([`HS_STAMP_LEN`]) and `ek1`'s length ([`EK1_LEN_LEN`]).
+pub const HS_PAYLOAD_FIXED: usize = 4 + 1 + 1 + 2 + 1;
 pub const HS_STAMP_LEN: usize = 8;
-pub const MSG1_BASE: usize = crate::crypto::noise::MSG1_OVERHEAD + HS_PAYLOAD_FIXED + HS_STAMP_LEN;
-pub const MSG2_BASE: usize = INDEX_LEN + crate::crypto::noise::MSG2_OVERHEAD + HS_PAYLOAD_FIXED;
-pub const MAX_HANDSHAKE_CERT: usize = MSG1_MAX - MSG1_BASE;
+pub const EK1_LEN_LEN: usize = 2;
+/// The head without certificate, candidates, `ek1` and padding.
+pub const HEAD_BASE: usize =
+    crate::crypto::noise::HEAD_OVERHEAD + HS_PAYLOAD_FIXED + HS_STAMP_LEN + EK1_LEN_LEN;
+/// The tail without `ek2` and padding: tail id and tag.
+pub const TAIL_BASE: usize = INDEX_LEN + TAG_LEN;
+/// `p1` without its part of the encrypted ciphertext: index, `e`, MAC.
+pub const P1_BASE: usize = INDEX_LEN + crate::crypto::PUBLIC_LEN + crate::crypto::noise::MAC_LEN;
+/// `p2` with all of the encrypted ciphertext, without certificate,
+/// candidates and padding: index, ciphertext, payload 2's fixed bytes and
+/// tag, MAC.
+pub const P2_BASE: usize = INDEX_LEN
+    + crate::crypto::noise::CTBOX_LEN
+    + HS_PAYLOAD_FIXED
+    + TAG_LEN
+    + crate::crypto::noise::MAC_LEN;
+/// Bounds of `ek1`, the part of the ML-KEM key in the head: the rest (at
+/// most `EK_LEN - EK1_MIN`) must fit a tail of [`HS_MAX`], and the head must
+/// fit `ek1` with a payload of nothing else.
+pub const EK1_MIN: usize = crate::crypto::kem::EK_LEN + TAIL_BASE - HS_MAX;
+pub const EK1_MAX: usize = HS_MAX - HEAD_BASE;
+/// Bounds of `x`, the encrypted ciphertext bytes in `p1`: `p1`'s mask sample
+/// (16 bytes after `e`) and `p2`'s index mask sample (`buf[16..32]`) both
+/// fall in fresh ciphertext.
+pub const X_MIN: usize = 64;
+pub const X_MAX: usize = crate::crypto::noise::CTBOX_LEN - 56;
+/// The largest certificate a head can carry (with no candidates and the
+/// shortest `ek1`).
+pub const MAX_HANDSHAKE_CERT: usize = EK1_MAX - EK1_MIN;
+/// The largest candidate list body ([`MAX_CANDIDATES`](crate::node::path::MAX_CANDIDATES) IPv6 candidates).
+pub const MAX_CANDS_BODY: usize = crate::node::path::MAX_CANDIDATES * (1 + 16 + 2);
+const _: () = assert!(HEAD_BASE == 131 && TAIL_BASE == 20 && P1_BASE == 52 && P2_BASE == 1149);
+const _: () = assert!(EK1_MIN == 104 && EK1_MAX == 969 && X_MAX == 1048);
+const _: () = assert!(crate::cert::MAX_CERT_DER + MAX_CANDS_BODY <= MAX_HANDSHAKE_CERT);
+const _: () = assert!(P1_BASE + X_MIN >= INDEX_MASKED_MIN && P2_BASE - X_MAX >= INDEX_MASKED_MIN);
 
-/// Returns true if `len` falls in the valid message 1 length range.
+/// Returns true if `len` falls in the valid head / certificate request
+/// length range.
 #[inline]
 pub fn is_msg1_len(len: usize) -> bool {
     (MSG1_MIN..=MSG1_MAX).contains(&len)
@@ -599,8 +650,8 @@ mod tests {
     fn sizes() {
         assert_eq!(HEADER_LEN, 16);
         assert_eq!(MIN_SESSION_PACKET, 33);
-        assert_eq!(MSG1_BASE, 128);
-        assert_eq!(MSG2_BASE, 60);
+        assert_eq!(HEAD_BASE, 131);
+        assert_eq!(P2_BASE - X_MAX, 101);
         assert!(!is_msg1_len(MSG1_MIN - 1));
         assert!(is_msg1_len(MSG1_MIN) && is_msg1_len(MSG1_MAX));
         assert!(!is_msg1_len(MSG1_MAX + 1));

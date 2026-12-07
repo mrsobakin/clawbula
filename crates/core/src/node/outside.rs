@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use clawbula_machines::node::{Body, Kind, Packet, Probed};
 
+use super::halves::{OrphanVia, PendingKind, fingerprint};
 use super::path::{Clock, Event as PathEvent, Snapshot};
 use super::peer::{Event, PeerEntry};
 use super::peer_io::Step;
@@ -15,10 +16,53 @@ use super::session::Session;
 use super::tunnel::Event as TunnelEvent;
 use super::worker::{Bufs, HostCache, WorkerState};
 use super::{Node, SortKey, Transmit, inc};
-use crate::handshake::{HandshakeError, cert_request, read_msg1};
+use crate::handshake::{cert_request, head_mac};
 use crate::packet::ParsedPacket;
-use crate::time::Now;
+use crate::time::{Instant, Now};
 use crate::wire::{self, HEADER_LEN, Inner};
+
+/// How soon a second unopenable datagram from the same source makes a lone
+/// PSK miss worth reporting.
+const PSK_MISS_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+/// Sources whose last PSK miss is remembered.
+const MAX_PSK_MISSES: usize = 64;
+
+/// The last datagram of message 1 length no PSK opened, per source: when,
+/// and its first four bytes. Bounded at [`MAX_PSK_MISSES`] (expired entries
+/// go first, then the oldest). A leaf lock.
+#[derive(Default)]
+pub(crate) struct PskMisses(std::collections::HashMap<std::net::IpAddr, (Instant, u32)>);
+
+impl PskMisses {
+    /// Records a miss from `source` on a datagram starting with `prefix`.
+    /// True if a different datagram from the same source missed within
+    /// [`PSK_MISS_WINDOW`] (a round's head and tail: the likely PSK
+    /// mismatch); copies of one datagram (a tail along several paths) are
+    /// not a repeat.
+    fn note(&mut self, source: std::net::IpAddr, prefix: u32, now: Instant) -> bool {
+        let recent = |t: Instant| now.saturating_duration_since(t) < PSK_MISS_WINDOW;
+        let repeated = self
+            .0
+            .get(&source)
+            .is_some_and(|&(t, p)| recent(t) && p != prefix);
+        if !self.0.contains_key(&source) && self.0.len() >= MAX_PSK_MISSES {
+            self.0.retain(|_, (t, _)| recent(*t));
+            let oldest = self.0.iter().min_by_key(|(_, (t, _))| *t).map(|(a, _)| *a);
+            if self.0.len() >= MAX_PSK_MISSES
+                && let Some(a) = oldest
+            {
+                self.0.remove(&a);
+            }
+        }
+        self.0.insert(source, (now, prefix));
+        repeated
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
 
 impl Node {
     /// Processes a raw UDP datagram. `unmasked` carries a precomputed
@@ -112,19 +156,40 @@ impl Node {
             }
             return;
         }
-        // Pending message 2 (masked or unmasked) or cert reply (never masked).
-        let pending = {
+        // A pending index: our round's message 2 parts (masked or not), or,
+        // never masked, a cert reply, a tail, or a refused head's tail. A
+        // datagram failing its index's checks may still be a head.
+        let pending: [Option<(u32, PendingKind)>; 2] = {
             let p = self.pending_indexes.read();
-            [first, idx].into_iter().flatten().find(|i| p.contains(i))
+            let masked = [first, idx]
+                .into_iter()
+                .flatten()
+                .find(|&i| i != raw && matches!(p.get(&i), Some(PendingKind::Round(_))));
+            [
+                p.get(&raw).map(|k| (raw, k.clone())),
+                masked.and_then(|i| Some((i, p.get(&i)?.clone()))),
+            ]
         };
-        if let Some(index) = pending {
-            self.note_now(now);
-            let mut ctl = self.control.lock();
-            self.handle_msg2(&mut ctl, now, via, index, buf, out);
-            return;
+        // Only a datagram whose index stands for nothing may be a tail that
+        // overtook its head.
+        let unmatched = pending[0].is_none();
+        for (index, kind) in pending.into_iter().flatten() {
+            let handled = match kind {
+                PendingKind::Drop => return,
+                PendingKind::Round(_) | PendingKind::CertReply => {
+                    self.note_now(now);
+                    let mut ctl = self.control.lock();
+                    self.handle_msg2(&mut ctl, now, via, index, buf, out)
+                }
+                PendingKind::Tail(crypto) => self.handle_tail(now, via, index, crypto, buf, out),
+                PendingKind::Reply(session) => self.handle_tail_copy(now, via, session, buf, out),
+            };
+            if handled {
+                return;
+            }
         }
         if wire::is_msg1_len(buf.len()) {
-            self.handle_msg1(now, via, buf, out);
+            self.handle_msg1(now, via, buf, unmatched, out);
             return;
         }
         inc(&self.stats.rx_junk);
@@ -402,9 +467,17 @@ impl Node {
     /// Handles an unclassified datagram of message 1 length: rate-limits, tries
     /// accepted PSKs, and acquires `control` only if authentication succeeds.
     /// Certificate requests are answered statelessly by public/lighthouse nodes
-    /// or when forwarded by one of our own hubs.
+    /// or when forwarded by one of our own hubs. `unmatched` if its index
+    /// stands for nothing (so it may be an early tail).
     #[cold]
-    fn handle_msg1(&self, now: Now, via: Via<'_>, buf: &[u8], out: &mut dyn Transmit) {
+    fn handle_msg1(
+        &self,
+        now: Now,
+        via: Via<'_>,
+        buf: &[u8],
+        unmatched: bool,
+        out: &mut dyn Transmit,
+    ) {
         if let Some(addr) = via.direct_addr()
             && !self.remote_allow.load().allow(addr.ip())
         {
@@ -420,36 +493,109 @@ impl Node {
             return;
         }
         let pki = self.pki.load_full();
-        let msg1 = match read_msg1(&pki.credential, buf) {
-            Ok(m) => m,
-            Err(HandshakeError::NoMatchingPsk)
-                if clawbula_machines::node::answers_cert_request(
-                    self.settings.load().public,
-                    via.relay.is_some_and(|r| r.own),
-                ) && self.answer_cert_request(now, via, &pki, buf, out) =>
-            {
+        // `mac1` first (no DH), once: an exact copy of a known head needs
+        // nothing more, and a head is then read under that PSK alone.
+        let Some(maced) = head_mac(&pki.credential, buf) else {
+            self.unopened(now, via, &pki, buf, unmatched, out);
+            return;
+        };
+        let fp = fingerprint(buf);
+        {
+            self.note_now(now);
+            let mut ctl = self.control.lock();
+            if self.head_copy(&mut ctl, now, via, maced.ephemeral(), &fp, out) {
                 return;
             }
+        }
+        let head = match maced.read() {
+            Ok(h) => h,
             Err(e) => {
                 inc(&self.stats.handshakes_psk_rejected);
-                if matches!(e, HandshakeError::NoMatchingPsk) {
-                    crate::rate_limited!(
-                        INFO,
-                        now.mono,
-                        via.addr.ip(),
-                        "handshake refused: no pre-shared key matched (or not a handshake)",
-                        from = %via,
-                        network_id = %pki.credential.psks.network_id()
-                    );
-                } else {
-                    tracing::trace!(from = %via, error = %e, "dropping a datagram of message 1 length");
-                }
+                tracing::trace!(from = %via, error = %e, "dropping a datagram of message 1 length");
                 return;
             }
         };
         self.note_now(now);
-        let mut ctl = self.control.lock();
-        self.begin_handshake(&mut ctl, now, via, msg1, out);
+        let taken = {
+            let mut ctl = self.control.lock();
+            self.accept_head(&mut ctl, now, via, (head, fp), out)
+        };
+        // Tails that overtook the head, opened with `control` released.
+        if let Some((id, orphans)) = taken {
+            self.feed_orphans(now, id, orphans, out);
+        }
+    }
+
+    /// A datagram of message 1 length whose MAC no accepted PSK verifies: a
+    /// certificate request, a tail that overtook its head (held briefly), or
+    /// a PSK mismatch.
+    pub(super) fn unopened(
+        &self,
+        now: Now,
+        via: Via<'_>,
+        pki: &super::PkiSnapshot,
+        buf: &[u8],
+        unmatched: bool,
+        out: &mut dyn Transmit,
+    ) {
+        if clawbula_machines::node::answers_cert_request(
+            self.settings.load().public,
+            via.relay.is_some_and(|r| r.own),
+        ) && self.answer_cert_request(now, via, pki, buf, out)
+        {
+            return;
+        }
+        inc(&self.stats.handshakes_psk_rejected);
+        if unmatched
+            && (wire::HS_FLOOR..=wire::HS_MAX).contains(&buf.len())
+            && let Some(id) = wire::index(buf)
+        {
+            let held = self
+                .orphan_tails
+                .lock()
+                .hold(buf, OrphanVia::of(via), now.mono);
+            if let Some(t) = held {
+                self.wake_at(t);
+            }
+            // A head for `id` stored since this datagram was classified took
+            // the orphans before this one was held; pick it up here. This
+            // read after the hold is the commit point of the race (see
+            // `Node::feed_orphans`).
+            let stored = matches!(
+                self.pending_indexes.read().get(&id),
+                Some(PendingKind::Tail(_))
+            );
+            if stored {
+                let orphans = self.orphan_tails.lock().take(id, now.mono);
+                self.feed_orphans(now, id, orphans, out);
+                return;
+            }
+        }
+        self.psk_miss(now, via, buf, pki);
+    }
+
+    /// Logs a datagram of message 1 length that no PSK opens. Stray tails
+    /// and late `p2`s share the head's length range, so a lone miss is only
+    /// a debug message; a different datagram from the same source missing
+    /// soon after (a round's head and tail) is the likely PSK mismatch, at
+    /// info.
+    fn psk_miss(&self, now: Now, via: Via<'_>, buf: &[u8], pki: &super::PkiSnapshot) {
+        let source = via.relay.map_or_else(|| via.addr.ip(), |r| r.stamp);
+        let prefix = wire::index(buf).unwrap_or(0);
+        let repeated = self.psk_misses.lock().note(source, prefix, now.mono);
+        let network_id = pki.credential.psks.network_id();
+        if repeated {
+            crate::rate_limited!(
+                INFO,
+                now.mono,
+                source,
+                "handshake refused: no pre-shared key matched",
+                from = %via,
+                network_id = %network_id
+            );
+        } else {
+            tracing::debug!(from = %via, network_id = %network_id, "no pre-shared key opens a datagram of message 1 length (or it is not a handshake)");
+        }
     }
 
     /// Statelessly replies to a valid certificate request along its arrival path.
@@ -581,9 +727,12 @@ impl Node {
         });
         if let Some(c) = ctl.as_deref_mut()
             && took
-            && self.hostmap.read().contains(hi)
         {
-            self.log_tunnel_up(c, now, hi);
+            // Confirmed: its cached reply's tail id is no longer pending.
+            self.settle_reply(c, hi);
+            if self.hostmap.read().contains(hi) {
+                self.log_tunnel_up(c, now, hi);
+            }
         }
         after
     }
@@ -716,5 +865,34 @@ impl clawbula_machines::node::Receive for SessionRx<'_, '_, '_> {
             Machines::Step(s) => s.event(Event::Tunnel(TunnelEvent::FirstRx(hi.local_index))),
             Machines::Apart(out) => self.node.on_first_rx(now, hi, *out),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn psk_misses_repeat_only_for_another_datagram_and_stay_bounded() {
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(500);
+        let late = now + PSK_MISS_WINDOW;
+        let a: std::net::IpAddr = "198.51.100.1".parse().unwrap();
+        let mut m = PskMisses::default();
+        assert!(!m.note(a, 7, now), "a lone miss");
+        assert!(!m.note(a, 7, soon), "a copy of it along another path");
+        assert!(m.note(a, 8, soon), "another datagram: a head and its tail");
+        assert!(!m.note(a, 9, late + Duration::from_millis(500)), "too late");
+        // Busy nodes keep other sources' misses, within the bound.
+        for i in 0..200u32 {
+            let src = std::net::IpAddr::from(std::net::Ipv4Addr::from(0xcb00_7100 + i));
+            m.note(src, 1, soon);
+            assert!(m.len() <= MAX_PSK_MISSES);
+        }
+        let b: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        m.note(b, 1, soon);
+        assert!(m.note(b, 2, soon), "a fresh source after eviction");
+        assert_eq!(m.len(), MAX_PSK_MISSES);
     }
 }

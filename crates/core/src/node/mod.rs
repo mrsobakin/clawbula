@@ -26,9 +26,11 @@
 //!    the attempt under the peer lock alone (`inside.rs`).
 //!
 //! Lock order: `control` -> per-peer lock -> `hostmap` -> per-session locks
-//! -> `RemoteList`. Never acquire `control` while holding a hostmap or peer
-//! lock, and never hold a lock across AEAD encryption/decryption for another
-//! tunnel.
+//! -> `RemoteList`. Leaves (nothing is acquired while one is held, and none
+//! is held across AEAD or ML-KEM work): `pending_indexes` (written only
+//! under `control`), `orphan_tails`, `psk_misses`, `msg1_limit` and the
+//! timer. Never acquire `control` while holding a hostmap or peer lock, and
+//! never hold a lock across AEAD encryption/decryption for another tunnel.
 //!
 //! # Buffers
 //!
@@ -40,14 +42,19 @@
 //! # Datagram classification
 //!
 //! Inbound UDP datagrams are classified by their first four bytes
-//! ([`crate::wire`]): active session index (AEAD failure drops), pending
-//! handshake/cert-request index (message 2 / cert reply), or message 1 length
-//! (rate-limited then PSK-checked). Everything else is silently dropped.
+//! ([`crate::wire`]): active session index (AEAD failure drops), then a
+//! pending index ([`halves::PendingKind`]: a part of message 2 or a cert reply
+//! for our round, a tail for a waiting head or answered message 1, or a
+//! refused head's tail, dropped), then a message 1 head by length
+//! (allow-listed, rate-limited, then MAC- and PSK-checked). A datagram that
+//! fails its index's checks falls through to the head check. Everything else
+//! is silently dropped.
 
 mod conn_mgr;
 pub(crate) mod conn_state;
 mod dup_addr;
 mod events;
+mod halves;
 mod handshake_mgr;
 pub(crate) mod hostmap;
 mod inside;
@@ -288,6 +295,8 @@ stats! {
     punch_requests,
     /// Handshake message 1 packets that matched no accepted PSK.
     handshakes_psk_rejected,
+    /// Message 1 tails that opened but carried an invalid ML-KEM key.
+    handshakes_bad_kem_key,
     handshakes_rate_limited,
     /// Message 2 packets for a pending handshake that failed authentication.
     handshakes_msg2_rejected,
@@ -334,7 +343,7 @@ impl PkiSnapshot {
     fn new(state: Arc<PkiState>, psks: PskSet) -> PkiSnapshot {
         let cert = state.certificate().clone();
         let credential = Arc::new(Credential {
-            handshake_cert_bytes: state.handshake_cert().to_vec(),
+            cert: state.cert_der().to_vec(),
             keys: StaticKeys::new(zeroize::Zeroizing::new(
                 state
                     .private_key()
@@ -428,12 +437,18 @@ pub struct Node {
     local_nets: ArcSwap<Vec<IpNet>>,
     pub(crate) hostmap: HostMap,
     control: Mutex<Control>,
-    /// Pending handshake local indexes mirrored for lock-free message 2 classification.
-    pub(crate) pending_indexes: Arc<parking_lot::RwLock<std::collections::HashSet<u32>>>,
+    /// Pending indexes (our rounds, waiting heads, answered message 1s,
+    /// refused heads) mirrored for lock-free classification; see [`halves`].
+    pub(crate) pending_indexes: halves::Registry,
     /// Peer entries mirrored so outbound packets can join running attempts without `control`.
     pub(crate) peers: Arc<parking_lot::RwLock<HashMap<IpAddr, Arc<peer::PeerEntry>>>>,
     /// Message 1 rate limiter, kept outside `control` so junk traffic never contends on it.
     pub(crate) msg1_limit: Mutex<ratelimit::RateLimiter>,
+    /// Recent datagrams of message 1 length no PSK opened, by source (leaf
+    /// lock; a lone one is only logged at debug, see [`outside::PskMisses`]).
+    pub(crate) psk_misses: Mutex<outside::PskMisses>,
+    /// Tails that overtook their head (leaf lock; see [`halves::OrphanTails`]).
+    pub(crate) orphan_tails: Mutex<halves::OrphanTails>,
     punch_queue: Mutex<Vec<(IpAddr, PunchReason)>>,
     lookups: Mutex<lookup::Lookups>,
     rekeys: Mutex<Vec<(u32, tunnel::Why)>>,
@@ -465,7 +480,7 @@ impl Node {
         tracing::debug!(network_id = %psks.network_id(), keys = %crate::logging::List(&psks.accepted_ids()), "pre-shared keys loaded");
         let settings = RuntimeSettings::from_config(cfg);
         let pki = PkiSnapshot::new(load.state, psks);
-        let cert_len = pki.credential.handshake_cert_bytes.len();
+        let cert_len = pki.credential.cert.len();
         if cert_len > crate::wire::MAX_HANDSHAKE_CERT {
             return Err(NodeError::CertTooLarge(cert_len));
         }
@@ -537,6 +552,8 @@ impl Node {
             pending_indexes,
             peers,
             msg1_limit: Mutex::new(ratelimit::RateLimiter::new(now.mono)),
+            psk_misses: Mutex::new(Default::default()),
+            orphan_tails: Mutex::new(Default::default()),
             punch_queue: Mutex::new(Vec::new()),
             lookups: Mutex::new(lookup::Lookups::default()),
             rekeys: Mutex::new(Vec::new()),
@@ -643,6 +660,8 @@ impl Node {
             ctl.cm.probe_timer.next_tick(),
             ctl.lighthouse.poll_timeout(),
             ctl.next_fw_purge,
+            ctl.hs.by_index.next_expiry(),
+            self.orphan_tails.lock().next_expiry(),
         ];
         if !ctl.reconnect.is_empty() {
             deadlines.push(asap());
@@ -669,6 +688,8 @@ impl Node {
         self.note_now(now);
         let mut ctl = self.control.lock();
         let mut out: &mut dyn Transmit = out;
+        ctl.hs.by_index.expire(now.mono);
+        self.orphan_tails.lock().purge(now.mono);
 
         for (vpn_addrs, remote) in std::mem::take(&mut ctl.reconnect) {
             let key = self.tunnel_key(vpn_addrs[0]);

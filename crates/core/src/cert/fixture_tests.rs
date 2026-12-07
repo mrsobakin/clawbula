@@ -116,8 +116,7 @@ fn fixtures_verify_against_pool() {
         assert_eq!(cc.signer_fingerprint, cert(ca).fingerprint());
         pool.verify_cached_certificate(now(), &cc).unwrap();
 
-        let hs = c.marshal_for_handshakes();
-        let rc = Certificate::recombine(&hs, c.public_key()).unwrap();
+        let rc = Certificate::unmarshal(&c.marshal()).unwrap();
         assert_eq!(rc, c);
         assert_eq!(rc.fingerprint(), c.fingerprint());
 

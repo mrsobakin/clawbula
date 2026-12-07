@@ -1,14 +1,17 @@
-(* Session key secrecy against a malicious member with arbitrary static
-   key compromise: A's initiator key stays secret unless B is
-   compromised, and B's responder key stays secret unless A is
-   compromised (leaking one's own static key does not expose the session
-   key). *)
+(* Session key secrecy against a malicious member with phase 0 static
+   key compromise: A's own static key leaks from the start while B stays
+   honest, and both session keys (i2r and r2i) stay secret whether A acts
+   as initiator or responder (KCI resistance). By exact A/B symmetry this
+   is trace-equivalent to allowing both leaks with `==> event(Comp(peer))`. *)
 
-(* expect: true *)
-query ki: key;
-  event(InitKey(aA, aB, ki)) && attacker(ki) ==> event(Comp(aB)).
-(* expect: true *)
-query ki: key;
-  event(RespKey(aB, aA, ki)) && attacker(ki) ==> event(Comp(aA)).
+query ki: key, kr: key;
+  (* expect: true *)
+  event(InitKey(aA, aB, ki)) && attacker(ki) ==> false;
+  (* expect: true *)
+  event(RespKey(aA, aB, ki)) && attacker(ki) ==> false;
+  (* expect: true *)
+  event(InitKr(aA, aB, kr)) && attacker(kr) ==> false;
+  (* expect: true *)
+  event(RespKr(aA, aB, kr)) && attacker(kr) ==> false.
 
-process FixedMemberWorld(false, false, true, true, false)
+process FixedMemberWorld0(false, false, true, false)

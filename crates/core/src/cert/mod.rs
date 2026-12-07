@@ -719,17 +719,6 @@ impl Certificate {
         w.into_bytes()
     }
 
-    /// The handshake form: the public key is omitted because the peer
-    /// learns it from the Noise handshake itself.
-    pub fn marshal_for_handshakes(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        w.add_asn1(TAG_SEQUENCE, |b| {
-            b.add_bytes(&self.raw_details);
-            b.add_element(TAG_CERT_SIGNATURE, &self.signature);
-        });
-        w.into_bytes()
-    }
-
     pub fn marshal_pem(&self) -> Vec<u8> {
         pem_encode(CERTIFICATE_BANNER, &self.marshal())
     }
@@ -746,7 +735,7 @@ impl Certificate {
 
     /// Parses a full certificate (the PEM payload).
     pub fn unmarshal(b: &[u8]) -> Result<Certificate, CertError> {
-        Self::unmarshal_inner(b, &[], false)
+        Self::unmarshal_inner(b, false)
     }
 
     /// Parses a CA bundle entry: like [`Certificate::unmarshal`], but a
@@ -754,23 +743,7 @@ impl Certificate {
     /// anything else, so only CAs can be skipped as
     /// [`CertError::UnknownCritical`] or [`CertError::UnsupportedCaKey`].
     pub(crate) fn unmarshal_ca(b: &[u8]) -> Result<Certificate, CertError> {
-        Self::unmarshal_inner(b, &[], true)
-    }
-
-    /// Parses a certificate received in a handshake, taking its public key
-    /// from the Noise static key. Fails with [`CertError::CertPubkeyPresent`]
-    /// if `raw` includes an inline public key and with
-    /// [`CertError::EmptyPublicKey`] if the static key is empty.
-    pub fn recombine(raw: &[u8], peer_static_public_key: &[u8]) -> Result<Certificate, CertError> {
-        // An empty key would make the parser fall back to an inline key (or
-        // none, a revocation): a handshake certificate always has one.
-        if peer_static_public_key.is_empty() {
-            return Err(CertError::EmptyPublicKey);
-        }
-        if raw.is_empty() {
-            return Err(CertError::NoPayload);
-        }
-        Self::unmarshal_inner(raw, peer_static_public_key, false)
+        Self::unmarshal_inner(b, true)
     }
 
     /// Fails with [`CertError::TooLarge`] for a host certificate over
@@ -783,11 +756,7 @@ impl Certificate {
         Ok(())
     }
 
-    fn unmarshal_inner(
-        b: &[u8],
-        public_key: &[u8],
-        ca_only: bool,
-    ) -> Result<Certificate, CertError> {
+    fn unmarshal_inner(b: &[u8], ca_only: bool) -> Result<Certificate, CertError> {
         let bad = CertError::BadFormat;
         if b.is_empty() || b.len() > MAX_CERTIFICATE_SIZE {
             return Err(bad);
@@ -804,20 +773,13 @@ impl Certificate {
 
         let raw_details = input.read_element(TAG_CERT_DETAILS).ok_or(bad.clone())?;
 
-        let raw_public_key: &[u8] = if !public_key.is_empty() {
-            if input.peek_tag(TAG_CERT_PUBLIC_KEY) {
-                return Err(CertError::CertPubkeyPresent);
-            }
-            public_key
-        } else {
-            match input
-                .read_optional(TAG_CERT_PUBLIC_KEY)
-                .ok_or(bad.clone())?
-            {
-                // Absent, never empty: one encoding per certificate.
-                Some([]) => return Err(bad),
-                k => k.unwrap_or_default(),
-            }
+        let raw_public_key: &[u8] = match input
+            .read_optional(TAG_CERT_PUBLIC_KEY)
+            .ok_or(bad.clone())?
+        {
+            // Absent, never empty: one encoding per certificate.
+            Some([]) => return Err(bad),
+            k => k.unwrap_or_default(),
         };
 
         let signature = input

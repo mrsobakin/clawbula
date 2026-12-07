@@ -12,17 +12,19 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::*;
+use crate::cert::{Certificate, TbsCertificate};
 use crate::codec::{encode_cands, encode_relay_control};
-use crate::crypto::noise::{HandshakeState, StaticKeys};
-use crate::crypto::{HpKey, Psk, dh};
+use crate::crypto::noise::StaticKeys;
+use crate::crypto::{HpKey, Psk, dh, kem};
 use crate::node::path::RolePreference;
-use crate::obfs::MSG1_TARGET_MAX;
-use crate::wire::{self, MSG1_MAX, MSG1_MIN, MSG2_BASE};
+use crate::wire::{self, HS_FLOOR, HS_MAX, MSG1_MAX, MSG1_MIN};
 
 const VECTORS_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/vectors/wire.txt");
 const VECTORS: &str = include_str!("../../testdata/vectors/wire.txt");
 
-/// The inputs of the vectors (fixed; the outputs follow from them).
+/// The inputs of the vectors (fixed; the outputs follow from them). The
+/// certificates are outputs: full DER certificates for the static keys,
+/// signed (deterministic Ed25519) by a CA from `ca_seed`.
 const INPUTS: &[(&str, &str)] = &[
     (
         "i_static_priv",
@@ -41,13 +43,22 @@ const INPUTS: &[(&str, &str)] = &[
         "d9b56107c284f37508e99af36ad72337a1e9d9ee43297a86106e87615089584f",
     ),
     (
-        "i_hs_cert",
-        "308184a0408006686f73742d61a10704050a0100011085046ab4485c860500904151dc872052086f9256ce7753c5a5540c4a4bf21fe7df576c765213484cdff6d392308f48824038875c896d51ed4ba2976b887d75fffa24d36142f97bd2c35deb759251a2e946c45b8941d10a543cf39905947cf2f761dd688eeddfcbdad4abf5a1a0b296f200",
+        "i_kem_seed",
+        "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f",
     ),
     (
-        "r_hs_cert",
-        "308184a0408006686f73742d62a10704050a0100021085046ab4485c860500904151dc872052086f9256ce7753c5a5540c4a4bf21fe7df576c765213484cdff6d392308f488240b492ec25309c398a385965dd740aead26d346cf528d8550fe3c87c1dd347da895610408826415b553f3f63f5b4954107f6bca6205f3e3d2ae7547c312d1f6b0d",
+        "r_encaps_seed",
+        "a5a5a5a55a5a5a5a0123456789abcdef3c3c3c3cc3c3c3c3fedcba9876543210",
     ),
+    (
+        "ca_seed",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+    ),
+    ("ca_validity", "1750000000 1800000000"),
+    ("i_cert_name", "host-a"),
+    ("i_cert_network", "10.1.0.1/16"),
+    ("r_cert_name", "host-b"),
+    ("r_cert_network", "10.1.0.2/16"),
     (
         "psk",
         "4242424242424242424242424242424242424242424242424242424242424242",
@@ -58,8 +69,11 @@ const INPUTS: &[(&str, &str)] = &[
     ("i_role", "2"),
     ("i_cands", "192.0.2.7:31443 [2001:db8::7]:4242"),
     ("r_cands", "198.51.100.9:4242"),
-    ("msg1_len", "600"),
-    ("msg2_len", "500"),
+    ("ek1_len", "400"),
+    ("head_len", "1000"),
+    ("tail_len", "1100"),
+    ("msg2_x", "600"),
+    ("msg2_pad", "7"),
     ("data_counter", "3"),
     (
         "data_plaintext",
@@ -69,6 +83,10 @@ const INPUTS: &[(&str, &str)] = &[
 
 fn input(k: &str) -> &'static str {
     INPUTS.iter().find(|(n, _)| *n == k).expect(k).1
+}
+
+fn num(k: &str) -> u64 {
+    input(k).parse().unwrap()
 }
 
 fn cands_in(k: &str) -> Vec<std::net::SocketAddr> {
@@ -89,13 +107,48 @@ fn hex_in(k: &str) -> Vec<u8> {
     hex::decode(input(k)).unwrap()
 }
 
+fn arr_in<const N: usize>(k: &str) -> [u8; N] {
+    hex_in(k).try_into().unwrap()
+}
+
 fn key_in(k: &str) -> dh::PrivateKey {
-    zeroize::Zeroizing::new(hex_in(k).try_into().unwrap())
+    zeroize::Zeroizing::new(arr_in(k))
+}
+
+/// The vectors' CA certificate and its 64 byte Ed25519 key.
+fn vector_ca() -> (Certificate, Vec<u8>) {
+    let sk = ed25519_dalek::SigningKey::from_bytes(&arr_in("ca_seed"));
+    let key = sk.to_keypair_bytes().to_vec();
+    let (nb, na) = input("ca_validity").split_once(' ').unwrap();
+    let tbs = TbsCertificate {
+        name: "vector ca".into(),
+        networks: vec!["10.0.0.0/8".parse().unwrap()],
+        is_ca: true,
+        not_before: nb.parse().unwrap(),
+        not_after: na.parse().unwrap(),
+        public_key: sk.verifying_key().to_bytes().to_vec(),
+        ..Default::default()
+    };
+    (tbs.sign(None, &key).unwrap(), key)
+}
+
+/// `side`'s full DER certificate for its static key.
+fn vector_cert(side: &str) -> Vec<u8> {
+    let (ca, key) = vector_ca();
+    let tbs = TbsCertificate {
+        name: input(&format!("{side}_cert_name")).into(),
+        networks: vec![input(&format!("{side}_cert_network")).parse().unwrap()],
+        not_before: ca.not_before(),
+        not_after: ca.not_after(),
+        public_key: dh::public_key(&key_in(&format!("{side}_static_priv"))).to_vec(),
+        ..Default::default()
+    };
+    tbs.sign(Some(&ca), &key).unwrap().marshal()
 }
 
 fn cred(side: &str, psks: PskSet) -> Credential {
     Credential {
-        handshake_cert_bytes: hex_in(&format!("{side}_hs_cert")),
+        cert: vector_cert(side),
         keys: StaticKeys::new(key_in(&format!("{side}_static_priv"))),
         psks,
     }
@@ -105,55 +158,130 @@ fn psk_set(keys: &[u8]) -> PskSet {
     PskSet::configured(keys.iter().map(|b| Psk::new([*b; 32])).collect()).unwrap()
 }
 
-fn tweak(eph: dh::PrivateKey) -> impl FnOnce(&mut HandshakeState) {
-    move |hs| hs.inject_ephemeral(eph)
+/// Reads a whole message 1 (head and tail) as a responder.
+fn read_msg1(cred: &Credential, head: &[u8], tail: &[u8]) -> Result<Msg1, HandshakeError> {
+    read_head(cred, head)?.read_tail(tail)
+}
+
+/// One complete exchange; returns both sides' results and the datagrams.
+struct Exchange {
+    init: Initiator,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    p1: Vec<u8>,
+    p2: Vec<u8>,
+    responder: Completed,
+}
+
+fn exchange(
+    ic: &Credential,
+    rc: &Credential,
+    pad: Pad,
+    cands: (&[std::net::SocketAddr], &[std::net::SocketAddr]),
+) -> Exchange {
+    let (init, head, tail) = Initiator::new(
+        ic,
+        ic.psks.primary(),
+        rc.keys.public(),
+        7,
+        (5, RolePreference::Either),
+        cands.0,
+        pad,
+    )
+    .unwrap();
+    let msg1 = read_msg1(rc, &head, &tail).unwrap();
+    let (p1, p2, responder) = msg1
+        .respond(rc, (77, RolePreference::Either), cands.1, Pad2::Random)
+        .unwrap();
+    Exchange {
+        init,
+        head,
+        tail,
+        p1,
+        p2,
+        responder,
+    }
 }
 
 fn outputs() -> BTreeMap<String, String> {
-    let psk = Psk::new(hex_in("psk").try_into().unwrap());
+    let psk = Psk::new(arr_in("psk"));
     let set = PskSet::configured(vec![psk.clone()]).unwrap();
     let (ic, rc) = (cred("i", set.clone()), cred("r", set));
-    let n = |k: &str| input(k).parse::<u64>().unwrap();
+    let n = |k: &str| num(k) as usize;
     let idx = |k: &str| u32::from_str_radix(input(k), 16).unwrap();
-    let (init, m1) = Initiator::new_with(
+    let pad = Pad::Fixed {
+        ek1: n("ek1_len"),
+        head: n("head_len"),
+        tail: n("tail_len"),
+    };
+    let fixed = Fixed {
+        eph: Some(key_in("i_eph_priv")),
+        kem_seed: Some(arr_in("i_kem_seed")),
+        ..Default::default()
+    };
+    let (init, head, tail) = Initiator::new_with(
         &ic,
         &psk,
         rc.keys.public(),
         idx("i_index"),
-        (n("i_time"), role_in("i_role")),
+        (num("i_time"), role_in("i_role")),
         &cands_in("i_cands"),
-        Pad::Total(n("msg1_len") as usize),
-        tweak(key_in("i_eph_priv")),
+        pad,
+        fixed,
     )
     .unwrap();
-    let msg1 = read_msg1(&rc, &m1).unwrap();
-    assert_eq!(msg1.role(), role_in("i_role"));
-    let (mut m2, rk) = msg1
+    assert_eq!((head.len(), tail.len()), (n("head_len"), n("tail_len")));
+    let h1 = read_head(&rc, &head).unwrap();
+    assert_eq!(h1.role(), role_in("i_role"));
+    assert_eq!(h1.payload().ek1.len(), n("ek1_len"));
+    let msg1 = h1.read_tail(&tail).unwrap();
+    let fixed = Fixed {
+        eph: Some(key_in("r_eph_priv")),
+        encaps: Some(arr_in("r_encaps_seed")),
+        ..Default::default()
+    };
+    let x = n("msg2_x");
+    let (mut p1, mut p2, rk) = msg1
         .respond_with(
             &rc,
             (idx("r_index"), RolePreference::Lead),
             &cands_in("r_cands"),
-            Pad::Total(n("msg2_len") as usize),
-            tweak(key_in("r_eph_priv")),
+            Pad2::Fixed {
+                x,
+                pad: n("msg2_pad"),
+            },
+            fixed,
         )
         .unwrap();
-    // The vectors pin the masked index; the initiator reads both.
-    init.read_msg2(&m2).unwrap();
-    assert!(wire::mask_index(
-        &wire::index_key(ic.keys.public()),
-        &mut m2
-    ));
-    let ik = init.read_msg2(&m2).unwrap();
+    assert_eq!(p1.len(), wire::P1_BASE + x);
+    // The initiator reads unmasked and masked parts; the vectors pin the
+    // masked ones (each part masks its own index).
+    init.read_msg2(&p1, &p2).unwrap();
+    let ik_key = wire::index_key(ic.keys.public());
+    assert!(wire::mask_index(&ik_key, &mut p1));
+    assert!(wire::mask_index(&ik_key, &mut p2));
+    assert_eq!(init.part(&p1), Some(Part::P1));
+    assert_eq!(init.part(&p2), Some(Part::P2));
+    let ik = init.read_msg2(&p1, &p2).unwrap();
     assert_eq!(ik.peer.cands, cands_in("r_cands"));
     assert_eq!(rk.peer.cands, cands_in("i_cands"));
     assert_eq!(ik.peer.index, idx("r_index"));
     assert_eq!(rk.peer.index, idx("i_index"));
+    assert_eq!(ik.peer.cert, rc.cert);
+    assert_eq!(rk.peer.cert, ic.cert);
     assert_eq!(ik.keys.hp_i2r, rk.keys.hp_i2r);
 
     let mut o = BTreeMap::new();
     let h = |b: &[u8]| hex::encode(b);
-    o.insert("msg1".into(), h(&m1));
-    o.insert("msg2".into(), h(&m2));
+    let (ek, _) = kem::generate_with(&arr_in("i_kem_seed"));
+    o.insert("i_kem_ek".into(), h(&ek[..]));
+    o.insert("i_cert".into(), h(&ic.cert));
+    o.insert("r_cert".into(), h(&rc.cert));
+    o.insert("tail_id".into(), format!("{:08x}", init.tail_id));
+    o.insert("msg1_head".into(), h(&head));
+    o.insert("msg1_tail".into(), h(&tail));
+    o.insert("msg2_p1".into(), h(&p1));
+    o.insert("msg2_p2".into(), h(&p2));
     o.insert("hp_i2r".into(), h(&ik.keys.hp_i2r));
     o.insert("hp_r2i".into(), h(&ik.keys.hp_r2i));
     // The AEAD keys are opaque; pin them through a tag each.
@@ -164,7 +292,7 @@ fn outputs() -> BTreeMap<String, String> {
     // A data packet from the initiator: the IP packet is the plaintext. It
     // acknowledges nothing (0): none of the responder's came yet.
     let pt = hex_in("data_plaintext");
-    let counter = n("data_counter");
+    let counter = num("data_counter");
     let hp = HpKey::new(&ik.keys.hp_i2r);
     let mut data = vec![0u8; wire::HEADER_LEN + pt.len() + 16];
     assert!(wire::write_header(
@@ -255,10 +383,18 @@ fn wire_vectors() {
 #[test]
 fn vector_layout() {
     let o = outputs();
-    let m1 = hex::decode(&o["msg1"]).unwrap();
-    let m2 = hex::decode(&o["msg2"]).unwrap();
-    assert_eq!(m1.len(), 600);
-    assert_eq!(m2.len(), 500);
+    let bytes = |k: &str| hex::decode(&o[k]).unwrap();
+    let (head, tail, p1, p2) = (
+        bytes("msg1_head"),
+        bytes("msg1_tail"),
+        bytes("msg2_p1"),
+        bytes("msg2_p2"),
+    );
+    assert_eq!(head.len(), num("head_len") as usize);
+    assert_eq!(tail.len(), num("tail_len") as usize);
+    assert!(p1.len() <= head.len() && p2.len() <= tail.len());
+    // The tail starts with the tail id, in the clear.
+    assert_eq!(hex::encode(&tail[..4]), o["tail_id"]);
     // The indexes are masked with their receiver's key.
     let index = |side: &str, m: &[u8]| {
         let key = wire::index_key(&dh::public_key(&key_in(&format!("{side}_static_priv"))));
@@ -267,44 +403,34 @@ fn vector_layout() {
             .map(u32::to_be_bytes)
             .map(Vec::from)
     };
-    assert_eq!(
-        index("i", &m2),
-        Some(hex_in("i_index")),
-        "message 2 starts with the initiator index"
-    );
-    // The ephemeral keys are masked: unmasking gives the public keys.
-    let mask = Psk::new(hex_in("psk").try_into().unwrap())
-        .keys()
-        .mask()
-        .clone();
+    assert_eq!(index("i", &p1), Some(hex_in("i_index")));
+    assert_eq!(index("i", &p2), Some(hex_in("i_index")));
+    // The ephemeral keys are masked: neither appears in the clear.
     let eph_pub = |side: &str| dh::public_key(&key_in(&format!("{side}_eph_priv")));
-    let (mut u1, mut u2) = (m1.clone(), m2[4..].to_vec());
-    assert_ne!(&u1[..32], eph_pub("i"));
-    assert_ne!(&u2[..32], eph_pub("r"));
-    mask.apply(false, &mut u1);
-    mask.apply(true, &mut u2);
-    assert_eq!(&u1[..32], eph_pub("i"));
-    assert_eq!(&u2[..32], eph_pub("r"));
-    let data = hex::decode(&o["data_packet"]).unwrap();
+    assert!(!head.windows(32).any(|w| w == eph_pub("i")));
+    assert!(!p1.windows(32).any(|w| w == eph_pub("r")));
+    let data = bytes("data_packet");
     assert_eq!(index("r", &data), Some(hex_in("r_index")));
     assert_eq!(data.len(), 16 + hex_in("data_plaintext").len() + 16);
     // The counter and the clock are masked.
     assert_ne!(&data[4..12], &3u64.to_be_bytes());
     assert_ne!(&data[12..16], &[0; 4]);
-    // The certificates are not in the clear.
-    let cert = hex_in("i_hs_cert");
-    assert!(!m1.windows(16).any(|w| cert.windows(16).any(|c| c == w)));
+    // The certificates and the ML-KEM key are not in the clear.
+    let clear = |secret: &[u8], m: &[u8]| m.windows(16).any(|w| secret.windows(16).any(|c| c == w));
+    for m in [&head, &tail, &p1, &p2] {
+        assert!(!clear(&bytes("i_cert"), m));
+        assert!(!clear(&bytes("r_cert"), m));
+        assert!(!clear(&bytes("i_kem_ek"), m));
+    }
 }
 
 #[test]
 fn roundtrip_random_lengths() {
     let set = psk_set(&[1]);
     let (ic, rc) = (cred("i", set.clone()), cred("r", set.clone()));
-    let min1 = wire::MSG1_BASE + ic.handshake_cert_bytes.len();
-    assert!(min1 < MSG1_MIN);
-    let mut lens1 = Vec::new();
+    let (mut heads, mut tails) = (Vec::new(), Vec::new());
     for i in 0..200u32 {
-        let (init, m1) = Initiator::new(
+        let (init, head, tail) = Initiator::new(
             &ic,
             set.primary(),
             rc.keys.public(),
@@ -314,63 +440,88 @@ fn roundtrip_random_lengths() {
             Pad::Random,
         )
         .unwrap();
-        assert!(
-            (MSG1_MIN..=MSG1_TARGET_MAX).contains(&m1.len()),
-            "{}",
-            m1.len()
-        );
-        lens1.push(m1.len());
-        let msg1 = read_msg1(&rc, &m1).unwrap();
-        assert_eq!(msg1.payload().index, i + 1);
-        assert_eq!(msg1.peer_static(), ic.keys.public());
-        let (m2, rk) = msg1
-            .respond(&rc, (77, RolePreference::Either), &[], Pad::Random)
+        for m in [&head, &tail] {
+            assert!((HS_FLOOR..=HS_MAX).contains(&m.len()), "{}", m.len());
+        }
+        assert!(head.len() + tail.len() >= MSG1_PAIR_MIN);
+        assert_eq!(wire::index(&tail), Some(init.tail_id));
+        assert_ne!(init.tail_id, 0);
+        heads.push(head.len());
+        tails.push(tail.len());
+        let h = read_head(&rc, &head).unwrap();
+        assert_eq!(h.payload().index, i + 1);
+        assert_eq!(h.peer_static(), ic.keys.public());
+        assert_eq!(h.tail_id(), init.tail_id);
+        assert_eq!(head_ephemeral(&rc, &head).as_ref(), Some(h.ephemeral()));
+        assert_eq!(head_ephemeral(&rc, &tail), None);
+        let msg1 = h.read_tail(&tail).unwrap();
+        let (p1, p2, rk) = msg1
+            .respond(&rc, (77, RolePreference::Either), &[], Pad2::Random)
             .unwrap();
-        assert!(m2.len() <= m1.len(), "message 2 never exceeds message 1");
-        assert!(m2.len() >= MSG2_BASE + rc.handshake_cert_bytes.len());
-        let ik = init.read_msg2(&m2).unwrap();
+        assert!(p1.len() <= head.len(), "p1 never exceeds the head");
+        assert!(p2.len() <= tail.len(), "p2 never exceeds the tail");
+        assert_eq!(init.part(&p1), Some(Part::P1));
+        assert_eq!(init.part(&p2), Some(Part::P2));
+        assert_eq!(head_ephemeral(&rc, &p2), None);
+        let ik = init.read_msg2(&p1, &p2).unwrap();
         assert_eq!(ik.peer.index, 77);
-        assert_eq!(ik.peer.cert, rc.handshake_cert_bytes);
-        assert_eq!(rk.peer.cert, ic.handshake_cert_bytes);
+        assert_eq!(ik.peer.cert, rc.cert);
+        assert_eq!(rk.peer.cert, ic.cert);
         let t = ik.keys.i2r.seal(9, b"", &mut []).unwrap();
         let mut t2 = t;
         rk.keys.i2r.open(9, b"", &mut t2).unwrap();
     }
     // The lengths spread over the range.
-    let lo = lens1.iter().filter(|&&l| l < 750).count();
-    assert!((40..160).contains(&lo), "{lo} of 200 below the middle");
-    lens1.sort();
-    lens1.dedup();
-    assert!(lens1.len() > 100, "lengths vary");
+    for lens in [&mut heads, &mut tails] {
+        let lo = lens
+            .iter()
+            .filter(|&&l| l < (HS_FLOOR + HS_MAX) / 2)
+            .count();
+        assert!((20..180).contains(&lo), "{lo} of 200 below the middle");
+        lens.sort();
+        lens.dedup();
+        assert!(lens.len() > 60, "lengths vary");
+    }
+}
+
+/// Dummy certificate bytes: the handshake layer carries them opaquely.
+fn sized_cred(side: &str, set: &PskSet, len: usize) -> Credential {
+    let mut c = cred(side, set.clone());
+    c.cert = vec![0x30; len];
+    c
 }
 
 #[test]
-fn large_certificates() {
+fn largest_certificates_always_fit() {
     let set = psk_set(&[1]);
-    let mut ic = cred("i", set.clone());
-    let rc = cred("r", set.clone());
-    // Message 1 grows to fit a certificate beyond the random range.
-    ic.handshake_cert_bytes = vec![0x30; MSG1_TARGET_MAX - wire::MSG1_BASE + 20];
-    let rs = *rc.keys.public();
-    let (_, m1) = Initiator::new(
-        &ic,
-        set.primary(),
-        &rs,
-        1,
-        (5, RolePreference::Either),
-        &[],
-        Pad::Random,
-    )
-    .unwrap();
-    assert_eq!(m1.len(), MSG1_TARGET_MAX + 20);
-    assert!(m1.len() <= MSG1_MAX);
+    let max = crate::cert::MAX_CERT_DER;
+    let ic = sized_cred("i", &set, max);
+    let rc = sized_cred("r", &set, max);
+    let cands: Vec<std::net::SocketAddr> = (0..crate::node::path::MAX_CANDIDATES)
+        .map(|i| format!("[2001:db8::{i}]:{}", 1000 + i).parse().unwrap())
+        .collect();
+    // Every extreme of the initiator's lengths, and random ones.
+    let mut pads = vec![Pad::Random; 50];
+    for (head, tail) in [(HS_FLOOR, HS_MAX), (HS_MAX, HS_FLOOR), (HS_MAX, HS_MAX)] {
+        for ek1 in [wire::EK1_MIN, 10_000] {
+            pads.push(Pad::Fixed { ek1, head, tail });
+        }
+    }
+    for pad in pads {
+        let x = exchange(&ic, &rc, pad, (&cands, &cands));
+        assert!(x.head.len() + x.tail.len() >= MSG1_PAIR_MIN);
+        let ik = x.init.read_msg2(&x.p1, &x.p2).unwrap();
+        // The largest certificate with every candidate fits both ways.
+        assert_eq!(ik.peer.cands, cands);
+        assert_eq!(x.responder.peer.cands, cands);
+    }
     // Too large for any message 1.
-    ic.handshake_cert_bytes = vec![0x30; wire::MAX_HANDSHAKE_CERT + 1];
+    let big = sized_cred("i", &set, wire::MAX_HANDSHAKE_CERT + 1);
     assert!(matches!(
         Initiator::new(
-            &ic,
+            &big,
             set.primary(),
-            &rs,
+            rc.keys.public(),
             1,
             (5, RolePreference::Either),
             &[],
@@ -378,35 +529,56 @@ fn large_certificates() {
         ),
         Err(HandshakeError::CertTooLarge(_))
     ));
-    // A responder whose certificate does not fit the message 1 it got does
-    // not answer (no amplification).
-    let ic = cred("i", set.clone());
-    let mut big = rc.clone();
-    big.handshake_cert_bytes = vec![0x30; 400];
-    let (_, m1) = Initiator::new(
+}
+
+#[test]
+fn every_split_opens() {
+    let set = psk_set(&[1]);
+    // A short certificate, so the split may go down to `X_MIN`.
+    let (ic, rc) = (cred("i", set.clone()), sized_cred("r", &set, 8));
+    let pad = Pad::Fixed {
+        ek1: 300,
+        head: HS_FLOOR,
+        tail: HS_MAX,
+    };
+    let (init, head, tail) = Initiator::new(
         &ic,
         set.primary(),
-        &rs,
-        1,
+        rc.keys.public(),
+        3,
         (5, RolePreference::Either),
         &[],
-        Pad::Total(MSG1_MIN),
+        pad,
     )
     .unwrap();
-    let msg1 = read_msg1(&big, &m1).unwrap();
-    assert!(matches!(
-        msg1.respond(&big, (2, RolePreference::Either), &[], Pad::Random),
-        Err(HandshakeError::ReplyTooLarge { .. })
-    ));
+    let h = read_head(&rc, &head).unwrap();
+    let mut xs = std::collections::BTreeSet::new();
+    for x in [0, wire::X_MIN, 500, wire::X_MAX, usize::MAX] {
+        let (p1, p2, _) = h
+            .read_tail(&tail)
+            .unwrap()
+            .respond(
+                &rc,
+                (2, RolePreference::Either),
+                &[],
+                Pad2::Fixed { x, pad: 0 },
+            )
+            .unwrap();
+        assert!(p1.len() <= head.len() && p2.len() <= tail.len());
+        xs.insert(p1.len() - wire::P1_BASE);
+        init.read_msg2(&p1, &p2).unwrap();
+    }
+    assert!(
+        xs.contains(&wire::X_MIN) && xs.contains(&(HS_FLOOR - wire::P1_BASE)),
+        "{xs:?}"
+    );
 }
 
 #[test]
 fn candidates() {
     let set = psk_set(&[1]);
     let (ic, mut rc) = (cred("i", set.clone()), cred("r", set.clone()));
-    // A long certificate leaves room for few candidates in a short message 2.
-    rc.handshake_cert_bytes = vec![0x30; 250];
-    let rs = *rc.keys.public();
+    rc.cert = vec![0x30; crate::cert::MAX_CERT_DER];
     let mine: Vec<std::net::SocketAddr> = vec![
         "192.168.1.5:4242".parse().unwrap(),
         "[2001:db8::5]:4242".parse().unwrap(),
@@ -415,33 +587,11 @@ fn candidates() {
     let theirs: Vec<std::net::SocketAddr> = (0..12)
         .map(|i| format!("[2001:db8::{i}]:{}", 1000 + i).parse().unwrap())
         .collect();
-    for len in [MSG1_MIN, MSG1_TARGET_MAX] {
-        let (init, m1) = Initiator::new(
-            &ic,
-            set.primary(),
-            &rs,
-            1,
-            (5, RolePreference::Either),
-            &mine,
-            Pad::Total(len),
-        )
-        .unwrap();
-        let msg1 = read_msg1(&rc, &m1).unwrap();
-        assert_eq!(msg1.payload().cands, mine);
-        let (m2, _) = msg1
-            .respond(&rc, (2, RolePreference::Either), &theirs, Pad::Random)
-            .unwrap();
-        assert!(m2.len() <= m1.len());
-        let got = init.read_msg2(&m2).unwrap().peer.cands;
-        assert!(!got.is_empty() && got.len() <= crate::node::path::MAX_CANDIDATES);
-        assert_eq!(got, theirs[..got.len()]);
-        if len == MSG1_MIN {
-            assert!(
-                got.len() < crate::node::path::MAX_CANDIDATES,
-                "{}",
-                got.len()
-            );
-        }
+    for _ in 0..20 {
+        let x = exchange(&ic, &rc, Pad::Random, (&mine, &theirs));
+        assert_eq!(x.responder.peer.cands, mine);
+        let got = x.init.read_msg2(&x.p1, &x.p2).unwrap().peer.cands;
+        assert_eq!(got, theirs[..crate::node::path::MAX_CANDIDATES]);
     }
 }
 
@@ -449,7 +599,7 @@ fn candidates() {
 fn psk_trial_and_mismatch() {
     let a = psk_set(&[1, 2]);
     let (ic, rc) = (cred("i", psk_set(&[2])), cred("r", a.clone()));
-    let (_, m1) = Initiator::new(
+    let (_, head, tail) = Initiator::new(
         &ic,
         ic.psks.primary(),
         rc.keys.public(),
@@ -460,68 +610,145 @@ fn psk_trial_and_mismatch() {
     )
     .unwrap();
     // Found with the second accepted key.
-    let m = read_msg1(&rc, &m1).unwrap();
+    let m = read_head(&rc, &head).unwrap();
     assert_eq!(m.psk_id(), Psk::new([2; 32]).id());
+    assert!(head_ephemeral(&rc, &head).is_some());
+    m.read_tail(&tail).unwrap();
     // No shared key: dropped, nothing learned.
     let other = cred("r", psk_set(&[3]));
     assert!(matches!(
-        read_msg1(&other, &m1),
+        read_head(&other, &head),
         Err(HandshakeError::NoMatchingPsk)
     ));
+    assert_eq!(head_ephemeral(&other, &head), None);
     // Wrong lengths never get to a trial.
     assert!(matches!(
-        read_msg1(&rc, &m1[..MSG1_MIN - 1]),
+        read_head(&rc, &head[..MSG1_MIN - 1]),
         Err(HandshakeError::BadLength(_))
     ));
-    let mut long = m1.clone();
+    let mut long = head.clone();
     long.resize(MSG1_MAX + 1, 0);
     assert!(matches!(
-        read_msg1(&rc, &long),
+        read_head(&rc, &long),
         Err(HandshakeError::BadLength(_))
     ));
-    let mut junk = vec![0u8; 700];
+    let mut junk = vec![0u8; 1000];
     crate::random::bytes(&mut junk);
     assert!(matches!(
-        read_msg1(&rc, &junk),
+        read_head(&rc, &junk),
         Err(HandshakeError::NoMatchingPsk)
     ));
+    // A tail is not a head.
+    assert!(matches!(
+        read_head(&rc, &tail),
+        Err(HandshakeError::NoMatchingPsk)
+    ));
+}
+
+#[test]
+fn tails_are_bound_to_their_head() {
+    let set = psk_set(&[1]);
+    let (ic, rc) = (cred("i", set.clone()), cred("r", set.clone()));
+    let new = |i| {
+        Initiator::new(
+            &ic,
+            set.primary(),
+            rc.keys.public(),
+            i,
+            (5, RolePreference::Either),
+            &[],
+            Pad::Random,
+        )
+        .unwrap()
+    };
+    let (_, head, tail) = new(1);
+    let (_, _, other_tail) = new(2);
+    let h = read_head(&rc, &head).unwrap();
+    assert!(h.read_tail(&other_tail).is_err(), "another round's tail");
+    let mut swapped = other_tail.clone();
+    swapped[..4].copy_from_slice(&tail[..4]);
+    assert!(
+        h.read_tail(&swapped).is_err(),
+        "another round's tail under our id"
+    );
+    for pos in [0, 4, 20, tail.len() - 1] {
+        let mut bad = tail.clone();
+        bad[pos] ^= 0x01;
+        assert!(h.read_tail(&bad).is_err(), "byte {pos}");
+    }
+    assert!(h.read_tail(&tail[..tail.len() - 1]).is_err(), "truncated");
+    let mut longer = tail.clone();
+    longer.push(0);
+    assert!(h.read_tail(&longer).is_err(), "extended");
+    // Failed reads change nothing.
+    h.read_tail(&tail).unwrap();
+    h.read_tail(&tail).unwrap();
 }
 
 #[test]
 fn bad_msg2_changes_nothing() {
     let set = psk_set(&[1]);
     let (ic, rc) = (cred("i", set.clone()), cred("r", set.clone()));
-    let (init, m1) = Initiator::new(
+    let x = exchange(&ic, &rc, Pad::Random, (&[], &[]));
+    let (init, p1, p2) = (&x.init, &x.p1, &x.p2);
+    for (part, m) in [(Part::P1, p1), (Part::P2, p2)] {
+        for pos in [4, 4 + 31, 40, m.len() - 17, m.len() - 1] {
+            let mut bad = m.clone();
+            bad[pos] ^= 0x80;
+            assert_eq!(init.part(&bad), None, "{part:?} byte {pos}");
+            let r = match part {
+                Part::P1 => init.read_msg2(&bad, p2),
+                Part::P2 => init.read_msg2(p1, &bad),
+            };
+            assert!(r.is_err(), "{part:?} byte {pos}");
+        }
+        assert_eq!(init.part(&m[..m.len() - 1]), None);
+    }
+    // A part longer than the datagram it answers is refused even with a
+    // valid MAC: the responder never amplifies.
+    let mut wrong_index = p1.clone();
+    wrong_index[0] ^= 1;
+    assert_eq!(init.part(&wrong_index), None);
+    assert!(init.read_msg2(p2, p1).is_err(), "swapped parts");
+    let done = init.read_msg2(p1, p2).unwrap();
+    assert_eq!(done.peer.index, 77);
+}
+
+#[test]
+fn mixed_replies_do_not_open() {
+    let set = psk_set(&[1]);
+    let (ic, rc) = (cred("i", set.clone()), cred("r", set.clone()));
+    let (init, head, tail) = Initiator::new(
         &ic,
         set.primary(),
         rc.keys.public(),
-        0x11,
+        5,
         (5, RolePreference::Either),
         &[],
         Pad::Random,
     )
     .unwrap();
-    let (m2, _) = read_msg1(&rc, &m1)
-        .unwrap()
-        .respond(&rc, (2, RolePreference::Either), &[], Pad::Random)
-        .unwrap();
-    for pos in [0, 4, 4 + 31, 40, 4 + 32 + 10, m2.len() - 1] {
-        let mut bad = m2.clone();
-        bad[pos] ^= 0x80;
-        assert!(init.read_msg2(&bad).is_err(), "byte {pos}");
+    // Two answers to the same message 1 (a responder restart between them).
+    let answer = || {
+        read_msg1(&rc, &head, &tail)
+            .unwrap()
+            .respond(&rc, (9, RolePreference::Either), &[], Pad2::Random)
+            .unwrap()
+    };
+    let (a1, a2, _) = answer();
+    let (b1, b2, _) = answer();
+    // Each part authenticates on its own (the MAC keys come from the head).
+    for p in [&a1, &b1] {
+        assert_eq!(init.part(p), Some(Part::P1));
     }
-    assert!(matches!(
-        init.read_msg2(&m2[..MSG2_BASE]),
-        Err(HandshakeError::BadLength(_))
-    ));
-    let mut longer = m2.clone();
-    longer.resize(init.msg1_len + 1, 0);
-    assert!(matches!(
-        init.read_msg2(&longer),
-        Err(HandshakeError::BadLength(_))
-    ));
-    let done = init.read_msg2(&m2).unwrap();
-    assert_eq!(done.peer.index, 2);
+    for p in [&a2, &b2] {
+        assert_eq!(init.part(p), Some(Part::P2));
+    }
+    assert!(init.read_msg2(&a1, &b2).is_err());
+    assert!(init.read_msg2(&b1, &a2).is_err());
+    // A failed pair changes nothing.
+    init.read_msg2(&b1, &b2).unwrap();
+    init.read_msg2(&a1, &a2).unwrap();
 }
 
 #[test]
@@ -529,24 +756,31 @@ fn every_message1_differs() {
     let set = psk_set(&[1]);
     let ic = cred("i", set.clone());
     let rs = *cred("r", set.clone()).keys.public();
-    let msgs: Vec<Vec<u8>> = (0..50)
+    let mut ids = std::collections::HashSet::new();
+    let msgs: Vec<(Vec<u8>, Vec<u8>)> = (0..50)
         .map(|i| {
-            Initiator::new(
+            let (init, head, tail) = Initiator::new(
                 &ic,
                 set.primary(),
                 &rs,
                 9,
                 (5 + i, RolePreference::Either),
                 &[],
-                Pad::Total(500),
+                Pad::Fixed {
+                    ek1: 500,
+                    head: 1000,
+                    tail: 1000,
+                },
             )
-            .unwrap()
-            .1
+            .unwrap();
+            assert!(ids.insert(init.tail_id));
+            (head, tail)
         })
         .collect();
     for (i, a) in msgs.iter().enumerate() {
         for b in &msgs[..i] {
-            assert_ne!(&a[..16], &b[..16]);
+            assert_ne!(&a.0[..16], &b.0[..16]);
+            assert_ne!(&a.1[4..20], &b.1[4..20]);
         }
     }
 }

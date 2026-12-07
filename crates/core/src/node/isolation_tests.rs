@@ -152,3 +152,80 @@ fn no_rule_is_direct() {
     let ta = n.sim.node(n.a).tunnel(ip(B)).unwrap();
     assert!(ta.current_remote.is_some(), "direct");
 }
+
+/// A tail that overtook its head on a path the peer's isolation refuses
+/// (direct, for a peer kept on the lighthouse) is taken with the head and
+/// refused; the relayed tail still completes the handshake.
+#[test]
+fn an_orphan_on_an_isolated_path_never_opens() {
+    use std::cell::RefCell;
+    let mut n = net(RELAY, true);
+    let p = udp_packet(ip(B), ip(A), 1, 2, b"x");
+    n.sim.send_tun(n.b, &p);
+    n.sim.advance(Duration::from_secs(2), ms(100));
+    assert!(traffic(&mut n, 2));
+    let hi = n.sim.node(n.b).hostmap.by_vpn_addr(ip(A)).unwrap();
+    // b's own round got through: its direct head, refused for its path,
+    // did not absorb the tail id its relayed copy needs.
+    assert!(hi.cs.initiator, "b opened");
+    // Hold everything for a while b rekeys.
+    let a_addr = n.sim.nodes[n.a].addr;
+    let b_addr = n.sim.nodes[n.b].addr;
+    let held: Rc<RefCell<Vec<super::sim::Datagram>>> = Rc::default();
+    let h = held.clone();
+    n.sim.drop_fn = Some(Box::new(move |d| {
+        if d.dst == a_addr {
+            h.borrow_mut().push(d.clone());
+            return true;
+        }
+        false
+    }));
+    n.sim
+        .with_node(n.b, |node, now, _| node.request_rekey(now, &hi));
+    n.sim.advance(ms(300), ms(100));
+    n.sim.drop_fn = None;
+    let held = held.take();
+    let direct = |kind| {
+        held.iter()
+            .position(|d| d.src == b_addr && crate::wiretap::kind(&d.data) == Some(kind))
+            .expect("sent direct too")
+    };
+    let (head, tail) = (
+        direct(crate::wiretap::Sent::Msg1),
+        direct(crate::wiretap::Sent::Msg1Tail),
+    );
+    // The direct tail first (held as an orphan), then everything else but
+    // the direct head (relayed head and tail), then the direct head.
+    let replies_before = n.sim.node(n.a).tunnels_by_index().len();
+    n.sim.queue.push_back(held[tail].clone());
+    n.sim.run();
+    assert_eq!(n.sim.node(n.a).orphan_tails.lock().len(), 1);
+    let sent = Rc::new(Cell::new(0));
+    let s = sent.clone();
+    n.sim.drop_fn = Some(Box::new(move |d| {
+        if d.src == a_addr && d.dst == b_addr {
+            s.set(s.get() + 1);
+        }
+        false
+    }));
+    for (i, d) in held.iter().enumerate() {
+        if i != head && i != tail {
+            n.sim.queue.push_back(d.clone());
+        }
+    }
+    n.sim.queue.push_back(held[head].clone());
+    n.sim.run();
+    assert_eq!(
+        n.sim.node(n.a).orphan_tails.lock().len(),
+        0,
+        "taken with the head"
+    );
+    assert_eq!(sent.get(), 0, "nothing straight to b");
+    assert!(
+        n.sim.node(n.a).tunnels_by_index().len() > replies_before,
+        "answered via the lighthouse"
+    );
+    assert!(traffic(&mut n, 4));
+    let ta = n.sim.node(n.a).tunnel(ip(B)).unwrap();
+    assert_eq!(ta.current_remote, None, "a is on the lighthouse");
+}

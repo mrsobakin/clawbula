@@ -452,11 +452,39 @@ pub const REPLY_RATE: Rate = Rate::new(16, 32);
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Cached responder message 2, re-sent if a duplicate message 1 (same ephemeral)
-/// arrives before the initiator's first data packet confirms the session.
+/// Cached responder message 2, re-sent part by part while the session waits
+/// for the initiator's first packet: `p1` to a byte-identical copy of the
+/// head, `p2` to one of the tail (same length and SHA-256 for both, so a
+/// truncated or altered copy never amplifies), at most
+/// [`Reply::MAX_RESENDS`] times in all. Registered in
+/// `pending_indexes` under `tail_id` until the session is confirmed or gone.
+/// Immutable once the session is built except `resends`, so workers read it
+/// without `control` (through the hostmap's index).
 pub struct Reply {
     pub ephemeral: crate::crypto::dh::PublicKey,
-    pub msg2: Box<[u8]>,
+    pub tail_id: u32,
+    /// The head's and tail's length and SHA-256.
+    pub head_fp: super::halves::Fingerprint,
+    pub tail_fp: super::halves::Fingerprint,
+    pub p1: Box<[u8]>,
+    pub p2: Box<[u8]>,
+    /// Resends so far; grows by compare-and-swap up to the cap, so racing
+    /// workers never exceed it.
+    pub resends: std::sync::atomic::AtomicU8,
+}
+
+impl Reply {
+    pub const MAX_RESENDS: u8 = 12;
+
+    /// Takes one resend from the budget; false once it is spent.
+    pub fn take_resend(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.resends
+            .try_update(Relaxed, Relaxed, |n| {
+                (n < Self::MAX_RESENDS).then_some(n + 1)
+            })
+            .is_ok()
+    }
 }
 
 /// Per-peer state shared across successive sessions (rekeys and re-handshakes).

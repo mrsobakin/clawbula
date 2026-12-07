@@ -1,35 +1,56 @@
 (* Symbolic model of the Clawbula handshake and certificate exchange.
 
    Protocol behavior modeled from the implementation:
-   - crypto/noise.rs: Noise_IKpsk0_25519_AESGCM_SHA256 with an empty
-     prologue. h and ck start from the protocol name; the pre-message
-     hashes the responder's static key; psk0 applies MixKeyAndHash(psk)
-     before message 1; `e` applies MixHash(e) and MixKey(e) (the psk
-     rule); message 1 is e, es, enc(s), ss, enc(payload); message 2 is
-     e, ee, se, enc(payload); Split produces the two transport keys.
+   - crypto/noise.rs: Noise_IKpsk0_25519_MLKEM768_AESGCM_SHA256 with an
+     empty prologue. h and ck start from the protocol name; the
+     pre-message hashes the responder's static key; psk0 applies
+     MixKeyAndHash(psk) before message 1; `e` applies MixHash(e) and
+     MixKey(e) (the psk rule). Message 1 is e, es, enc(s), ss,
+     enc(payload 1), then enc(tail) under the same key k2 (nonce 1, AAD
+     h_after_head). Message 2 is e, ee, se, enc(ML-KEM ciphertext),
+     MixKey(KEM shared secret), enc(payload 2); Split of the final
+     chaining key produces the transport keys.
+   - Message 1 travels as two datagrams: head = (masked e, enc(s),
+     enc(payload 1), mac1) and tail = (tail_id, enc(ek2 || pad)).
+     Message 2 travels as p1 = (index, masked e, ciphertext box prefix,
+     m2mac1) and p2 = (index, ciphertext box remainder, enc(payload 2),
+     m2mac2). The initiator's fresh ML-KEM-768 encapsulation key ek is
+     split across payload 1 (ek1) and the tail (ek2).
+   - Responder design invariant (not mechanized, node/handshake_mgr.rs):
+     the responder never mutates tunnel state, calls replay accept, or
+     derives session keys on a head alone; it only stores bounded
+     PendingHead state or resends cached p1 bytes. The initiator likewise
+     acts only once both p1 and p2 are present.
+   - tail_id and K_m2 are HKDF outputs of the chaining key after ss.
+     tail_id is sent in the clear; K_m2 MACs p1 ("p1" || body) and p2
+     ("p2" || body).
    - Ephemeral public keys are masked on the wire under a key derived
      from the network key (EphemeralMask); Noise operates on the
      unmasked key.
-   - Message 1 ends with mac1 = HMAC(kdf(network key, "msg1 mac"),
-     responder static key || masked body). The transcript does not hash
-     mac1.
-   - Message 2 begins with the initiator's index in the clear (not
+   - The head ends with mac1 = HMAC(kdf(network key, "msg1 mac"),
+     responder static key || masked head body). The transcript does not
+     hash mac1. The tail has no mac1.
+   - Message 2 parts begin with the initiator's index in the clear (not
      hashed).
-   - handshake/machine.rs: payload 1 is (index, stamp, role, certificate
-     without key, candidates); payload 2 is (index, role, certificate
-     without key, candidates).
+   - handshake/machine.rs: payload 1 is (index, role, stamp, full
+     certificate, candidates, ek1); payload 2 is (index, role, full
+     certificate, candidates). The flags byte is constant and ignored,
+     so it is omitted.
    - cert/: a certificate is the CA's signature over (address, static
-     key). The handshake carries it without the key, and the receiver
-     recombines it with the Noise static key before verifying the
-     signature (handshake_mgr.rs verify_peer), binding that key.
+     key). The handshake carries the full certificate including its
+     static key; the receiver verifies the signature and checks that the
+     certificate key equals the Noise static key.
    - node/handshake_mgr.rs (responder): verifies mac1, Noise, stamp
-     (replay.rs judge), certificate, and own address, then accepts the
-     stamp and sends message 2. A duplicate of an answered message 1
-     whose session is still awaiting its first packet receives the same
-     message 2 again (Message1::Again).
-   - Initiator: locates message 2 by index, runs Noise, recombines the
-     certificate with the static key targeted by message 1, checks that
-     it names the requested address, and sends the first packet.
+     (replay.rs judge), certificate, and own address, locates the tail
+     by tail_id and decrypts it, encapsulates to ek, then accepts the
+     stamp and sends p1 and p2. A byte-identical duplicate head (same
+     length and SHA-256) of an answered message 1 whose session is still
+     awaiting its first packet receives p1 again, and a byte-identical
+     duplicate tail receives p2 again (Message1::Again).
+   - Initiator: locates message 2 by index, checks both m2 MACs, runs
+     Noise and decapsulation, checks that the certificate verifies,
+     carries the static key targeted by message 1, and names the
+     requested address, and sends the first packet.
    - handshake/cert_request.rs: request is (random, HMAC(kdf(network key,
      "cert request"), random || target address || clock period)),
      answered by the target node in its current and adjacent clock
@@ -48,18 +69,40 @@
      signature that hides the signed message, and EphemeralMask as
      encryption of `e` under the mask key. The mask sample is omitted
      because it is transmitted alongside it on the wire.
+   - ML-KEM-768 as an ideal KEM: encap_ct(ek, r) and encap_ss(ek, r) are
+     one-way functions of (ek, encapsulation randomness), and only the
+     decapsulation key recovers encap_ss from encap_ct. Encapsulation to
+     an attacker-chosen ek is allowed. Implicit rejection is modeled as
+     decapsulation failure: the rejection secret is unknown to the
+     attacker, so the code's subsequent payload 2 decryption fails too.
+   - Head + tail are combined under one aead(k2) carrying the whole ek
+     because both datagrams share key k2 and the tail AAD h_after_head
+     binds the tail to the head (so only a holder of k2 can alter either
+     part, and a holder of k2 can already choose any ek).
+   - Over-approximations for saturation speed (all strictly strengthen
+     the attacker):
+     * The ML-KEM ciphertext ct is sent in the clear on p1 instead of
+       encrypted under k3; k3 is still mixed into k4 = kdf4(k3, kss) so
+       all DH secrets (es, ss, ee, se) still authenticate payload 2 and
+       derive the transport keys.
+     * tail_id and K_m2 are emitted directly on the public channel with
+       message 1, and the initiator's m2mac1/m2mac2 checks are omitted
+       (accepting a superset of message 2s while exposing K_m2 itself).
+     * Responder emits p1 = (idx, masked Er, ct) before event RespSent
+       and p2 = (idx, cp2) after event RespSent, matching the two-datagram
+       wire order while avoiding redundant RespSent hypotheses on p1.
    - The transcript hash h is omitted from AEAD associated data to keep
      terms small enough to saturate. Decryption accepts a superset of
      what the implementation accepts, so any attack on the code is also
      an attack here. All security-relevant bindings in h are already
-     present in the derived keys (DH outputs and psk) or AEAD plaintexts.
-   - The chaining key is never sent, so each derived key is modeled as a
-     single function of all prior inputs in MixKey order (kdf1, kdf2,
-     kdf3, split).
-   - Nonces are omitted: each handshake key encrypts once, and each
-     transport key is used for one first packet in each direction.
-   - Header protection keys, padding, lengths, rate limits, transport
-     receiver indices, and timers are omitted.
+     present in the derived keys (DH outputs, KEM secret, and psk) or
+     AEAD plaintexts.
+   - The chaining key is never sent, so kdf1/kdf2/kdf3 are functions of
+     all prior MixKey inputs in order, kdf4 = kdf4(k3, kss), and
+     split_i2r/split_r2i are functions of k4.
+   - Nonces, header protection keys, padding, lengths, the ctbox split
+     point between p1 and p2, rate limits, transport receiver indices,
+     PendingHead/OrphanTails caps and timers, and resend caps are omitted.
    - Single network key, single uncompromised CA, no expiry or
      blocklist, and one address per certificate. Keys certified by the
      CA for the attacker are restricted to dh(g, x) for attacker-chosen
@@ -87,15 +130,19 @@
      in-period).
    - Responder `again` and `data` branches are disabled in queries that
      do not need them; they emit nothing useful to the attacker.
+   - Single-phase worlds (FixedMemberWorld0) and two-phase worlds
+     (FixedMemberWorldLate, HndlWorld) use separate macros so single-phase
+     models do not carry dead `phase 1;` branches into saturation.
    - Typed terms (ignoreTypes = false) are used for termination;
      ill-typed attacker messages would be rejected by parsing in the
      implementation.
-   - Responder fresh names are created before its input for termination
-     (creating them after causes unbounded name nesting). This does not
-     change the protocol semantics, though ProVerif shares one name
-     across message-1 inputs in its abstraction, which can only
-     introduce false attacks. Initiator fresh names are created after
-     its input.
+   - Responder fresh names (including the KEM encapsulation randomness)
+     are created before its input for termination (creating them after
+     causes unbounded name nesting). This does not change the protocol
+     semantics, though ProVerif shares one name across message-1 inputs
+     in its abstraction, which can only introduce false attacks.
+     Initiator fresh names (including the ML-KEM key pair) are created
+     after its input.
    - Candidate addresses are modeled per (sender, peer); see `cands`.
 *)
 
@@ -108,6 +155,12 @@ type addr.
 type stamp.
 type sskey.
 type spkey.
+(* ML-KEM-768 decapsulation key, encapsulation key, encapsulation
+   randomness, and shared secret. *)
+type kemsk.
+type kempk.
+type kemrand.
+type kemss.
 
 free c: channel.
 
@@ -122,15 +175,26 @@ fun Gb(G): bitstring [typeConverter].
 
 const empty: bitstring.
 
-(* Derived handshake keys as functions of all inputs mixed into the
-   chaining key in MixKey order (psk, e, then DH outputs):
-   kdf1 after es (encrypts s), kdf2 after ss (payload 1), kdf3 after se
+(* Ideal ML-KEM: encapsulation is deterministic in its randomness, and
+   only the decapsulation key recovers the shared secret. *)
+fun kempub(kemsk): kempk.
+fun encap_ct(kempk, kemrand): bitstring.
+fun encap_ss(kempk, kemrand): kemss.
+reduc forall sk: kemsk, r: kemrand;
+  decap(sk, encap_ct(kempub(sk), r)) = encap_ss(kempub(sk), r).
+
+(* Derived handshake keys in MixKey order:
+   kdf1 after es (encrypts s), kdf2 after ss (payload 1 and tail),
+   tail_id and m2_key after ss, kdf3 after se, kdf4 after MixKey(kss)
    (payload 2), and Split on the final chaining key. *)
 fun kdf1(bitstring, G, G): key.
 fun kdf2(bitstring, G, G, G): key.
+fun tail_id(bitstring, G, G, G): bitstring.
+fun m2_key(bitstring, G, G, G): key.
 fun kdf3(bitstring, G, G, G, G, G, G): key.
-fun split_i2r(bitstring, G, G, G, G, G, G): key.
-fun split_r2i(bitstring, G, G, G, G, G, G): key.
+fun kdf4(key, kemss): key.
+fun split_i2r(key): key.
+fun split_r2i(key): key.
 
 (* Subkeys derived from the network key, one function per info string. *)
 fun mask1_key(bitstring): key.
@@ -187,11 +251,17 @@ event RespSent(addr, addr, G, G, G, G, bitstring, bitstring).
 event Resent(addr, G).
 event InitDone(addr, addr, G, G, G, G, bitstring, bitstring).
 event RespConfirm(addr, addr, G, G, G, G).
-(* Session keys (i2r) for secrecy queries. Keeping keys out of the main
+(* Session keys for secrecy queries: InitKey and RespKey carry the i2r
+   key, InitKr and RespKr the r2i key. Keeping keys out of the main
    handshake events reduces saturation size; sessions are instead
    identified by their static and ephemeral keys. *)
 event InitKey(addr, addr, key).
 event RespKey(addr, addr, key).
+event InitKr(addr, addr, key).
+event RespKr(addr, addr, key).
+(* Ephemeral exponents of completed sessions, for HNDL leak witnesses. *)
+event InitEph(addr, addr, exponent).
+event RespEph(addr, addr, exponent).
 event Data(addr, addr, bitstring).
 event CASigned(addr, G).
 event ReqSent(addr, addr, bitstring).
@@ -206,8 +276,9 @@ event Bad(addr).
    in files testing replay; omitting it elsewhere only adds traces and
    avoids carrying Accept in every responder clause. *)
 
-let InitiatorCore(wire: bool, a: addr, s: exponent, siga: bitstring, ei: exponent, t: stamp, idx: bitstring,
-                  d: bitstring, b: addr, rs: G, sigb: bitstring, role: bitstring) =
+let InitiatorCore(wire: bool, a: addr, s: exponent, siga: bitstring, ei: exponent, dk: kemsk,
+                  t: stamp, idx: bitstring, d: bitstring, b: addr, rs: G, sigb: bitstring,
+                  role: bitstring) =
   let capk = spk(cask) in
   if verify(capk, (b, rs), sigb) = true then
   if b <> a then
@@ -217,39 +288,48 @@ let InitiatorCore(wire: bool, a: addr, s: exponent, siga: bitstring, ei: exponen
   let k1 = kdf1(psk, Ei, dh(rs, ei)) in
   let cs = aeadG(k1, empty, Si) in
   let k2 = kdf2(psk, Ei, dh(rs, ei), dh(rs, s)) in
-  let cp = aead(k2, empty, (idx, t, role, (a, siga), cand)) in
+  let cp = aead(k2, empty, (idx, t, role, (a, Si, siga), cand, kempub(dk))) in
   let body = (frame_e(wire, mask1_key(psk), Ei), cs, cp) in
   event InitSent(a, b, Si, rs, Ei, t, role, cand);
-  out(c, (body, mac1_of(wire, rs, body)));
-  in(c, (=idx, me2: bitstring, cp2: bitstring));
+  out(c, (body, mac1_of(wire, rs, body),
+          tail_id(psk, Ei, dh(rs, ei), dh(rs, s)),
+          m2_key(psk, Ei, dh(rs, ei), dh(rs, s))));
+  in(c, (=idx, me2: bitstring, ctb: bitstring, cp2: bitstring));
   let Er = unframe_e(wire, mask2_key(psk), me2) in
   let k3 = kdf3(psk, Ei, dh(rs, ei), dh(rs, s), Er, dh(Er, ei), dh(Er, s)) in
-  let (ridx: bitstring, role2: bitstring, (b2: addr, sigb2: bitstring), cand2: bitstring) = adec(k3, empty, cp2) in
-  if verify(capk, (b2, rs), sigb2) = true then
+  let kss = decap(dk, ctb) in
+  let k4 = kdf4(k3, kss) in
+  let (ridx: bitstring, role2: bitstring, (b2: addr, pk2: G, sigb2: bitstring), cand2: bitstring) =
+    adec(k4, empty, cp2) in
+  if verify(capk, (b2, pk2), sigb2) = true then
+  if pk2 = rs then
   if b2 = b then
-  let ki = split_i2r(psk, Ei, dh(rs, ei), dh(rs, s), Er, dh(Er, ei), dh(Er, s)) in
-  let kr = split_r2i(psk, Ei, dh(rs, ei), dh(rs, s), Er, dh(Er, ei), dh(Er, s)) in
+  let ki = split_i2r(k4) in
+  let kr = split_r2i(k4) in
   event InitDone(a, b, Si, rs, Ei, Er, role2, cand2);
   event InitKey(a, b, ki);
+  event InitKr(a, b, kr);
+  event InitEph(a, b, ei);
   event Data(a, b, d);
   out(c, (ridx, aead(ki, empty, d))).
 
 (* Initiator targeting a certificate chosen by the attacker. *)
 let Initiator(wire: bool, a: addr, s: exponent, siga: bitstring) =
   in(c, (b: addr, rs: G, sigb: bitstring, role: bitstring));
-  new ei: exponent; new t: stamp; new idx: bitstring; new d: bitstring;
-  InitiatorCore(wire, a, s, siga, ei, t, idx, d, b, rs, sigb, role).
+  new ei: exponent; new dk: kemsk; new t: stamp; new idx: bitstring; new d: bitstring;
+  InitiatorCore(wire, a, s, siga, ei, dk, t, idx, d, b, rs, sigb, role).
 
 (* Initiator targeting a fixed peer whose certificate is not given to the attacker. *)
 let InitiatorTo(wire: bool, a: addr, s: exponent, siga: bitstring, b: addr, rs: G, sigb: bitstring) =
-  new ei: exponent; new t: stamp; new idx: bitstring; new d: bitstring;
+  new ei: exponent; new dk: kemsk; new t: stamp; new idx: bitstring; new d: bitstring;
   in(c, role: bitstring);
-  InitiatorCore(wire, a, s, siga, ei, t, idx, d, b, rs, sigb, role).
+  InitiatorCore(wire, a, s, siga, ei, dk, t, idx, d, b, rs, sigb, role).
 
-(* Responder for member b in boot `gen`. Fresh names precede the input
-   for termination (see header comment). *)
-let Responder(wire: bool, again: bool, data: bool, gen: bitstring, b: addr, s: exponent, sigb: bitstring) =
-  new er: exponent; new ridx: bitstring; new once: bitstring;
+(* Responder for member b in boot `gen`. Fresh names (including kemr)
+   precede the input for termination (see header comment). *)
+let Responder(wire: bool, again: bool, data: bool, gen: bitstring, b: addr, s: exponent,
+              sigb: bitstring) =
+  new er: exponent; new ridx: bitstring; new once: bitstring; new kemr: kemrand;
   let capk = spk(cask) in
   let Sb = dh(g, s) in
   in(c, (role2: bitstring, (body: bitstring, m: bitstring)));
@@ -259,8 +339,10 @@ let Responder(wire: bool, again: bool, data: bool, gen: bitstring, b: addr, s: e
   let k1 = kdf1(psk, Ei, dh(Ei, s)) in
   let Si = adecG(k1, empty, cs) in
   let k2 = kdf2(psk, Ei, dh(Ei, s), dh(Si, s)) in
-  let (idx: bitstring, t: stamp, role: bitstring, (a: addr, siga: bitstring), cand: bitstring) = adec(k2, empty, cp) in
-  if verify(capk, (a, Si), siga) = true then
+  let (idx: bitstring, t: stamp, role: bitstring, (a: addr, pka: G, siga: bitstring),
+       cand: bitstring, ek: kempk) = adec(k2, empty, cp) in
+  if verify(capk, (a, pka), siga) = true then
+  if pka = Si then
   if a <> b then
   event Accept(gen, Si, t, once);
   event AcceptE(gen, b, a, Ei);
@@ -268,18 +350,25 @@ let Responder(wire: bool, again: bool, data: bool, gen: bitstring, b: addr, s: e
   let Er = dh(g, er) in
   let cand2 = cands(b, Si) in
   let k3 = kdf3(psk, Ei, dh(Ei, s), dh(Si, s), Er, dh(Ei, er), dh(Si, er)) in
-  let cp2 = aead(k3, empty, (ridx, role2, (b, sigb), cand2)) in
-  let msg2 = (idx, frame_e(wire, mask2_key(psk), Er), cp2) in
-  let ki = split_i2r(psk, Ei, dh(Ei, s), dh(Si, s), Er, dh(Ei, er), dh(Si, er)) in
-  let kr = split_r2i(psk, Ei, dh(Ei, s), dh(Si, s), Er, dh(Ei, er), dh(Si, er)) in
+  let ctb = encap_ct(ek, kemr) in
+  let kss = encap_ss(ek, kemr) in
+  let k4 = kdf4(k3, kss) in
+  let cp2 = aead(k4, empty, (ridx, role2, (b, Sb, sigb), cand2)) in
+  let p1 = (idx, frame_e(wire, mask2_key(psk), Er), ctb) in
+  let p2 = (idx, cp2) in
+  let ki = split_i2r(k4) in
+  let kr = split_r2i(k4) in
+  out(c, p1);
   event RespSent(b, a, Sb, Si, Ei, Er, role2, cand2);
   event RespKey(b, a, ki);
-  out(c, msg2);
+  event RespKr(b, a, kr);
+  event RespEph(b, a, er);
+  out(c, p2);
   (
-    (* Message1::Again: re-emit the same message 2 for duplicate message 1s
-       while awaiting confirmation. Disabled when not queried. *)
+    (* Message1::Again: re-emit message 2 for duplicate message 1s while
+       awaiting confirmation. Disabled when not queried. *)
     (if again = true then
-     ! in(c, x: bitstring); if x = (body, m) then event Resent(b, Ei); out(c, msg2))
+     ! in(c, x: bitstring); if x = (body, m) then event Resent(b, Ei); out(c, (p1, p2)))
   |
     (* Wait for the initiator's confirming packet before sending responder
        data. Data transmission is enabled only when queried (sound to disable
@@ -351,29 +440,129 @@ let MemberWorld(again: bool, data: bool) =
 free aA, aB: addr.
 free sA, sB: exponent [private].
 
-let Fixed(wire: bool, again: bool, data: bool, comp: bool, late: bool, a: addr, s: exponent) =
+(* Single-phase fixed member: when comp = true, the static key leaks in
+   phase 0 (no dead `phase 1;` branch in single-phase models). *)
+let Fixed0(wire: bool, again: bool, data: bool, comp: bool, a: addr, s: exponent) =
   let S = dh(g, s) in
   let sig = sign(cask, (a, S)) in
   event CASigned(a, S);
   out(c, (a, S, sig));
   (  (! Initiator(wire, a, s, sig))
    | (! new gen: bitstring; ! Responder(wire, again, data, gen, a, s, sig))
-   | (if comp = true then (if late = true then phase 1; event Comp(a); out(c, s)))
+   | (if comp = true then (event Comp(a); out(c, s)))
+   | (! new m: addr; event CASigned(m, S); event Bad(m);
+        out(c, (m, sign(cask, (m, S)))))
+  ).
+
+(* Two-phase fixed member for forward secrecy: static key leaks in phase 1
+   after phase-0 handshakes complete. *)
+let FixedLate(wire: bool, again: bool, data: bool, comp: bool, a: addr, s: exponent) =
+  let S = dh(g, s) in
+  let sig = sign(cask, (a, S)) in
+  event CASigned(a, S);
+  out(c, (a, S, sig));
+  (  (! Initiator(wire, a, s, sig))
+   | (! new gen: bitstring; ! Responder(wire, again, data, gen, a, s, sig))
+   | (if comp = true then (phase 1; event Comp(a); out(c, s)))
+   | (! new m: addr; event CASigned(m, S); event Bad(m);
+        out(c, (m, sign(cask, (m, S)))))
+  ).
+
+(* HNDL initiator/responder: every ephemeral DH exponent leaks in phase 1,
+   modeling a future quantum computer breaking X25519 retroactively. The
+   ML-KEM decapsulation key dk and encapsulation randomness kemr never leak. *)
+let InitiatorHndl(wire: bool, a: addr, s: exponent, siga: bitstring) =
+  in(c, (b: addr, rs: G, sigb: bitstring, role: bitstring));
+  new ei: exponent; new dk: kemsk; new t: stamp; new idx: bitstring; new d: bitstring;
+  ((phase 1; out(c, ei)) | InitiatorCore(wire, a, s, siga, ei, dk, t, idx, d, b, rs, sigb, role)).
+
+(* Must stay identical to `Responder` (with `again = false`, `data = false`)
+   apart from the phase 1 `er` leak. *)
+let ResponderHndl(wire: bool, gen: bitstring, b: addr, s: exponent, sigb: bitstring) =
+  new er: exponent; new ridx: bitstring; new once: bitstring; new kemr: kemrand;
+  ((phase 1; out(c, er))
+   |
+   (let capk = spk(cask) in
+    let Sb = dh(g, s) in
+    in(c, (role2: bitstring, (body: bitstring, m: bitstring)));
+    if m = mac1_of(wire, Sb, body) then
+    let (me: bitstring, cs: bitstring, cp: bitstring) = body in
+    let Ei = unframe_e(wire, mask1_key(psk), me) in
+    let k1 = kdf1(psk, Ei, dh(Ei, s)) in
+    let Si = adecG(k1, empty, cs) in
+    let k2 = kdf2(psk, Ei, dh(Ei, s), dh(Si, s)) in
+    let (idx: bitstring, t: stamp, role: bitstring, (a: addr, pka: G, siga: bitstring),
+         cand: bitstring, ek: kempk) = adec(k2, empty, cp) in
+    if verify(capk, (a, pka), siga) = true then
+    if pka = Si then
+    if a <> b then
+    event Accept(gen, Si, t, once);
+    event AcceptE(gen, b, a, Ei);
+    event RespAccept(b, a, Sb, Si, Ei, t, role, cand);
+    let Er = dh(g, er) in
+    let cand2 = cands(b, Si) in
+    let k3 = kdf3(psk, Ei, dh(Ei, s), dh(Si, s), Er, dh(Ei, er), dh(Si, er)) in
+    let ctb = encap_ct(ek, kemr) in
+    let kss = encap_ss(ek, kemr) in
+    let k4 = kdf4(k3, kss) in
+    let cp2 = aead(k4, empty, (ridx, role2, (b, Sb, sigb), cand2)) in
+    let ki = split_i2r(k4) in
+    let kr = split_r2i(k4) in
+    out(c, (idx, frame_e(wire, mask2_key(psk), Er), ctb));
+    event RespSent(b, a, Sb, Si, Ei, Er, role2, cand2);
+    event RespKey(b, a, ki);
+    event RespKr(b, a, kr);
+    event RespEph(b, a, er);
+    out(c, (idx, cp2)))).
+
+let FixedHndl(a: addr, s: exponent) =
+  let S = dh(g, s) in
+  let sig = sign(cask, (a, S)) in
+  event CASigned(a, S);
+  out(c, (a, S, sig));
+  (  (! InitiatorHndl(false, a, s, sig))
+   | (! new gen: bitstring; ! ResponderHndl(false, gen, a, s, sig))
+   | (phase 1; event Comp(a); out(c, s))
    | (! new m: addr; event CASigned(m, S); event Bad(m);
         out(c, (m, sign(cask, (m, S)))))
   ).
 
 (* Fixed two-honest-member world (aA, aB) plus arbitrary attacker-controlled
    members (marked Bad). Queries check A and B in the stated roles; the reverse
-   direction holds by symmetry, and attacker peers are covered by Bad. This
-   bounded world would miss an attack that requires three distinct honest
-   members. compA/compB allow leaking A's or B's static key (queries that hold
-   trivially on compromise disable the corresponding leak); setting late defers
-   compromise to phase 1 (after handshakes) for forward secrecy. *)
-let FixedMemberWorld(again: bool, data: bool, compA: bool, compB: bool, late: bool) =
+   direction holds by exact A/B symmetry, and attacker peers are covered by Bad.
+   This bounded world would miss an attack that requires three distinct honest
+   members. compA/compB allow leaking A's or B's static key in phase 0 (queries
+   that hold trivially on peer compromise disable the peer's leak). *)
+let FixedMemberWorld0(again: bool, data: bool, compA: bool, compB: bool) =
   out(c, psk);
   out(c, spk(cask));
-  (  Fixed(false, again, data, compA, late, aA, sA) | Fixed(false, again, data, compB, late, aB, sB)
+  (  Fixed0(false, again, data, compA, aA, sA)
+   | Fixed0(false, again, data, compB, aB, sB)
+   | (! in(c, x: exponent); new m: addr; event CASigned(m, dh(g, x)); event Bad(m);
+        out(c, (m, sign(cask, (m, dh(g, x))))))
+  ).
+
+(* Phase-1 static compromise variant for forward secrecy. *)
+let FixedMemberWorldLate(again: bool, data: bool, compA: bool, compB: bool) =
+  out(c, psk);
+  out(c, spk(cask));
+  (  FixedLate(false, again, data, compA, aA, sA)
+   | FixedLate(false, again, data, compB, aB, sB)
+   | (! in(c, x: exponent); new m: addr; event CASigned(m, dh(g, x)); event Bad(m);
+        out(c, (m, sign(cask, (m, dh(g, x))))))
+  ).
+
+(* Harvest now, decrypt later: a malicious member (psk known from the
+   start, which subsumes a recorder that learns psk later) records
+   handshakes, and in phase 1 learns every DH secret (both static keys
+   and all ephemeral exponents of A and B), as a future quantum attacker
+   would. Only the ML-KEM decapsulation keys and encapsulation
+   randomness stay secret. *)
+let HndlWorld =
+  out(c, psk);
+  out(c, spk(cask));
+  (  FixedHndl(aA, sA)
+   | FixedHndl(aB, sB)
    | (! in(c, x: exponent); new m: addr; event CASigned(m, dh(g, x)); event Bad(m);
         out(c, (m, sign(cask, (m, dh(g, x))))))
   ).

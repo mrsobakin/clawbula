@@ -12,4 +12,4 @@ restriction gen: bitstring, k: G, t: stamp, o1: bitstring, o2: bitstring;
 query gen: bitstring, Ei: G, i: time, j: time;
   event(AcceptE(gen, aB, aA, Ei))@i && event(AcceptE(gen, aB, aA, Ei))@j ==> i = j.
 
-process FixedMemberWorld(false, false, false, false, false)
+process FixedMemberWorld0(false, false, false, false)

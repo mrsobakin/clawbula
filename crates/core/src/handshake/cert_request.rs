@@ -7,8 +7,9 @@
 //! reply:   id (4) | salt (16) | AES-256-GCM(cert_len (2) | cert | zero padding) | tag (16)
 //! ```
 //!
-//! - Requests use the same length range and uniform randomness as message 1;
-//!   a PSK-derived MAC distinguishes the two so outsiders receive no response.
+//! - Requests use the same length range (`[HS_FLOOR, HS_MAX]` from our
+//!   initiators) and uniform randomness as message 1 heads and tails; a
+//!   PSK-derived MAC distinguishes them so outsiders receive no response.
 //! - The MAC covers the random body, the target node's VPN address, and the
 //!   requester's clock bucket (`unix_secs / PERIOD`), none of which appear on
 //!   the wire. Responders accept the current, previous, and next buckets
@@ -22,8 +23,9 @@
 //!   staying silent on unauthenticated direct requests keeps the network PSK
 //!   alone from harvesting certificates.
 //! - Replies are never longer than the triggering request to prevent
-//!   amplification. If the certificate does not fit, the responder stays silent
-//!   and the requester retries with a new random length.
+//!   amplification. A request of at least `HS_FLOOR` bytes always fits the
+//!   largest certificate ([`REPLY_OVERHEAD`] + `MAX_CERT_DER`); if a shorter
+//!   (foreign) request cannot, the responder stays silent.
 //! - Using a separate PSK-derived key, `id` is derived from the request and
 //!   the AEAD key from the reply's random `salt`. The requester knows `id`
 //!   ahead of time, observers cannot correlate request and reply bytes, and
@@ -46,6 +48,7 @@ const LEN_LEN: usize = 2;
 const SALT_LEN: usize = 16;
 /// Fixed reply overhead excluding the DER certificate and padding.
 pub const REPLY_OVERHEAD: usize = INDEX_LEN + SALT_LEN + LEN_LEN + TAG_LEN;
+const _: () = assert!(REPLY_OVERHEAD + crate::cert::MAX_CERT_DER <= wire::HS_FLOOR);
 
 /// State retained by the requester to decrypt a certificate reply.
 pub struct Pending {

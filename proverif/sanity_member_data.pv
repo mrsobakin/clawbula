@@ -1,7 +1,8 @@
-(* Reachability sanity check for bidirectional data flow in FixedMemberWorld. *)
-(* expect: false *)
-query d: bitstring; event(Data(aA, aB, d)).
-(* expect: false *)
-query d: bitstring; event(Data(aB, aA, d)).
+(* Reachability sanity check for bidirectional data flow in FixedMemberWorld0. *)
+query d: bitstring;
+  (* expect: false *)
+  event(Data(aA, aB, d));
+  (* expect: false *)
+  event(Data(aB, aA, d)).
 
-process FixedMemberWorld(false, true, false, false, false)
+process FixedMemberWorld0(false, true, false, false)

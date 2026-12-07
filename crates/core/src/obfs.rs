@@ -1,5 +1,6 @@
-//! Traffic obfuscation: padding, message length randomization, and junk
-//! datagrams added by senders to hinder fingerprinting. Receivers ignore all
+//! Traffic obfuscation: padding and junk datagrams added by senders to hinder
+//! fingerprinting (handshake datagram lengths are picked in
+//! `handshake::machine`). Receivers ignore all
 //! of these; wire-level masks for headers, ephemeral keys, and session
 //! indices live in `wire` and `crypto`.
 
@@ -7,56 +8,7 @@ use std::time::Duration;
 
 use crate::crypto::TAG_LEN;
 use crate::random;
-use crate::wire::{FRAME_LEN, HEADER_LEN, Inner, MSG1_MAX, MSG1_MIN, PROBE_TOKEN_LEN};
-
-/// Upper bound for randomized message 1 lengths on odd attempts (longer
-/// messages up to `wire::MSG1_MAX` are used when the certificate requires it or
-/// on even handshake retries).
-pub const MSG1_TARGET_MAX: usize = 1100;
-
-/// Escalating length floors on even retries (`tries == 2, 4, 6+`). Odd tries
-/// stay in `MSG1_MIN..=MSG1_TARGET_MAX` so low-MTU and IPv6-relayed paths
-/// (where 1200 B + relay/IPv6/UDP headers exceeds 1280 B) keep working.
-const MSG1_RETRY_FLOOR_2: usize = 750;
-const MSG1_RETRY_CEILING_2: usize = 1150;
-const MSG1_RETRY_FLOOR_4: usize = 1000;
-const MSG1_RETRY_FLOOR_MAX: usize = 1150;
-/// Maximum byte growth from a handshake cert (no pubkey) to a full DER cert:
-/// `[0x81, 32, <32-byte pubkey>]` (34 B) plus at most 1 byte of SEQUENCE length.
-const FULL_CERT_PUBKEY_OVERHEAD: usize = 35;
-const _: () =
-    assert!(MSG1_RETRY_FLOOR_MAX >= crate::wire::MSG2_BASE + crate::wire::MAX_HANDSHAKE_CERT);
-const _: () = assert!(
-    MSG1_RETRY_FLOOR_MAX
-        >= crate::handshake::cert_request::REPLY_OVERHEAD
-            + crate::wire::MAX_HANDSHAKE_CERT
-            + FULL_CERT_PUBKEY_OVERHEAD
-);
-const _: () = assert!(MSG1_RETRY_FLOOR_MAX < MSG1_MAX);
-
-/// Returns the `(min, max)` randomized wire length range for a message 1 or
-/// certificate request that needs at least `min` bytes on attempt `tries`
-/// (1-based). Even retries escalate the floor toward `wire::MSG1_MAX` so
-/// small-cert initiators do not stall on anti-amplification (`ReplyTooLarge`)
-/// against large-cert responders, while odd retries stay in the default range
-/// so low-MTU and IPv6-relayed paths remain reachable.
-pub fn msg1_lens_for_try(min: usize, tries: u8) -> (usize, usize) {
-    let (floor, ceiling) = match tries {
-        0 | 1 => (MSG1_MIN, MSG1_TARGET_MAX),
-        n if n % 2 == 1 => (MSG1_MIN, MSG1_TARGET_MAX),
-        2 => (MSG1_RETRY_FLOOR_2, MSG1_RETRY_CEILING_2),
-        4 => (MSG1_RETRY_FLOOR_4, MSG1_MAX),
-        _ => (MSG1_RETRY_FLOOR_MAX, MSG1_MAX),
-    };
-    let lo = floor.max(min).min(MSG1_MAX);
-    (lo, ceiling.max(lo).min(MSG1_MAX))
-}
-
-/// Returns the `(min, max)` randomized wire length range for a first-attempt
-/// message 1 or certificate request that needs at least `min` bytes.
-pub fn msg1_lens(min: usize) -> (usize, usize) {
-    msg1_lens_for_try(min, 1)
-}
+use crate::wire::{FRAME_LEN, HEADER_LEN, Inner, MSG1_MIN, PROBE_TOKEN_LEN};
 
 /// Padding ranges for small framed messages that would otherwise have fixed sizes.
 const TEST_PAD: (usize, usize) = (16, 120);
@@ -182,24 +134,5 @@ mod tests {
         assert_eq!(first_pad(0), (0, 29));
         assert_eq!(first_pad(PROBE_TOKEN_LEN), (0, 13));
         assert_eq!(fixed + PROBE_TOKEN_LEN + first_pad(PROBE_TOKEN_LEN).1, 64);
-    }
-
-    #[test]
-    fn msg1_lens_escalates_on_retries() {
-        assert_eq!(msg1_lens(0), (MSG1_MIN, MSG1_TARGET_MAX));
-        for odd in [1, 3, 5, 7, 9] {
-            assert_eq!(msg1_lens_for_try(0, odd), (MSG1_MIN, MSG1_TARGET_MAX));
-        }
-        let (lo2, hi2) = msg1_lens_for_try(0, 2);
-        let (lo4, hi4) = msg1_lens_for_try(0, 4);
-        let (lo6, hi6) = msg1_lens_for_try(0, 6);
-        assert!(MSG1_MIN < lo2 && lo2 < lo4 && lo4 < lo6 && lo6 < MSG1_MAX);
-        assert!(hi2 <= MSG1_MAX);
-        assert_eq!((hi4, hi6), (MSG1_MAX, MSG1_MAX));
-        assert_eq!(msg1_lens_for_try(0, 10), (lo6, MSG1_MAX));
-        // A certificate needing more than the floor pushes `lo` up, clamped to MSG1_MAX.
-        assert_eq!(msg1_lens_for_try(1180, 1), (1180, 1180));
-        assert_eq!(msg1_lens_for_try(1180, 4), (1180, MSG1_MAX));
-        assert_eq!(msg1_lens_for_try(MSG1_MAX + 50, 6), (MSG1_MAX, MSG1_MAX));
     }
 }

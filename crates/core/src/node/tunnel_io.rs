@@ -175,11 +175,10 @@ impl RoundBuilder<'_> {
         &mut self,
         psk: &crate::crypto::Psk,
         taken: Option<u32>,
-        tries: u8,
     ) -> Option<(Box<cert_request::Pending>, Vec<u8>)> {
         for _ in 0..32 {
-            let (lo, hi) = crate::obfs::msg1_lens_for_try(0, tries);
-            let len = crate::random::in_range(lo, hi);
+            // The same range as heads and tails, and always room for the reply.
+            let len = crate::random::in_range(crate::wire::HS_FLOOR, crate::wire::MSG1_MAX);
             let (req, msg) = cert_request::request(psk, self.vpn, self.now.unix_secs(), len);
             if Some(req.id) != taken && self.node.index_free(self.pending, req.id) {
                 #[cfg(test)]
@@ -190,25 +189,27 @@ impl RoundBuilder<'_> {
         None
     }
 
-    fn cert_request(&mut self, psk: &crate::crypto::Psk, tries: u8) -> Option<(Built, Round)> {
-        let (req, msg) = self.ask(psk, None, tries)?;
+    fn cert_request(&mut self, psk: &crate::crypto::Psk) -> Option<(Built, Round)> {
+        let (req, msg) = self.ask(psk, None)?;
         let built = Built {
             index: req.id,
             order: None,
         };
         let round = Round {
             hello: Hello::CertRequest(req),
-            stage0: msg,
+            first: msg,
+            second: None,
             ask: None,
+            half: None,
         };
         Some((built, round))
     }
 
-    fn build(&mut self, tries: u8, msg1_tries: u8) -> Option<(Built, Round)> {
+    fn build(&mut self, tries: u8) -> Option<(Built, Round)> {
         let pki = self.pki.clone();
         let psk = pki.credential.psks.for_attempt(u32::from(tries).max(1));
         let Some(rs) = self.keys.get(self.vpn, self.now.unix_secs()) else {
-            return self.cert_request(psk, tries);
+            return self.cert_request(psk);
         };
         let level = self.node.peer_level(self.keys, self.vpn, self.now);
         if level == Level::None {
@@ -222,8 +223,7 @@ impl RoundBuilder<'_> {
         } else {
             Vec::new()
         };
-        let peer_msg2_min = self.keys.peer_msg2_min(self.vpn, self.now.unix_secs());
-        let (init, msg) = match Initiator::new(
+        let (init, head, tail) = match Initiator::new(
             cred,
             psk,
             &rs,
@@ -236,10 +236,7 @@ impl RoundBuilder<'_> {
                 ),
             ),
             &cands,
-            Pad::Retry {
-                tries: msg1_tries,
-                floor: peer_msg2_min,
-            },
+            Pad::Random,
         ) {
             Ok(x) => x,
             Err(e) => {
@@ -248,11 +245,14 @@ impl RoundBuilder<'_> {
             }
         };
         #[cfg(test)]
-        crate::wiretap::record(crate::wiretap::Sent::Msg1, &msg);
+        {
+            crate::wiretap::record(crate::wiretap::Sent::Msg1, &head);
+            crate::wiretap::record(crate::wiretap::Sent::Msg1Tail, &tail);
+        }
         // If the cached key is doubted, attach a parallel cert request so a
         // rekeyed peer can reply with its new key.
         let ask = if self.keys.doubted(self.vpn) {
-            self.ask(psk, Some(index), tries)
+            self.ask(psk, Some(index))
         } else {
             None
         };
@@ -269,8 +269,10 @@ impl RoundBuilder<'_> {
                 init: Box::new(init),
                 my_cert: pki.cert.clone(),
             },
-            stage0: msg,
+            first: head,
+            second: Some(tail),
             ask,
+            half: None,
         };
         Some((built, round))
     }
@@ -389,19 +391,6 @@ impl Node {
         }
         match a {
             Action::Build { tries } => {
-                let has_key = ctl.hs.keys.get(key, now.unix_secs()).is_some();
-                let msg1_tries = if has_key {
-                    ctl.tunnels
-                        .with(key, |st| {
-                            let p = st.pending()?;
-                            p.msg1_tries = p.msg1_tries.saturating_add(1);
-                            Some(p.msg1_tries)
-                        })
-                        .flatten()
-                        .unwrap_or(1)
-                } else {
-                    0
-                };
                 let built = RoundBuilder {
                     node: self,
                     now,
@@ -411,7 +400,7 @@ impl Node {
                     keys: &ctl.hs.keys,
                     lighthouse: &ctl.lighthouse,
                 }
-                .build(tries, msg1_tries);
+                .build(tries);
                 let (round, payload) = built.unzip();
                 let brought = Brought {
                     session: None,
@@ -429,7 +418,15 @@ impl Node {
                 self.send_round(ctl, now, key, snap, round, tries, scope, out);
             }
             Action::Opened(index) => {
-                ctl.hs.by_index.insert(index, key);
+                let cert = ctl
+                    .tunnels
+                    .with(key, |st| {
+                        st.round(index)
+                            .map(|r| matches!(r.hello, Hello::CertRequest(_)))
+                    })
+                    .flatten()
+                    .unwrap_or(false);
+                ctl.hs.by_index.insert(index, key, cert);
                 // Replace any previous companion cert-request index in `by_index`.
                 let swap = ctl.tunnels.with(key, |st| {
                     let id = st.round(index)?.ask.as_ref().map(|(req, _)| req.id);
@@ -441,7 +438,7 @@ impl Node {
                         unlist(&mut ctl.hs.by_index, old, key);
                     }
                     if let Some(id) = id {
-                        ctl.hs.by_index.insert(id, key);
+                        ctl.hs.by_index.insert(id, key, true);
                     }
                 }
             }
@@ -537,6 +534,7 @@ impl Node {
                     tracing::debug!(peer = %s.peer(), local_index = s.local_index, primary, reason = %why, "session removed");
                 }
                 self.hostmap.write().remove(&s);
+                self.settle_reply(ctl, &s);
                 *gone = Some(s);
             }
             // The data path sends via the peer's `Snapshot`; hostmap maps VPN
@@ -635,16 +633,20 @@ impl Node {
         out: &mut dyn Transmit,
     ) {
         let lighthouse = &mut ctl.lighthouse;
-        let Some(Some((stage0, remotes))) = ctl.tunnels.with(vpn, |st| {
+        // Every destination gets its first datagrams (head, certificate
+        // requests) before any gets a tail, so a tail never overtakes its
+        // head on the same path and heads reach every path promptly.
+        let Some(Some(((firsts, second), remotes))) = ctl.tunnels.with(vpn, |st| {
             let r = st.round(round)?;
-            let mut stage0 = vec![r.stage0.clone()];
-            stage0.extend(r.ask.as_ref().map(|(_, msg)| msg.clone()));
+            let mut firsts = vec![r.first.clone()];
+            firsts.extend(r.ask.as_ref().map(|(_, msg)| msg.clone()));
+            let second = r.second.clone();
             let p = st.pending()?;
             let remotes = p
                 .remotes
                 .get_or_insert_with(|| lighthouse.query_cache(&[vpn]))
                 .clone();
-            Some((stage0, remotes))
+            Some(((firsts, second), remotes))
         }) else {
             return;
         };
@@ -687,12 +689,13 @@ impl Node {
         let settings = self.settings.load();
         for addr in &remote_addrs {
             settings.junk.send(|d| out.send_udp(*addr, d));
-            for msg in &stage0 {
+            for msg in &firsts {
                 out.send_udp(*addr, msg);
             }
         }
         tracing::debug!(peer = %vpn, attempt = n, to = %List(&remote_addrs), rekey = scope == Scope::Remote, "handshake sent");
         let relays = self.relays_for(&remotes.vpn_addrs());
+        let mut hops = Vec::new();
         let prior = ctl
             .tunnels
             .pending(vpn, |p| {
@@ -713,12 +716,22 @@ impl Node {
                 match self.relay_hop(relay, now.mono) {
                     Some(via) => {
                         let via_hi = via.hop(now.mono).expect("a hop");
-                        for msg in &stage0 {
+                        for msg in &firsts {
                             self.send_via(now, &via, via_hi, vpn, msg, out);
                         }
+                        hops.push(via);
                     }
                     None => self.queue_relay_connect(now, relay),
                 }
+            }
+        }
+        if let Some(tail) = &second {
+            for addr in &remote_addrs {
+                out.send_udp(*addr, tail);
+            }
+            for via in &hops {
+                let via_hi = via.hop(now.mono).expect("a hop");
+                self.send_via(now, via, via_hi, vpn, tail, out);
             }
         }
     }

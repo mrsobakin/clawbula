@@ -12,9 +12,11 @@ tell a session's packets apart: their index is masked (checked here: no
 first four bytes repeat). To classify them the checker unmasks the index as
 the receiver does, with the receivers' public keys (--keys; `openssl` does
 the AES): an index that repeats within one direction is a session's
-(session packets), a one-off of 400..1200 bytes is a handshake message 1, a
-one-off shorter datagram junk. Message 2 is the first packet of a new index
-that answers a message 1 within a second.
+(session packets), a one-off of 400..1100 bytes is a handshake message 1
+datagram (a head or a tail; checked to be 933..1100), a one-off shorter
+datagram junk. Message 2 is
+the first two packets (p1, p2) of a new index, answering the head and tail
+the other way just before.
 
 Prints one "PASS <desc>" or "FAIL <desc>" line per check and "info ..."
 lines; exits non-zero if anything failed.
@@ -28,7 +30,23 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 
-MSG1_MIN, MSG1_MAX = 400, 1200
+# One-offs of these lengths are taken for message 1 datagrams; anything
+# shorter than `HS_FLOOR` among them fails the length check below.
+MSG1_MIN, MSG1_MAX = 400, 1100
+# Heads, tails and certificate requests (`wire::HS_FLOOR`, `wire::HS_MAX`),
+# and the least a head and its tail add up to (`handshake::MSG1_PAIR_MIN`):
+# what keeps message 2 (`p1` + `p2`) from amplifying.
+HS_FLOOR, HS_MAX = 933, 1100
+HS_PAIR_MIN = 2033
+assert MSG1_MAX == HS_MAX
+# Junk datagrams are shorter than MSG1_MIN (`obfs::Junk::MAX_SIZE`).
+JUNK_MAX = MSG1_MIN - 1
+
+
+def expected_distinct(m, n):
+    """How many distinct values n draws uniform over m values take on
+    average."""
+    return m * (1 - (1 - 1 / m) ** n)
 
 failed = 0
 
@@ -183,23 +201,33 @@ def main():
     # anything else). A one-off of message 1 length is a message 1 (read as
     # an index, its first bytes never recur). Junk is a shorter one-off.
     prefix_count = Counter((s, d, ix) for (_, s, d, _), ix in zip(pkts, index))
-    session, msg1, short_oneoff = [], [], []
-    first_of_session = {}
+    session, msg1, short_oneoff, coalesced = [], [], [], []
+    of_session = defaultdict(list)
     for (t, s, d, p), ix in zip(pkts, index):
         c = prefix_count[(s, d, ix)]
         if c >= 3:
             session.append((t, s, d, p))
-            key = (s, d, ix)
-            if key not in first_of_session or t < first_of_session[key][0]:
-                first_of_session[key] = (t, p)
+            of_session[(s, d, ix)].append((t, p))
         elif c == 1 and MSG1_MIN <= len(p) <= MSG1_MAX:
             msg1.append((t, s, d, p))
+        elif c == 1 and MSG1_MAX < len(p) <= 2 * MSG1_MAX:
+            # A head and tail sent back to back to one address may leave as
+            # one GSO superpacket (the capture shows it before segmentation).
+            coalesced.append((t, s, d, p))
         elif c == 1 and len(p) < MSG1_MIN:
             short_oneoff.append((t, s, d, p))
-    # A message 2 is the first packet of a session and no longer than a
-    # single Noise message; a session whose first captured packet is a
-    # GSO/GRO superpacket (offloads on) is skipped.
-    msg2 = [(t, s, d, p) for (s, d, _), (t, p) in first_of_session.items() if len(p) <= MSG1_MAX]
+    # A message 2 is the first two packets of a session (p1 then p2), each
+    # no longer than a handshake datagram. Sent back to back to one address,
+    # p1 and p2 may leave as one GSO superpacket (p2 no longer than p1),
+    # whose boundary the capture does not show: kept whole (p2 None). A
+    # session starting with any other superpacket is skipped.
+    msg2 = []
+    for (s, d, _), ps in of_session.items():
+        ps.sort(key=lambda x: x[0])
+        if len(ps) >= 2 and all(len(p) <= MSG1_MAX for _, p in ps[:2]):
+            msg2.append((ps[0][0], s, d, ps[0][1], ps[1][1]))
+        elif ps and MSG1_MAX < len(ps[0][1]) <= 2 * MSG1_MAX:
+            msg2.append((ps[0][0], s, d, ps[0][1], None))
     # A lighthouse's answer to a certificate request (a one-off of message
     # 1 length too) follows the request within a round trip and is no
     # longer; it is no message 1.
@@ -210,16 +238,34 @@ def main():
         )
     replies = [m for m in msg1 if cert_reply(m)]
     msg1 = [m for m in msg1 if not cert_reply(m)]
+    # Junk sent back to back before a message 1 may leave as one GSO
+    # superpacket too: shorter than any handshake datagram, and the message
+    # 1 it precedes leaves to the same address at once. That is junk.
+    def junk_pair(m):
+        t, s, d, p = m
+        return len(p) < HS_FLOOR and len(p) <= 2 * JUNK_MAX and any(
+            s1 == s and d1 == d and 0 <= t1 - t < 0.01 and len(p1) >= HS_FLOOR for t1, s1, d1, p1 in msg1
+        )
+    junk_pairs = [m for m in msg1 if junk_pair(m)]
+    msg1 = [m for m in msg1 if not junk_pair(m)]
+    short_oneoff.extend(junk_pairs)
+    # The prober's replays of certificate requests get certificate replies
+    # (its requests are not captured), which coalesce as well: no message
+    # 1s, nor heads and tails.
+    replies += [m for m in msg1 if m[2] == a.prober]
+    msg1 = [m for m in msg1 if m[2] != a.prober]
+    coalesced = [m for m in coalesced if m[2] != a.prober]
     info(
         f"{len(session)} session packets, {len(msg1)} message 1s, "
-        f"{len(msg2)} sessions' first packets (message 2 candidates), "
+        f"{len(msg2)} sessions' first two packets (message 2 candidates), "
         f"{len(replies)} certificate replies, "
-        f"{len(short_oneoff)} short one-off datagrams (junk)"
+        f"{len(coalesced)} coalesced heads and tails, "
+        f"{len(short_oneoff)} short one-off datagrams (junk, {len(junk_pairs)} of them coalesced pairs)"
     )
 
     # ---- message 1 --------------------------------------------------------
-    # One round's message 1 goes to every address of the peer: the same
-    # bytes to several destinations. Every other message 1 is different.
+    # One round's head and tail go to every address of the peer: the same
+    # bytes to several destinations. Every other datagram is different.
     seen, uniq = set(), []
     for m in msg1:
         if m[3] not in seen:
@@ -234,8 +280,19 @@ def main():
     check(not bad, f"bytes 0..16 of message 1s look uniform (bits off: {bad[:4]})")
     lens = [len(p) for *_, p in msg1]
     check(
-        all(MSG1_MIN <= n <= MSG1_MAX for n in lens) and len(set(lens)) >= 0.6 * len(lens),
-        f"message 1 sizes vary ({len(set(lens))} distinct of {len(lens)}, {min(lens, default=0)}..{max(lens, default=0)})",
+        all(HS_FLOOR <= n <= HS_MAX for n in lens),
+        f"every message 1 datagram is {HS_FLOOR}..{HS_MAX} bytes ({min(lens, default=0)}..{max(lens, default=0)})",
+    )
+    # Heads, tails and certificate requests are drawn uniform over at most
+    # the HS_MAX - HS_FLOOR + 1 = 168 lengths (a head over fewer when its
+    # certificate is long, a tail over what its head leaves), so their
+    # distinct lengths saturate. Half the count expected of draws over all
+    # 168 leaves room for both without passing a constant length.
+    span = HS_MAX - HS_FLOOR + 1
+    spread = 0.5 * expected_distinct(span, len(lens))
+    check(
+        len(set(lens)) >= spread,
+        f"message 1 sizes vary ({len(set(lens))} distinct of {len(lens)}, at least {spread:.0f} expected)",
     )
     tops = Counter(p[31] >> 7 for *_, p in msg1)
     check(tops[0] > 0 and tops[1] > 0, f"top bit of the ephemeral key varies ({dict(tops)})")
@@ -248,23 +305,50 @@ def main():
     )
 
     # ---- message 2 -------------------------------------------------------
-    # Pair each session's first packet with the newest message 1 the other
-    # way just before it: message 2 is never longer than the message 1 it
-    # answers.
+    # Pair each session's first two packets (p1, p2) with the newest two
+    # message 1 datagrams the other way just before them (head, tail): p1
+    # is never longer than the head, p2 never longer than the tail. Where
+    # either side was coalesced, the totals are compared.
     pairs = []
-    for t2, s2, d2, p2 in msg2:
-        best = None
-        for t1, s1, d1, p1 in msg1:
-            if s1 == d2 and d1 == s2 and 0 <= t2 - t1 < 2.0 and (best is None or t1 > best[0]):
-                best = (t1, p1)
-        if best:
-            pairs.append((best[1], p2))
+    for t2, s2, d2, p1, p2 in msg2:
+        before = sorted(
+            (t1, m, whole)
+            for whole, ms in ((False, msg1), (True, coalesced))
+            for t1, s1, d1, m in ms
+            if s1 == d2 and d1 == s2 and 0 <= t2 - t1 < 2.0
+        )
+        if before and before[-1][2]:
+            pairs.append(((before[-1][1], None), (p1, p2)))
+        elif len(before) >= 2 and not before[-2][2]:
+            pairs.append(((before[-2][1], before[-1][1]), (p1, p2)))
     info(f"{len(pairs)} message 1 / message 2 pairs")
     # The direct ones (a relayed message 2 leaves from elsewhere): each
     # member's with its lighthouse (moves to a direct path take none).
     check(len(pairs) >= 3, "answered handshakes found")
-    check(all(len(p2) <= len(p1) for p1, p2 in pairs), "message 2 is never longer than its message 1")
-    points = sum(on_curve25519(p2[4:36]) for _, p2 in pairs)
+    def fits(h, t, p1, p2):
+        if t is None or p2 is None:
+            return len(p1) + len(p2 or b"") <= len(h) + len(t or b"")
+        return len(p1) <= len(h) and len(p2) <= len(t)
+
+    check(
+        all(fits(h, t, p1, p2) for (h, t), (p1, p2) in pairs),
+        "p1 is never longer than its head, p2 never longer than its tail (together, if coalesced)",
+    )
+    # Coalescing hides a superpacket's boundary, so only whole pairs check
+    # each datagram on its own; at least one must have been checked.
+    whole = sum(1 for (h, t), (p1, p2) in pairs if t is not None and p2 is not None)
+    check(whole >= 1, f"some pair checked datagram by datagram ({whole} of {len(pairs)} uncoalesced)")
+    sums = [len(h) + len(t or b"") for (h, t), _ in pairs]
+    check(
+        all(n >= HS_PAIR_MIN for n in sums),
+        f"every answered head and tail add up to at least {HS_PAIR_MIN} bytes (least {min(sums, default=0)})",
+    )
+    # A superpacket is a whole round (a tail never longer than its head).
+    check(
+        all(HS_PAIR_MIN <= len(p) <= 2 * HS_MAX for *_, p in coalesced),
+        f"every coalesced head and tail is {HS_PAIR_MIN}..{2 * HS_MAX} bytes",
+    )
+    points = sum(on_curve25519(p1[4:36]) for _, (p1, _) in pairs)
     check(
         about_half(points, len(pairs)),
         f"the ephemeral key of message 2 is not a curve point more often than chance ({points} of {len(pairs)})",

@@ -7,4 +7,4 @@ query Sb: G, Si: G, Ei: G, Er: G, r2: bitstring, c2: bitstring;
   event(InitDone(aA, aB, Si, Sb, Ei, Er, r2, c2)) ==>
     event(RespSent(aB, aA, Sb, Si, Ei, Er, r2, c2)).
 
-process FixedMemberWorld(false, false, true, false, false)
+process FixedMemberWorld0(false, false, true, false)

@@ -3,7 +3,8 @@
 # is captured with tcpdump across handshakes, data, keepalives, junk and
 # relaying, and lib/wirecheck.py checks the capture: message 1s share no
 # leading bytes and their first 16 bytes look uniform, their sizes vary,
-# message 2 is never longer than message 1, session packets have no fixed
+# message 2's p1 is never longer than the head and p2 never longer than the
+# tail, session packets have no fixed
 # bytes (their index is masked: the checker unmasks it with the nodes'
 # public keys to tell the packets apart), the two hops of a relayed packet share no 16-byte
 # run, and no certificate bytes are in the clear. A prober sends random datagrams to every node and replays what the
@@ -55,7 +56,10 @@ scenario_main() {
 	# The veths stand in for real NICs: advertise them (virtual links are
 	# left out by default), so the handshakes carry addresses to probe.
 	local ifs=$'[lighthouse.local_allow_list.interfaces]\n"eth[0-9]+" = true\n'
-	node_config lighthouse lighthouse=1
+	# The lighthouse and b send without UDP offloads, so b's handshake with
+	# the lighthouse is never coalesced and its datagrams are checked one by
+	# one; a and c keep them (coalesced junk, heads and tails).
+	node_config lighthouse lighthouse=1 offloads=0
 	# a: junk before every message 1, and three unreachable static hosts it
 	# keeps trying (many message 1s for the statistics).
 	node_config a port=0 hosts="$OVL_NET.1" static="$lh" \
@@ -64,7 +68,7 @@ scenario_main() {
 		extra=$'[obfuscation]\njunk_count = 2\njunk_size = [120, 300]\n'"$ifs"
 	# b drops inbound UDP (so a's UDP stream is one-way: b answers with
 	# keepalives only).
-	node_config b port=0 hosts="$OVL_NET.1" static="$lh" \
+	node_config b port=0 hosts="$OVL_NET.1" static="$lh" offloads=0 \
 		fw="icmp:any:host=any" fw="tcp:any:host=any" extra="$ifs"
 	node_config c port=0 hosts="$OVL_NET.1" static="$OVL_NET.1=$N2.1:$LH_PORT" extra="$ifs"
 

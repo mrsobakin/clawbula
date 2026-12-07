@@ -1080,6 +1080,14 @@ fn explore_scenario(s: Scenario, seed: u64) -> Outcome {
     }
     let mut v = std::mem::take(&mut run.log.violations);
     v.extend(conv.into_iter().map(|c| c.0));
+    for (idx, n) in run.sim.nodes.iter().enumerate() {
+        if let Err(e) = n.node.control.lock().hs.by_index.check() {
+            v.push(format!("node {idx} pending_indexes: {e}"));
+        }
+        if let Err(e) = n.node.orphan_tails.lock().check() {
+            v.push(format!("node {idx} orphan_tails: {e}"));
+        }
+    }
     let nodes = run.nodes();
     crate::random::seed(None);
     wiretap::journal(false);

@@ -11,8 +11,14 @@ use crate::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Sent {
+    /// Message 1's head.
     Msg1,
+    /// Message 1's tail.
+    Msg1Tail,
+    /// Message 2's `p1`.
     Msg2,
+    /// Message 2's `p2`.
+    Msg2Tail,
     CertRequest,
     CertReply,
     Junk,
@@ -39,7 +45,14 @@ pub fn kind(bytes: &[u8]) -> Option<Sent> {
 pub fn is_handshake(bytes: &[u8]) -> bool {
     matches!(
         kind(bytes),
-        Some(Sent::Msg1 | Sent::Msg2 | Sent::CertRequest | Sent::CertReply)
+        Some(
+            Sent::Msg1
+                | Sent::Msg1Tail
+                | Sent::Msg2
+                | Sent::Msg2Tail
+                | Sent::CertRequest
+                | Sent::CertReply
+        )
     )
 }
 

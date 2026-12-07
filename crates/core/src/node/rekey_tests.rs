@@ -55,7 +55,15 @@ fn stat(sim: &Sim, i: usize, f: impl Fn(&super::Stats) -> &std::sync::atomic::At
     f(&sim.node(i).stats).load(Ordering::Relaxed)
 }
 
-use crate::wiretap::{is_handshake, is_message_1};
+use crate::wiretap::{Sent, is_handshake, is_message_1};
+
+/// A head or tail of message 1.
+fn is_message_1_part(data: &[u8]) -> bool {
+    matches!(
+        crate::wiretap::kind(data),
+        Some(Sent::Msg1 | Sent::Msg1Tail)
+    )
+}
 
 fn traffic(
     sim: &mut Sim,
@@ -528,7 +536,7 @@ fn message_2_for_a_cancelled_round_is_ignored() {
     let h = held.clone();
     let b_addr = sim.nodes[b].addr;
     sim.drop_fn = Some(Box::new(move |d| {
-        if d.dst == b_addr && is_message_1(&d.data) {
+        if d.dst == b_addr && is_message_1_part(&d.data) {
             h.borrow_mut().push(d.clone());
             return true;
         }
@@ -536,7 +544,8 @@ fn message_2_for_a_cancelled_round_is_ignored() {
     }));
     let p = udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"cached");
     sim.send_tun(a, &p);
-    while held.borrow().len() < 3 {
+    // Three rounds, each a head and a tail.
+    while held.borrow().len() < 6 {
         sim.advance(ms(10), ms(10));
     }
     let newest = sim
@@ -548,13 +557,11 @@ fn message_2_for_a_cancelled_round_is_ignored() {
         })
         .unwrap();
     sim.drop_fn = None;
-    let first = held.borrow()[0].clone();
-    sim.queue.push_back(first);
+    sim.queue.extend(held.borrow()[..2].iter().cloned());
     sim.run();
     assert!(!sim.tunnel(a, b), "round 1 was cancelled");
     assert_eq!(sim.node(b).tunnels_by_index().len(), 1);
-    let third = held.borrow()[2].clone();
-    sim.queue.push_back(third);
+    sim.queue.extend(held.borrow()[4..6].iter().cloned());
     sim.run();
     assert!(sim.tunnel(a, b));
     assert_eq!(primary(&sim, a, b).local_index, newest);
@@ -571,7 +578,7 @@ fn record_message_1s(sim: &mut Sim, b: usize) -> Rc<RefCell<Vec<Datagram>>> {
     let s = seen.clone();
     let b_addr = sim.nodes[b].addr;
     sim.drop_fn = Some(Box::new(move |d| {
-        if d.dst == b_addr && is_message_1(&d.data) {
+        if d.dst == b_addr && is_message_1_part(&d.data) {
             s.borrow_mut().push(d.clone());
         }
         false
@@ -586,12 +593,32 @@ fn inject(sim: &mut Sim, i: usize, d: &Datagram, now: Now) -> Vec<(SocketAddr, V
     std::mem::take(&mut n.out.udp)
 }
 
+/// Injects every datagram of `ds` from `src` (or each one's own source),
+/// collecting what `i` sends.
+fn inject_all(
+    sim: &mut Sim,
+    i: usize,
+    ds: &[Datagram],
+    src: Option<SocketAddr>,
+    now: Now,
+) -> Vec<(SocketAddr, Vec<u8>)> {
+    let mut sent = Vec::new();
+    for d in ds {
+        let d = Datagram {
+            src: src.unwrap_or(d.src),
+            ..d.clone()
+        };
+        sent.extend(inject(sim, i, &d, now));
+    }
+    sent
+}
+
 #[test]
 fn replayed_message_1_gets_no_response() {
     let (mut sim, a, b) = pair("");
     let seen = record_message_1s(&mut sim, b);
     assert!(sim.ping_pong(a, b, 1, 2));
-    let m1 = seen.borrow()[0].clone();
+    let m1 = seen.borrow()[..2].to_vec();
     let sessions = sim.node(b).tunnels_by_index().len();
     let key: [u8; 32] = primary(&sim, b, a)
         .cs
@@ -605,8 +632,7 @@ fn replayed_message_1_gets_no_response() {
     sim.advance(secs(1), ms(500));
     let now = sim.now;
     for src in [sim.nodes[a].addr, "203.0.113.66:31337".parse().unwrap()] {
-        let d = Datagram { src, ..m1.clone() };
-        let sent = inject(&mut sim, b, &d, now);
+        let sent = inject_all(&mut sim, b, &m1, Some(src), now);
         assert!(sent.is_empty(), "replay answered");
     }
     assert_eq!(stat(&sim, b, |s| &s.handshakes_replayed), 2);
@@ -643,7 +669,7 @@ fn copies_of_message_1_get_the_same_message_2() {
     let h = held.clone();
     let b_addr = sim.nodes[b].addr;
     sim.drop_fn = Some(Box::new(move |d| {
-        if d.dst == b_addr && is_message_1(&d.data) {
+        if d.dst == b_addr && is_message_1_part(&d.data) {
             h.borrow_mut().push(d.clone());
             return true;
         }
@@ -651,20 +677,18 @@ fn copies_of_message_1_get_the_same_message_2() {
     }));
     sim.send_tun(a, &udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"x"));
     sim.drop_fn = None;
-    let m1 = held.borrow()[0].clone();
+    let m1 = held.borrow()[..2].to_vec();
     let now = sim.now;
-    let first = inject(&mut sim, b, &m1, now);
+    let first = inject_all(&mut sim, b, &m1, None, now);
     let other: SocketAddr = "203.0.113.7:4242".parse().unwrap();
-    let copy = Datagram {
-        src: other,
-        ..m1.clone()
-    };
-    let second = inject(&mut sim, b, &copy, now);
-    assert_eq!(first.len(), 1, "one message 2");
-    assert_eq!(second.len(), 1, "the copy answered");
-    assert_eq!(first[0].0, sim.nodes[a].addr);
-    assert_eq!(second[0], (other, first[0].1.clone()), "the same bytes");
-    assert_eq!(stat(&sim, b, |s| &s.handshakes_resent), 1);
+    let second = inject_all(&mut sim, b, &m1, Some(other), now);
+    assert_eq!(first.len(), 2, "one message 2: p1 and p2");
+    assert_eq!(second.len(), 2, "the copies answered");
+    assert!(first.iter().all(|(to, _)| *to == sim.nodes[a].addr));
+    for (f, s) in first.iter().zip(&second) {
+        assert_eq!(*s, (other, f.1.clone()), "the same bytes");
+    }
+    assert_eq!(stat(&sim, b, |s| &s.handshakes_resent), 2);
     assert_eq!(stat(&sim, b, |s| &s.handshakes_replayed), 0);
     assert_eq!(sim.node(b).tunnels_by_index().len(), 1);
     let src = sim.nodes[b].addr;
@@ -675,7 +699,7 @@ fn copies_of_message_1_get_the_same_message_2() {
     assert!(sim.tunnel(a, b));
     assert!(sim.ping_pong(a, b, 3, 4));
     let now = sim.now;
-    assert!(inject(&mut sim, b, &m1, now).is_empty());
+    assert!(inject_all(&mut sim, b, &m1, None, now).is_empty());
     assert_eq!(stat(&sim, b, |s| &s.handshakes_replayed), 1);
 }
 
@@ -684,14 +708,14 @@ fn replay_after_responder_restart() {
     let (mut sim, a, b) = pair("");
     let seen = record_message_1s(&mut sim, b);
     assert!(sim.ping_pong(a, b, 1, 2));
-    let m1 = seen.borrow()[0].clone();
+    let m1 = seen.borrow()[..2].to_vec();
     sim.drop_fn = None;
 
     sim.advance(secs(10), secs(1));
     sim.restart(b);
     let now = sim.now;
-    let sent = inject(&mut sim, b, &m1, now);
-    assert_eq!(sent.len(), 1, "fresh enough: answered");
+    let sent = inject_all(&mut sim, b, &m1, None, now);
+    assert_eq!(sent.len(), 2, "fresh enough: answered");
     assert!(sim.node(b).hostmap.by_vpn_addr(sim.nodes[a].vpn).is_none());
     let hb = sim.node(b).hostmap.read().host_list(sim.nodes[a].vpn)[0].clone();
     assert!(!hb.rx_seen() && !hb.usable());
@@ -714,7 +738,7 @@ fn replay_after_responder_restart() {
     sim.advance(MAX_CLOCK_SKEW, secs(5));
     sim.restart(b);
     let now = sim.now;
-    let sent = inject(&mut sim, b, &m1, now);
+    let sent = inject_all(&mut sim, b, &m1, None, now);
     assert!(sent.is_empty());
     assert_eq!(stat(&sim, b, |s| &s.handshakes_stale), 1);
     assert!(sim.node(b).tunnels_by_index().is_empty());
@@ -738,17 +762,17 @@ fn clock_skew_is_rejected() {
         let h = held.clone();
         let b_addr = sim.nodes[b].addr;
         sim.drop_fn = Some(Box::new(move |d| {
-            if d.dst == b_addr && is_message_1(&d.data) {
+            if d.dst == b_addr && is_message_1_part(&d.data) {
                 h.borrow_mut().push(d.clone());
                 return true;
             }
             false
         }));
         sim.send_tun(a, &udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"x"));
-        let m1 = held.borrow()[0].clone();
+        let m1 = held.borrow()[..2].to_vec();
         let mut now = sim.now;
         now.unix_nanos = (now.unix_nanos as i64 + ahead * 1_000_000_000) as u64;
-        let sent = inject(&mut sim, b, &m1, now);
+        let sent = inject_all(&mut sim, b, &m1, None, now);
         assert_eq!(!sent.is_empty(), accepted, "{ahead}s");
         assert_eq!(stat(&sim, b, |s| &s.handshakes_stale), u64::from(!accepted));
     }
@@ -778,7 +802,7 @@ fn forged_message_1_is_refused_and_changes_nothing() {
             keys,
             ..(*a_cred).clone()
         };
-        let (_, pkt) = Initiator::new(
+        let (_, head, tail) = Initiator::new(
             &forged,
             forged.psks.primary(),
             &b_key,
@@ -789,14 +813,16 @@ fn forged_message_1_is_refused_and_changes_nothing() {
         )
         .unwrap();
         for src in [attacker, sim.nodes[a].addr] {
-            let now = sim.now;
-            let d = Datagram {
-                src,
-                dst: sim.nodes[b].addr,
-                data: pkt.clone(),
-            };
-            let sent = inject(&mut sim, b, &d, now);
-            assert!(sent.is_empty(), "forged message 1 answered");
+            for pkt in [&head, &tail] {
+                let now = sim.now;
+                let d = Datagram {
+                    src,
+                    dst: sim.nodes[b].addr,
+                    data: pkt.clone(),
+                };
+                let sent = inject(&mut sim, b, &d, now);
+                assert!(sent.is_empty(), "forged message 1 answered");
+            }
         }
     }
     assert_eq!(sim.node(b).tunnels_by_index().len(), sessions);
@@ -908,4 +934,691 @@ fn backward_clock_jump_recovers_without_wedging_hs_time() {
     // cleanly and the next handshake completes.
     sim.advance(secs(7), ms(100));
     assert!(sim.ping_pong(a, b, 5, 6));
+}
+
+/// Holds `a`'s first message 1 (head and tail) to `b`, then lets traffic
+/// flow again.
+fn held_message_1(sim: &mut Sim, a: usize, b: usize) -> Vec<Datagram> {
+    let held: Rc<RefCell<Vec<Datagram>>> = Rc::default();
+    let h = held.clone();
+    let b_addr = sim.nodes[b].addr;
+    sim.drop_fn = Some(Box::new(move |d| {
+        if d.dst == b_addr && is_message_1_part(&d.data) {
+            h.borrow_mut().push(d.clone());
+            return true;
+        }
+        false
+    }));
+    sim.send_tun(a, &udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"x"));
+    sim.drop_fn = None;
+    let m1 = held.borrow()[..2].to_vec();
+    assert!(is_message_1(&m1[0].data));
+    m1
+}
+
+fn registry_ok(sim: &Sim, i: usize) -> (usize, usize, usize) {
+    sim.node(i).with_control(|c| {
+        c.hs.by_index.check().unwrap();
+        c.hs.by_index.halves()
+    })
+}
+
+#[test]
+fn only_exact_tail_copies_get_p2_again() {
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let now = sim.now;
+    let first = inject_all(&mut sim, b, &m1, None, now);
+    assert_eq!(first.len(), 2);
+    assert_eq!(registry_ok(&sim, b), (0, 1, 0), "one answered message 1");
+    let p2 = &first[1].1;
+    let tail = &m1[1];
+    // Not the tail: truncated, extended, or altered (same length, another
+    // SHA-256). None amplifies or changes anything.
+    let mut probes = vec![tail.data[..tail.data.len() - 1].to_vec()];
+    let mut v = tail.data.clone();
+    v.push(0);
+    probes.push(v);
+    for pos in [4, 100, tail.data.len() - 1] {
+        let mut v = tail.data.clone();
+        v[pos] ^= 1;
+        probes.push(v);
+    }
+    for data in probes {
+        let d = Datagram {
+            data,
+            ..tail.clone()
+        };
+        assert!(inject(&mut sim, b, &d, now).is_empty());
+    }
+    assert_eq!(stat(&sim, b, |s| &s.handshakes_resent), 0);
+    // An exact copy gets the same `p2`, at most `MAX_RESENDS` times in all.
+    let other: SocketAddr = "203.0.113.9:4242".parse().unwrap();
+    let mut resent = Vec::new();
+    for _ in 0..20 {
+        resent.extend(inject_all(&mut sim, b, &m1[1..], Some(other), now));
+    }
+    let cap = usize::from(super::session::Reply::MAX_RESENDS);
+    assert_eq!(resent.len(), cap);
+    assert!(resent.iter().all(|r| *r == (other, p2.clone())));
+    assert_eq!(stat(&sim, b, |s| &s.handshakes_resent), cap as u64);
+    assert_eq!(sim.node(b).tunnels_by_index().len(), 1);
+    // The initiator completes; confirmation deregisters the tail id.
+    let src = sim.nodes[b].addr;
+    for (dst, data) in first {
+        sim.queue.push_back(Datagram { src, dst, data });
+    }
+    sim.run();
+    assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 3, 4));
+    assert_eq!(registry_ok(&sim, b), (0, 0, 0));
+    let now = sim.now;
+    assert!(inject(&mut sim, b, tail, now).is_empty());
+}
+
+#[test]
+fn a_head_waits_for_its_tail_only_so_long() {
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let now = sim.now;
+    // A head alone gets nothing and changes no replay state.
+    let key = *sim.node(a).pki.load().credential.keys.public();
+    assert!(inject(&mut sim, b, &m1[0], now).is_empty());
+    assert_eq!(registry_ok(&sim, b), (1, 0, 0));
+    assert_eq!(sim.node(b).with_control(|c| c.hs.replay.last(&key)), None);
+    // Copies of it along other paths are recorded, not answered.
+    for port in [1, 2, 3, 4, 5] {
+        let src = SocketAddr::new(ip("203.0.113.9"), port);
+        let d = Datagram {
+            src,
+            ..m1[0].clone()
+        };
+        assert!(inject(&mut sim, b, &d, now).is_empty());
+    }
+    assert_eq!(registry_ok(&sim, b), (1, 0, 0));
+    // A tail after the head expired gets nothing.
+    sim.drop_fn = Some(Box::new(|_| true));
+    sim.advance(super::handshake_mgr::HALF_TTL + ms(100), ms(100));
+    sim.drop_fn = None;
+    assert_eq!(registry_ok(&sim, b), (0, 0, 0));
+    let now = sim.now;
+    assert!(inject(&mut sim, b, &m1[1], now).is_empty());
+    assert!(sim.node(b).tunnels_by_index().is_empty());
+    assert_eq!(sim.node(b).with_control(|c| c.hs.replay.last(&key)), None);
+}
+
+#[test]
+fn head_copies_get_p1_on_every_path() {
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let now = sim.now;
+    let paths: Vec<SocketAddr> = (1..=6)
+        .map(|p| SocketAddr::new(ip("203.0.113.9"), p))
+        .collect();
+    assert!(inject(&mut sim, b, &m1[0], now).is_empty());
+    for &src in &paths {
+        let d = Datagram {
+            src,
+            ..m1[0].clone()
+        };
+        assert!(inject(&mut sim, b, &d, now).is_empty());
+    }
+    let sent = inject(&mut sim, b, &m1[1], now);
+    // `p1` on the first head's path and three more (four in all), `p2` on
+    // the tail's.
+    let a_addr = sim.nodes[a].addr;
+    let mut want: Vec<SocketAddr> = vec![a_addr];
+    want.extend(&paths[..super::halves::MAX_HEAD_VIAS - 1]);
+    want.push(a_addr);
+    assert_eq!(sent.iter().map(|s| s.0).collect::<Vec<_>>(), want);
+    assert!(
+        sent[..4].windows(2).all(|w| w[0].1 == w[1].1),
+        "the same p1"
+    );
+    assert_ne!(sent[0].1, sent[4].1);
+}
+
+#[test]
+fn halves_of_two_replies_recover() {
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let now = sim.now;
+    let first = inject_all(&mut sim, b, &m1, None, now);
+    sim.restart(b);
+    let now = sim.now;
+    let second = inject_all(&mut sim, b, &m1, None, now);
+    assert_eq!((first.len(), second.len()), (2, 2));
+    assert_ne!(first[1].1, second[1].1);
+    let src = sim.nodes[b].addr;
+    let deliver = |sim: &mut Sim, data: &[u8]| {
+        let d = Datagram {
+            src,
+            dst: sim.nodes[a].addr,
+            data: data.to_vec(),
+        };
+        let now = sim.now;
+        inject(sim, a, &d, now)
+    };
+    // The old reply's `p1`, then the new reply's `p2`: they do not open
+    // together, so the newer half waits for its partner.
+    deliver(&mut sim, &first[0].1);
+    deliver(&mut sim, &second[1].1);
+    assert!(!sim.tunnel(a, b));
+    let rejected = stat(&sim, a, |s| &s.handshakes_msg2_rejected);
+    assert_eq!(rejected, 1);
+    deliver(&mut sim, &second[0].1);
+    sim.run();
+    assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 3, 4));
+    assert_eq!(
+        primary(&sim, a, b).remote_index,
+        primary(&sim, b, a).local_index
+    );
+}
+
+#[test]
+fn a_tail_that_overtakes_its_head_is_answered() {
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let now = sim.now;
+    assert!(inject(&mut sim, b, &m1[1], now).is_empty(), "a tail alone");
+    assert_eq!(sim.node(b).orphan_tails.lock().len(), 1);
+    let sent = inject(&mut sim, b, &m1[0], now);
+    assert_eq!(sent.len(), 2, "p1 and p2 once the head comes");
+    assert_eq!(sim.node(b).orphan_tails.lock().len(), 0);
+    assert_eq!(registry_ok(&sim, b), (0, 1, 0));
+    let src = sim.nodes[b].addr;
+    for (dst, data) in sent {
+        sim.queue.push_back(Datagram { src, dst, data });
+    }
+    sim.run();
+    assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 3, 4));
+    // Held no longer than a head waits.
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let now = sim.now;
+    assert!(inject(&mut sim, b, &m1[1], now).is_empty());
+    sim.drop_fn = Some(Box::new(|_| true));
+    sim.advance(super::handshake_mgr::HALF_TTL + ms(100), ms(100));
+    sim.drop_fn = None;
+    let now = sim.now;
+    assert!(inject(&mut sim, b, &m1[0], now).is_empty());
+}
+
+/// `a`'s message 1 rounds to `b` (head, tail), held from `b` until `n`
+/// rounds went out.
+fn held_rounds(sim: &mut Sim, a: usize, b: usize, n: usize) -> Vec<Vec<Datagram>> {
+    let held: Rc<RefCell<Vec<Datagram>>> = Rc::default();
+    let h = held.clone();
+    let b_addr = sim.nodes[b].addr;
+    sim.drop_fn = Some(Box::new(move |d| {
+        if d.dst == b_addr && is_message_1_part(&d.data) {
+            h.borrow_mut().push(d.clone());
+            return true;
+        }
+        false
+    }));
+    sim.send_tun(a, &udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"x"));
+    for _ in 0..200 {
+        if held.borrow().len() >= 2 * n {
+            break;
+        }
+        sim.advance(ms(100), ms(100));
+    }
+    sim.drop_fn = None;
+    let rounds: Vec<Vec<Datagram>> = held.borrow()[..2 * n]
+        .chunks(2)
+        .map(|c| c.to_vec())
+        .collect();
+    assert!(
+        rounds
+            .iter()
+            .all(|r| is_message_1(&r[0].data) && !is_message_1(&r[1].data))
+    );
+    rounds
+}
+
+/// `a`'s next message 1 to `b` (a rekey of their tunnel), held from `b`.
+fn held_rekey(sim: &mut Sim, a: usize, b: usize) -> Vec<Datagram> {
+    let held: Rc<RefCell<Vec<Datagram>>> = Rc::default();
+    let h = held.clone();
+    let b_addr = sim.nodes[b].addr;
+    sim.drop_fn = Some(Box::new(move |d| {
+        if d.dst == b_addr && is_message_1_part(&d.data) {
+            h.borrow_mut().push(d.clone());
+            return true;
+        }
+        false
+    }));
+    let hi = primary(sim, a, b);
+    assert!(hi.cs.initiator);
+    sim.with_node(a, |n, now, _| n.request_rekey(now, &hi));
+    for _ in 0..50 {
+        if held.borrow().len() >= 2 {
+            break;
+        }
+        sim.advance(ms(100), ms(100));
+    }
+    sim.drop_fn = None;
+    let m1 = held.borrow()[..2].to_vec();
+    assert!(is_message_1(&m1[0].data) && !is_message_1(&m1[1].data));
+    m1
+}
+
+/// A datagram like `d` with other bytes.
+fn with_data(d: &Datagram, data: Vec<u8>) -> Datagram {
+    Datagram { data, ..d.clone() }
+}
+
+#[test]
+fn an_invalid_ml_kem_key_is_refused_at_the_node() {
+    use crate::handshake::{Fixed, Initiator, Pad};
+    let (mut sim, a, b) = pair("");
+    let a_cred = sim.node(a).pki.load().credential.clone();
+    let b_key = *sim.node(b).pki.load().credential.keys.public();
+    let a_key = *a_cred.keys.public();
+    let fixed = Fixed {
+        bad_ek: true,
+        ..Default::default()
+    };
+    let hello = (
+        sim.now.unix_nanos,
+        crate::node::path::RolePreference::Either,
+    );
+    let (_, head, tail) = Initiator::new_with(
+        &a_cred,
+        a_cred.psks.primary(),
+        &b_key,
+        0x77,
+        hello,
+        &[],
+        Pad::Random,
+        fixed,
+    )
+    .unwrap();
+    let src = sim.nodes[a].addr;
+    let dst = sim.nodes[b].addr;
+    let now = sim.now;
+    for data in [head, tail.clone()] {
+        assert!(inject(&mut sim, b, &Datagram { src, dst, data }, now).is_empty());
+    }
+    assert_eq!(stat(&sim, b, |s| &s.handshakes_bad_kem_key), 1);
+    assert!(sim.node(b).tunnels_by_index().is_empty());
+    assert_eq!(sim.node(b).with_control(|c| c.hs.replay.last(&a_key)), None);
+    // The head is taken; its tail id is absorbed, so copies change nothing.
+    assert_eq!(registry_ok(&sim, b), (0, 0, 1));
+    assert!(
+        inject(
+            &mut sim,
+            b,
+            &Datagram {
+                src,
+                dst,
+                data: tail
+            },
+            now
+        )
+        .is_empty()
+    );
+    assert_eq!(stat(&sim, b, |s| &s.handshakes_bad_kem_key), 1);
+    // An honest round still gets through.
+    assert!(sim.ping_pong(a, b, 1, 2));
+}
+
+#[test]
+fn failed_tails_drop_their_head() {
+    for forged in [
+        super::halves::MAX_TAIL_FAILS - 1,
+        super::halves::MAX_TAIL_FAILS,
+    ] {
+        let (mut sim, a, b) = pair("");
+        let m1 = held_message_1(&mut sim, a, b);
+        let now = sim.now;
+        assert!(inject(&mut sim, b, &m1[0], now).is_empty());
+        for i in 0..forged {
+            let mut t = m1[1].data.clone();
+            t[100 + usize::from(i)] ^= 1;
+            assert!(inject(&mut sim, b, &with_data(&m1[1], t), now).is_empty());
+        }
+        let left = forged < super::halves::MAX_TAIL_FAILS;
+        assert_eq!(registry_ok(&sim, b), (usize::from(left), 0, 0), "{forged}");
+        assert_eq!(sim.node(b).orphan_tails.lock().len(), 0, "never held");
+        let sent = inject(&mut sim, b, &m1[1], now);
+        assert_eq!(sent.len(), if left { 2 } else { 0 }, "{forged}");
+    }
+}
+
+#[test]
+fn a_newer_round_absorbs_the_older_heads_tail() {
+    let (mut sim, a, b) = pair("");
+    let rounds = held_rounds(&mut sim, a, b, 2);
+    let now = sim.now;
+    let rejected = stat(&sim, b, |s| &s.handshakes_psk_rejected);
+    assert!(inject(&mut sim, b, &rounds[0][0], now).is_empty());
+    assert!(inject(&mut sim, b, &rounds[1][0], now).is_empty());
+    assert_eq!(registry_ok(&sim, b), (1, 0, 1));
+    // The older head again is no copy of anything waiting: refused as older.
+    assert!(inject(&mut sim, b, &rounds[0][0], now).is_empty());
+    assert_eq!(registry_ok(&sim, b), (1, 0, 1));
+    // Its tail is absorbed: not answered, not held, not a PSK miss.
+    assert!(inject(&mut sim, b, &rounds[0][1], now).is_empty());
+    assert_eq!(sim.node(b).orphan_tails.lock().len(), 0);
+    assert_eq!(stat(&sim, b, |s| &s.handshakes_psk_rejected), rejected);
+    assert_eq!(inject(&mut sim, b, &rounds[1][1], now).len(), 2);
+    assert_eq!(registry_ok(&sim, b), (0, 1, 1));
+}
+
+/// `head` re-signed (valid `mac1`, same `e`) after `edit`.
+fn forge_head(sim: &Sim, a: usize, b: usize, head: &[u8], edit: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
+    let cred = sim.node(a).pki.load().credential.clone();
+    let b_key = *sim.node(b).pki.load().credential.keys.public();
+    let mac = crate::crypto::noise::MAC_LEN;
+    let mut body = head[..head.len() - mac].to_vec();
+    edit(&mut body);
+    let m = cred.psks.primary().keys().mac1(&b_key, &body);
+    body.extend_from_slice(&m);
+    let e = crate::handshake::head_ephemeral(&cred_of(sim, b), head);
+    assert!(e.is_some() && crate::handshake::head_ephemeral(&cred_of(sim, b), &body) == e);
+    body
+}
+
+fn cred_of(sim: &Sim, i: usize) -> crate::handshake::Credential {
+    (*sim.node(i).pki.load().credential).clone()
+}
+
+#[test]
+fn only_exact_head_copies_get_p1() {
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let head = &m1[0];
+    let len = head.data.len();
+    let floor = crate::wire::HS_FLOOR;
+    let forged: Vec<Vec<u8>> = vec![
+        // Same length, another SHA-256.
+        forge_head(&sim, a, b, &head.data, |body| body[200] ^= 1),
+        // One byte shorter or longer, still of message 1 length.
+        forge_head(&sim, a, b, &head.data, |body| {
+            if len > floor {
+                body.pop();
+            } else {
+                body.push(0);
+            }
+        }),
+    ];
+    let liar: SocketAddr = "203.0.113.66:1".parse().unwrap();
+    let copier: SocketAddr = "203.0.113.67:1".parse().unwrap();
+    let now = sim.now;
+    // While the head waits: only the exact copy's path is recorded.
+    assert!(inject(&mut sim, b, head, now).is_empty());
+    for f in &forged {
+        let d = Datagram {
+            src: liar,
+            ..with_data(head, f.clone())
+        };
+        assert!(inject(&mut sim, b, &d, now).is_empty());
+    }
+    let copy = Datagram {
+        src: copier,
+        ..head.clone()
+    };
+    assert!(inject(&mut sim, b, &copy, now).is_empty());
+    let sent = inject(&mut sim, b, &m1[1], now);
+    let a_addr = sim.nodes[a].addr;
+    let to: Vec<SocketAddr> = sent.iter().map(|s| s.0).collect();
+    assert_eq!(to, vec![a_addr, copier, a_addr], "p1, p1, p2");
+    // Once answered: a forgery gets nothing, an exact copy the cached `p1`.
+    for f in &forged {
+        let d = Datagram {
+            src: liar,
+            ..with_data(head, f.clone())
+        };
+        assert!(inject(&mut sim, b, &d, now).is_empty());
+    }
+    assert_eq!(stat(&sim, b, |s| &s.handshakes_resent), 0);
+    let again = inject(&mut sim, b, &copy, now);
+    assert_eq!(again, vec![(copier, sent[0].1.clone())]);
+    assert_eq!(stat(&sim, b, |s| &s.handshakes_resent), 1);
+    assert_eq!(registry_ok(&sim, b), (0, 1, 0));
+}
+
+#[test]
+fn an_answered_tail_id_goes_with_its_waiting_session() {
+    // Expiry: the initiator never hears back.
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let now = sim.now;
+    assert_eq!(inject_all(&mut sim, b, &m1, None, now).len(), 2);
+    assert_eq!(registry_ok(&sim, b), (0, 1, 0));
+    let b_addr = sim.nodes[b].addr;
+    let a_addr = sim.nodes[a].addr;
+    sim.drop_fn = Some(Box::new(move |d| d.dst == b_addr || d.dst == a_addr));
+    sim.advance(REJECT_AFTER_TIME - secs(5), secs(1));
+    assert_eq!(registry_ok(&sim, b), (0, 1, 0), "still waiting");
+    sim.advance(secs(10), secs(1));
+    sim.drop_fn = None;
+    assert!(sim.node(b).tunnels_by_index().is_empty(), "expired");
+    assert_eq!(registry_ok(&sim, b), (0, 0, 0));
+    let now = sim.now;
+    assert!(inject(&mut sim, b, &m1[1], now).is_empty());
+
+    // Eviction: a newer message 1 answered replaces the waiting session.
+    let (mut sim, a, b) = pair("");
+    let rounds = held_rounds(&mut sim, a, b, 2);
+    let now = sim.now;
+    assert_eq!(inject_all(&mut sim, b, &rounds[0], None, now).len(), 2);
+    assert_eq!(inject_all(&mut sim, b, &rounds[1], None, now).len(), 2);
+    assert_eq!(registry_ok(&sim, b), (0, 1, 0), "only the newer reply");
+    let old_id = crate::wire::index(&rounds[0][1].data).unwrap();
+    let new_id = crate::wire::index(&rounds[1][1].data).unwrap();
+    let reg = sim.node(b).pending_indexes.clone();
+    assert!(reg.read().get(&old_id).is_none());
+    assert!(matches!(
+        reg.read().get(&new_id),
+        Some(super::halves::PendingKind::Reply(_))
+    ));
+    assert!(inject(&mut sim, b, &rounds[0][1], now).is_empty());
+
+    // Crossing: both open at once; whichever reply loses goes too.
+    let (mut sim, a, b) = pair("");
+    let pa = udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"a");
+    let pb = udp_packet(ip("10.0.0.2"), ip("10.0.0.1"), 2, 1, b"b");
+    let mut held = hold_tun(&mut sim, a, &pa);
+    held.extend(hold_tun(&mut sim, b, &pb));
+    sim.queue.extend(held);
+    sim.run();
+    assert!(sim.ping_pong(a, b, 5, 6));
+    assert_eq!(
+        stat(&sim, a, |s| &s.handshakes_crossed) + stat(&sim, b, |s| &s.handshakes_crossed),
+        1
+    );
+    sim.advance(super::handshake_mgr::HALF_TTL + ms(100), ms(100));
+    assert_eq!(registry_ok(&sim, a), (0, 0, 0));
+    assert_eq!(registry_ok(&sim, b), (0, 0, 0));
+}
+
+/// Holds `bytes` in `i`'s orphan buffer as if it came along `via`.
+fn hold_orphan(sim: &Sim, i: usize, bytes: &[u8], via: super::halves::OrphanVia) {
+    let now = sim.now.mono;
+    sim.node(i)
+        .orphan_tails
+        .lock()
+        .hold(bytes, via, now)
+        .unwrap();
+}
+
+#[test]
+fn orphans_on_refused_paths_never_open() {
+    use super::halves::OrphanVia;
+    let denied: SocketAddr = "198.51.100.7:4242".parse().unwrap();
+    let (mut sim, a, b) = pair("[lighthouse.remote_allow_list]\n\"198.51.100.7/32\" = false\n");
+    assert!(sim.ping_pong(a, b, 1, 2));
+    let hop = primary(&sim, b, a);
+    // A fresh round under the live tunnel.
+    let m1 = held_rekey(&mut sim, a, b);
+    let gone = OrphanVia::Relayed {
+        addr: denied,
+        hop: 0xdead,
+        hop_vpn: ip("10.0.0.1"),
+        stamp: ip("10.0.0.1"),
+        own: true,
+    };
+    let unaccepted = OrphanVia::Relayed {
+        addr: sim.nodes[a].addr,
+        hop: hop.local_index,
+        hop_vpn: hop.vpn_addrs[0],
+        stamp: ip("10.0.0.1"),
+        own: false,
+    };
+    for via in [OrphanVia::Direct(denied), gone, unaccepted] {
+        hold_orphan(&sim, b, &m1[1].data, via);
+    }
+    let now = sim.now;
+    let sent = inject(&mut sim, b, &m1[0], now);
+    assert!(sent.is_empty(), "no refused path opens the tail: {sent:?}");
+    assert_eq!(sim.node(b).orphan_tails.lock().len(), 0, "all taken");
+    assert_eq!(registry_ok(&sim, b).0, 1, "the head still waits");
+    // The real tail on an allowed path still opens it.
+    assert_eq!(inject(&mut sim, b, &m1[1], now).len(), 2);
+}
+
+#[test]
+fn a_forged_orphan_does_not_shadow_the_real_tail() {
+    use super::halves::OrphanVia;
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let spoofed: Vec<SocketAddr> = (1..=3)
+        .map(|i| SocketAddr::new(ip(&format!("203.0.113.{i}")), 7))
+        .collect();
+    // Forgeries under the real tail id from other sources: enough before
+    // the real tail to exhaust the head's failed tail budget were they
+    // counted, and two more after it.
+    let before = usize::from(super::halves::MAX_TAIL_FAILS);
+    let forged: Vec<Vec<u8>> = (0..before + 2)
+        .map(|i| {
+            let mut t = m1[1].data.clone();
+            t[50 + i] ^= 0x80;
+            t
+        })
+        .collect();
+    let forger = |i: usize| SocketAddr::new(ip(&format!("192.0.2.{i}")), 9);
+    for (i, t) in forged[..before].iter().enumerate() {
+        hold_orphan(&sim, b, t, OrphanVia::Direct(forger(i)));
+    }
+    let now = sim.now;
+    assert!(
+        inject(&mut sim, b, &m1[1], now).is_empty(),
+        "the real tail, early"
+    );
+    for (i, t) in forged.iter().enumerate().skip(before) {
+        let d = Datagram {
+            src: forger(i),
+            ..with_data(&m1[1], t.clone())
+        };
+        assert!(inject(&mut sim, b, &d, now).is_empty());
+    }
+    // Byte-identical copies of the real tail along other paths.
+    for &src in &spoofed {
+        let d = Datagram {
+            src,
+            ..m1[1].clone()
+        };
+        assert!(inject(&mut sim, b, &d, now).is_empty());
+    }
+    assert_eq!(
+        sim.node(b).orphan_tails.lock().len(),
+        forged.len() + 1 + spoofed.len()
+    );
+    sim.node(b).orphan_tails.lock().check().unwrap();
+    let sent = inject(&mut sim, b, &m1[0], now);
+    let a_addr = sim.nodes[a].addr;
+    // `p1` on the head's path and `p2` on the real tail's, then `p2` again
+    // for each exact copy (and nothing for any forgery).
+    let to: Vec<SocketAddr> = sent.iter().map(|s| s.0).collect();
+    let mut want = vec![a_addr, a_addr];
+    want.extend(&spoofed);
+    assert_eq!(to, want);
+    assert!(
+        sent[1..].windows(2).all(|w| w[0].1 == w[1].1),
+        "the same p2"
+    );
+    assert_eq!(sim.node(b).orphan_tails.lock().len(), 0);
+    assert_eq!(registry_ok(&sim, b), (0, 1, 0));
+    let src = sim.nodes[b].addr;
+    for (dst, data) in sent.into_iter().take(2) {
+        sim.queue.push_back(Datagram { src, dst, data });
+    }
+    sim.run();
+    assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 3, 4));
+}
+
+#[test]
+fn a_tail_held_as_its_head_is_stored_is_picked_up() {
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let now = sim.now;
+    assert!(inject(&mut sim, b, &m1[0], now).is_empty());
+    assert_eq!(registry_ok(&sim, b), (1, 0, 0));
+    // The tail's worker classified it before the head was stored (so it is
+    // unmatched) and holds it after the head's worker took the orphans.
+    let via = super::relay::Via::direct(m1[1].src);
+    let pki = sim.node(b).pki.load_full();
+    let sent = sim.with_node(b, |node, now, out| {
+        node.unopened(now, via, &pki, &m1[1].data, true, out);
+        std::mem::take(&mut out.udp)
+    });
+    assert_eq!(sent.len(), 2, "p1 and p2");
+    assert_eq!(sim.node(b).orphan_tails.lock().len(), 0);
+    assert_eq!(registry_ok(&sim, b), (0, 1, 0));
+}
+
+#[test]
+fn orphans_are_capped_and_purged_by_the_timer() {
+    let (mut sim, _a, b) = pair("");
+    let now = sim.now;
+    let dst = sim.nodes[b].addr;
+    let junk = |id: u32| {
+        let mut t = vec![0x5a; 1000];
+        t[..4].copy_from_slice(&id.to_be_bytes());
+        t
+    };
+    // One flooder keeps only its share.
+    let flooder: SocketAddr = "198.51.100.1:1".parse().unwrap();
+    for id in 0..20 {
+        let d = Datagram {
+            src: flooder,
+            dst,
+            data: junk(0x1000 + id),
+        };
+        inject(&mut sim, b, &d, now);
+    }
+    let held = sim.node(b).orphan_tails.lock().len();
+    assert!(
+        held <= super::halves::MAX_ORPHANS_PER_SOURCE && held > 0,
+        "{held}"
+    );
+    // Many sources: capped in all.
+    for i in 0..400u32 {
+        let src = SocketAddr::new(std::net::Ipv4Addr::from(0xc633_0000 + i).into(), 1);
+        inject(
+            &mut sim,
+            b,
+            &Datagram {
+                src,
+                dst,
+                data: junk(0x2000 + i),
+            },
+            now,
+        );
+    }
+    assert_eq!(
+        sim.node(b).orphan_tails.lock().len(),
+        super::halves::MAX_ORPHAN_TAILS
+    );
+    sim.node(b).orphan_tails.lock().check().unwrap();
+    // Idle: the timer purges them.
+    assert!(
+        sim.node(b)
+            .poll_timeout()
+            .is_some_and(|t| t <= now.mono + super::handshake_mgr::HALF_TTL)
+    );
+    sim.advance(super::handshake_mgr::HALF_TTL + ms(100), ms(500));
+    assert_eq!(sim.node(b).orphan_tails.lock().len(), 0);
 }

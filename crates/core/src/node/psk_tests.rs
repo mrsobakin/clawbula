@@ -132,14 +132,15 @@ fn psk_handshake() {
 
 #[test]
 fn handshake_lengths() {
+    use crate::wiretap::Sent;
     let mut sim = mesh("", &[&[1], &[1]]);
-    let seen: Rc<std::cell::RefCell<Vec<(bool, usize)>>> = Default::default();
+    let seen: Rc<std::cell::RefCell<Vec<(Sent, usize)>>> = Default::default();
     let s2 = seen.clone();
     sim.drop_fn = Some(Box::new(move |d| {
-        match crate::wiretap::kind(&d.data) {
-            Some(crate::wiretap::Sent::Msg1) => s2.borrow_mut().push((true, d.data.len())),
-            Some(crate::wiretap::Sent::Msg2) => s2.borrow_mut().push((false, d.data.len())),
-            _ => {}
+        if let Some(k @ (Sent::Msg1 | Sent::Msg1Tail | Sent::Msg2 | Sent::Msg2Tail)) =
+            crate::wiretap::kind(&d.data)
+        {
+            s2.borrow_mut().push((k, d.data.len()));
         }
         false
     }));
@@ -150,19 +151,31 @@ fn handshake_lengths() {
         assert!(sim.with_node(0, |n, now, out| n.close_tunnel(now, ip("10.0.0.2"), out)));
     }
     let seen = seen.borrow();
-    let mut m1: Vec<usize> = Vec::new();
-    for w in seen.chunks(2) {
-        let [(true, l1), (false, l2)] = w else {
+    let (mut heads, mut tails) = (Vec::new(), Vec::new());
+    let floor = crate::wire::HS_FLOOR..=crate::wire::HS_MAX;
+    for w in seen.chunks(4) {
+        let [
+            (Sent::Msg1, h),
+            (Sent::Msg1Tail, t),
+            (Sent::Msg2, p1),
+            (Sent::Msg2Tail, p2),
+        ] = w
+        else {
             panic!("{w:?}");
         };
-        assert!((crate::wire::MSG1_MIN..=crate::obfs::MSG1_TARGET_MAX).contains(l1));
-        assert!(l2 <= l1, "message 2 of {l2} for a message 1 of {l1}");
-        m1.push(*l1);
+        assert!(floor.contains(h) && floor.contains(t), "{h} {t}");
+        assert!(h + t >= crate::handshake::MSG1_PAIR_MIN, "{h} + {t}");
+        assert!(p1 <= h, "p1 of {p1} for a head of {h}");
+        assert!(p2 <= t, "p2 of {p2} for a tail of {t}");
+        heads.push(*h);
+        tails.push(*t);
     }
-    assert_eq!(m1.len(), 40);
-    m1.sort();
-    m1.dedup();
-    assert!(m1.len() > 30, "lengths vary: {m1:?}");
+    assert_eq!(heads.len(), 40);
+    for lens in [&mut heads, &mut tails] {
+        lens.sort();
+        lens.dedup();
+        assert!(lens.len() > 25, "lengths vary: {lens:?}");
+    }
 }
 
 #[test]
@@ -326,8 +339,9 @@ fn two_key_fallback() {
             .stats
             .handshakes_psk_rejected
             .load(Ordering::Relaxed),
-        // Initial cert requests on primary key + one message 1 on primary after cert reply.
-        crate::crypto::FALLBACK_AFTER as u64 + 1
+        // Initial cert requests on primary key + one message 1 (head and
+        // tail) on primary after cert reply.
+        crate::crypto::FALLBACK_AFTER as u64 + 2
     );
     let mut sim = mesh("", &[&[2, 1], &[1]]);
     assert!(sim.ping_pong(1, 0, 1, 2));

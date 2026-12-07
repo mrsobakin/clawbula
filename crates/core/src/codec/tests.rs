@@ -11,7 +11,7 @@ use rand::{Rng, RngCore, SeedableRng};
 
 use super::*;
 use crate::node::path::RolePreference;
-use crate::wire::{self, HS_PAYLOAD_FIXED, HS_STAMP_LEN};
+use crate::wire::{self, EK1_LEN_LEN, EK1_MAX, EK1_MIN, HS_PAYLOAD_FIXED, HS_STAMP_LEN};
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
@@ -42,16 +42,21 @@ fn handshake_payload() {
         RolePreference::Follow,
         vec![0x30, 0x03, 1, 2, 3],
         vec![],
+        vec![0xee; EK1_MIN],
     );
     let mut b = Vec::new();
     p.encode(&mut b, 7).unwrap();
     assert_eq!(
         hex::encode(&b),
-        "a0b0c0d0020102030405060708".to_string() + "0005300301020300" + "00000000000000"
+        "a0b0c0d002000102030405060708".to_string()
+            + "0005300301020300"
+            + "0068"
+            + &"ee".repeat(EK1_MIN)
+            + "00000000000000"
     );
     assert_eq!(HandshakePayload::decode(&b, true).unwrap(), p);
-    let fixed = HS_PAYLOAD_FIXED + HS_STAMP_LEN;
-    assert_eq!(b.len(), fixed + 5 + 7);
+    let fixed = HS_PAYLOAD_FIXED + HS_STAMP_LEN + EK1_LEN_LEN;
+    assert_eq!(b.len(), fixed + 5 + EK1_MIN + 7);
     assert_eq!(
         HandshakePayload::decode(&b[..fixed - 1], true),
         Err(PayloadError::Truncated)
@@ -73,12 +78,34 @@ fn handshake_payload() {
         Err(PayloadError::BadRole)
     );
     let mut v = b.clone();
-    v[13..15].copy_from_slice(&[0, 0]);
+    v[14..16].copy_from_slice(&[0, 0]);
     assert_eq!(
         HandshakePayload::decode(&v, true),
         Err(PayloadError::NoCertificate)
     );
-    // Message 2 has no stamp.
+    // Unknown flag bits are ignored.
+    let mut v = b.clone();
+    v[5] = 0xff;
+    assert_eq!(HandshakePayload::decode(&v, true).unwrap(), p);
+    // `ek1` out of bounds, either way.
+    for n in [EK1_MIN - 1, EK1_MAX + 1] {
+        let mut q = p.clone();
+        q.ek1 = vec![0xee; n];
+        assert_eq!(q.encode(&mut Vec::new(), 0), Err(PayloadError::BadKemSplit));
+        let mut v = b[..fixed - EK1_LEN_LEN + 5].to_vec();
+        v.extend_from_slice(&(n as u16).to_be_bytes());
+        v.extend_from_slice(&vec![0xee; n]);
+        assert_eq!(
+            HandshakePayload::decode(&v, true),
+            Err(PayloadError::BadKemSplit)
+        );
+    }
+    // A short `ek1`.
+    assert_eq!(
+        HandshakePayload::decode(&b[..fixed + 5 + EK1_MIN - 1], true),
+        Err(PayloadError::Truncated)
+    );
+    // Message 2 has no stamp and no `ek1`.
     let p = HandshakePayload::msg2(
         0xa0b0c0d0,
         RolePreference::Lead,
@@ -89,7 +116,7 @@ fn handshake_payload() {
     p.encode(&mut b, 2).unwrap();
     assert_eq!(
         hex::encode(&b),
-        "a0b0c0d0000005300301020300".to_string() + "0000"
+        "a0b0c0d000000005300301020300".to_string() + "0000"
     );
     assert_eq!(HandshakePayload::decode(&b, false).unwrap(), p);
 }
@@ -195,7 +222,9 @@ fn seeds() -> Vec<Vec<u8>> {
         let cert = vec![1; 40];
         let cands = vec!["10.0.0.1:4242".parse().unwrap()];
         let p = match stamped {
-            true => HandshakePayload::msg1(9, 9, RolePreference::Follow, cert, cands),
+            true => {
+                HandshakePayload::msg1(9, 9, RolePreference::Follow, cert, cands, vec![7; EK1_MIN])
+            }
             false => HandshakePayload::msg2(9, RolePreference::Lead, cert, cands),
         };
         let mut b = Vec::new();
