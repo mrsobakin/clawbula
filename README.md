@@ -4,11 +4,11 @@ A peer-to-peer, end-to-end encrypted overlay network without a trusted control p
 
 ## Why?
 
-For years, I have been dreaming about having a _perfect_ VPN setup. Existing solutions come close, but always force some tradeoff. WireGuard is "peer-to-peer E2EE" only if every peer has a reachable endpoint, and in a hub-and-spoke configuration, the hub sees all your plaintext traffic. Tailscale solves NAT traversal and key distribution, but relies on a central control node that can impersonate peers or MITM traffic if it gets compromised. Nebula has a good trust model, but lacks full-tunnel/exit-node support and requires manual configuration for LAN routing.
+For years, I have been dreaming about a _perfect_ VPN setup. Existing solutions came close, but always forced some tradeoff. WireGuard is "peer-to-peer E2EE" only if every peer has a reachable endpoint, and in a hub-and-spoke configuration, the hub sees all your plaintext traffic. Tailscale solves NAT traversal and key distribution, but relies on a central control node that can impersonate peers or MITM traffic if it gets compromised. Nebula has a good trust model, but lacks full-tunnel/exit-node support and requires manual configuration for LAN routing.
 
-So I built my own, taking Slack's [nebula](https://github.com/slackhq/nebula) as a starting point. Here's what Clawbula has:
+So I built my own, taking Slack's [Nebula](https://github.com/slackhq/nebula) as a starting point. Here's what Clawbula has:
 
-- **Trustless peer discovery:** instead of distributing keys manually or trusting the hub, hosts are signed by your CA, and hubs help them discover each other without being able to impersonate or eavesdrop on them.
+- **Trustless peer discovery:** hosts are signed by your CA, and hubs only help them to discover each other, without being able to impersonate or eavesdrop on them.
 - **Automatic path selection:** seamless roaming between LAN, private and public addresses, and relayed paths with zero configuration.
 - **Built-in networking & policy:** default-deny firewall, per-peer isolation, subnet routing and exit nodes, and authoritative overlay DNS.
 - **Stealthy wire protocol:** zero fixed wire bytes, no keepalives on idle tunnels, and optional DPI obfuscation.
@@ -106,7 +106,7 @@ See [docs/TODO.md](docs/TODO.md) for open verification and protocol work.
 
 ## What's with the name?
 
-_Clawbula_ is a multi-level portmanteau of _Nebula_, from which the idea for this project was originally derived, and an homage to _OpenClaw_ (because initially this project was supposed to be just a slop fork), which is in turn a reference to _Claude_. Interestingly enough, despite its name, _OpenClaw_ has nothing to do with Rust. Clawbula does, so I've deliberately appropriated its crab imagery to introduce one more layer of jokes.
+_Clawbula_ is a multi-level portmanteau of _Nebula_, from which the idea for this project was originally derived, and an homage to _OpenClaw_, which is in turn a reference to _Claude_ (because initially this project was supposed to be just a slop Rust-fork). Interestingly enough, despite its name, OpenClaw itself has nothing to do with Rust. Clawbula does, so I've deliberately appropriated the crab imagery for one more joke in the name.
 
 ## License
 
