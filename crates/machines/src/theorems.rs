@@ -807,7 +807,6 @@ fn facts(id: u32, initiator: bool, t0: Instant, rx: Option<Instant>) -> (f: TFac
         expires: None,
         spent: false,
         invalid: None,
-        counter_rekey: false,
     }
 }
 
@@ -865,7 +864,6 @@ fn witness_clean_handshake() {
         ),
         confirm: None,
         check_at: None,
-        looked_at: None,
         published: None,
         published_top: None,
     };
@@ -904,7 +902,6 @@ fn witness_clean_handshake() {
         ),
         confirm: None,
         check_at: None,
-        looked_at: None,
         published: None,
         published_top: None,
     };

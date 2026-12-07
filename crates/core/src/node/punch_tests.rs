@@ -23,9 +23,7 @@ const PUNCH_DELAY: Duration = Duration::from_secs(1);
 const LH: &str = "10.0.0.100";
 
 fn no_rounds(sim: &Sim, x: usize, off: bool) {
-    let mut s = (**sim.node(x).settings.load()).clone();
-    s.no_rounds = off;
-    sim.node(x).settings.store(std::sync::Arc::new(s));
+    sim.node(x).tweaks.set_no_rounds(off);
 }
 
 fn nat_net(extra: &str) -> (Sim, usize, usize, usize) {
@@ -407,9 +405,7 @@ fn promotion_to_external_asks_for_a_punch() {
 fn a_hub_that_relays_two_a_second() {
     // Two: message 1 is a head and a tail, sent back to back.
     let (mut sim, l, a, b) = nat_net("");
-    let mut s = (**sim.node(l).settings.load()).clone();
-    s.relay_pps = 2;
-    sim.node(l).settings.store(std::sync::Arc::new(s));
+    sim.node(l).tweaks.set_relay_pps(2);
     let got = resume_time(&mut sim, a, b, Duration::from_secs(300));
     assert!(got.is_some(), "a's data never reached b");
 }

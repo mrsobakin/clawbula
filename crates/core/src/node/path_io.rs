@@ -43,9 +43,9 @@ pub(crate) struct PathInputs {
 impl PathInputs {
     pub(crate) fn new(node: &Node) -> PathInputs {
         PathInputs {
-            settings: node.settings.load_full(),
+            settings: node.settings.clone(),
             local_nets: node.local_nets.load_full(),
-            remote_allow: node.remote_allow.load_full(),
+            remote_allow: node.remote_allow.clone(),
         }
     }
 
@@ -59,13 +59,17 @@ impl PathInputs {
     ) -> super::path::PathFacts<'_> {
         let s = &self.settings;
         #[cfg(test)]
-        let hub = s.no_rounds || s.am_lighthouse;
+        let hub = s.am_lighthouse
+            || node
+                .tweaks
+                .no_rounds
+                .load(std::sync::atomic::Ordering::Relaxed);
         #[cfg(not(test))]
         let hub = s.am_lighthouse;
         let (cs, (mine, peer)) = (&hi.cs, hi.roles);
         let leads = (mine, cs.my_cert.public_key()) < (peer, cs.peer_cert.certificate.public_key());
         #[cfg(test)]
-        let leads = s.leads.unwrap_or(leads);
+        let leads = node.tweaks.leads().unwrap_or(leads);
         // Below `Direct`, no direct candidates are allowed so the tunnel stays
         // relayed ([`super::isolation`]).
         let allow = if !clawbula_machines::isolation::shares_candidates(hi.level) {

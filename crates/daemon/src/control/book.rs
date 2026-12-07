@@ -1,12 +1,12 @@
-//! `clawbula book`: reading certificate files for `book publish` and
-//! human-readable formatting of the `book status` and `book publish` answers.
+//! `clawbula book`: reading certificate files for `book import` and
+//! human-readable formatting of the `book status` and `book import` answers.
 
 use std::fmt::Write;
 
 use clawbula_core::cert::{CERTIFICATE_BANNER, Certificate, is_blank, pem_decode};
 use serde_json::Value;
 
-/// Reads the certificates to publish from a file's contents: one or more
+/// Reads the certificates to import from a file's contents: one or more
 /// `CLAWBULA CERTIFICATE` PEM blocks, or a single raw DER certificate.
 /// Each is parsed locally so a bad file fails before reaching the daemon,
 /// which still verifies it against its CAs.
@@ -200,14 +200,14 @@ pub fn render_status(st: &Value) -> String {
     o
 }
 
-/// Renders the `ok` report of a `book publish` answer.
-pub fn render_publish(report: &Value) -> String {
+/// Renders the `ok` report of a `book import` answer.
+pub fn render_import(report: &Value) -> String {
     let mut o = String::new();
     let entries = report["entries"].as_array().cloned().unwrap_or_default();
     let n = entries.len();
     let _ = writeln!(
         o,
-        "published {n} certificate{}:",
+        "imported {n} certificate{}:",
         if n == 1 { "" } else { "s" }
     );
     let rows: Vec<Vec<String>> = entries
@@ -229,15 +229,6 @@ pub fn render_publish(report: &Value) -> String {
     table(&mut o, &["ADDRESS", "NAME", "KIND", "OUTCOME"], &rows);
     let ev = report["evicted"].as_u64().unwrap_or(0);
     let _ = writeln!(o, "evicted: {ev} session{}", if ev == 1 { "" } else { "s" });
-    let pushed: Vec<String> = report["pushed_to"]
-        .as_array()
-        .map(|a| a.iter().map(|x| str_of(x).to_string()).collect())
-        .unwrap_or_default();
-    if pushed.is_empty() {
-        let _ = writeln!(o, "pushed to: no peer (none connected)");
-    } else {
-        let _ = writeln!(o, "pushed to: {}", pushed.join(", "));
-    }
     o
 }
 
@@ -306,32 +297,29 @@ entries: 2
     }
 
     #[test]
-    fn renders_publish() {
+    fn renders_import() {
         let r = serde_json::json!({
             "entries": [
                 {"addr": "10.1.0.30", "name": "gone", "fingerprint": "ee", "revocation": true, "outcome": "revoked"},
                 {"addr": "10.1.0.2", "name": "a", "fingerprint": "ff", "revocation": false, "outcome": "unchanged"}
             ],
-            "evicted": 1,
-            "pushed_to": ["10.1.0.1", "10.1.0.9"]
+            "evicted": 1
         });
         let want = "\
-published 2 certificates:
+imported 2 certificates:
   ADDRESS    NAME  KIND        OUTCOME
   10.1.0.30  gone  revocation  revoked
   10.1.0.2   a     cert        unchanged
 evicted: 1 session
-pushed to: 10.1.0.1, 10.1.0.9
 ";
-        assert_eq!(render_publish(&r), want);
+        assert_eq!(render_import(&r), want);
         let r = serde_json::json!({
             "entries": [{"addr": "10.1.0.2", "name": "a", "fingerprint": "ff", "revocation": false, "outcome": "added"}],
-            "evicted": 0,
-            "pushed_to": []
+            "evicted": 0
         });
-        let text = render_publish(&r);
-        assert!(text.starts_with("published 1 certificate:\n"));
-        assert!(text.ends_with("evicted: 0 sessions\npushed to: no peer (none connected)\n"));
+        let text = render_import(&r);
+        assert!(text.starts_with("imported 1 certificate:\n"));
+        assert!(text.ends_with("evicted: 0 sessions\n"));
     }
 
     #[test]

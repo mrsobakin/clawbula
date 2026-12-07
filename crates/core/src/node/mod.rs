@@ -8,9 +8,11 @@
 //! socket, and [`Worker`]) plus one timer thread. Configuration reloads build
 //! a new `Node` and retire the old one. State is organized in four layers:
 //!
-//! 1. **Snapshots (`ArcSwap`)**: PKI, firewall, routes, runtime settings,
-//!    remote allow list, local networks, and the address book
-//!    ([`book_io`]), loaded lock-free on the data path.
+//! 1. **Fixed and published state**: PKI, firewall, routes, runtime
+//!    settings and the remote allow list are fixed for the node's life (a
+//!    reload builds a new node); local networks and the address book
+//!    ([`book_io`]) are published as `ArcSwap` snapshots, loaded lock-free
+//!    on the data path.
 //! 2. **Data-plane tables ([`hostmap::HostMap`])**: read-mostly `RwLock` whose
 //!    generation counter bumps on every mutation so each [`Worker`] lookup
 //!    cache avoids locking in steady state.
@@ -29,7 +31,7 @@
 //! Lock order: `control` -> per-peer lock -> `hostmap` -> per-session locks
 //! -> `RemoteList`. Leaves (nothing is acquired while one is held, and none
 //! is held across AEAD or ML-KEM work): `pending_indexes` (written only
-//! under `control`), `orphan_tails`, `psk_misses`, `msg1_limit`, `last_now`, the
+//! under `control`), `orphan_tails`, `msg1_limit`, `last_now`, the
 //! timer, and the book store's `writes` ([`book_io::BookStore`]; its
 //! `writing` lock is held across disk writes and never under `control`). Never acquire `control` while holding a hostmap or peer lock, and
 //! never hold a lock across AEAD encryption/decryption for another tunnel.
@@ -46,8 +48,8 @@
 //! Inbound UDP datagrams are classified by their first four bytes
 //! ([`crate::wire`]): active session index (AEAD failure drops), then a
 //! pending index ([`halves::PendingKind`]: a part of message 2 or a cert reply
-//! for our round, a tail for a waiting head or answered message 1, or a
-//! refused head's tail, dropped), then a message 1 head by length
+//! for our round, or a tail for a waiting head or answered message 1), then
+//! a message 1 head by length
 //! (allow-listed, rate-limited, then MAC- and PSK-checked). A datagram that
 //! fails its index's checks falls through to the head check. Everything else
 //! is silently dropped.
@@ -148,15 +150,14 @@ pub(crate) use settings::{HandshakeConfig, RuntimeSettings};
 pub use settings::{ListenSettings, TunSettings};
 pub use status::{HandshakeStatus, NodeStatus, PeerStatus};
 pub use sync::{
-    BookCaStatus, BookEntryStatus, BookStatus, BookWalkStatus, PublishReport, PublishedEntry,
+    BookCaStatus, BookEntryStatus, BookStatus, BookWalkStatus, ImportReport, ImportedEntry,
 };
 pub use worker::Worker;
 #[cfg(test)]
 pub(crate) use {
     conn_mgr::CHECK_INTERVAL,
     conn_state::{
-        ConnectionState, REHANDSHAKE_AFTER_MESSAGES, REJECT_AFTER, REJECT_AFTER_TIME,
-        REKEY_AFTER_TIME, RX_REKEY_AFTER_TIME,
+        ConnectionState, REJECT_AFTER, REJECT_AFTER_TIME, REKEY_AFTER_TIME, RX_REKEY_AFTER_TIME,
     },
     handshake_mgr::CachedPacket,
     session::Session,
@@ -437,7 +438,7 @@ impl LocalInterface {
 }
 
 pub struct Node {
-    pki: ArcSwap<PkiSnapshot>,
+    pki: Arc<PkiSnapshot>,
     /// The latest published `Control::book` (written only under `control`).
     book: ArcSwap<BookSnapshot>,
     /// The trusted CAs and our digests of them, refreshed with every
@@ -452,15 +453,15 @@ pub struct Node {
     book_store: ArcSwap<book_io::BookStore>,
     /// Key for unmasking inbound packet indexes (`wire::index_key`); fixed per node.
     index_key: crate::crypto::HpKey,
-    /// Whether outbound indexes are masked (`obfuscation.mask_index`), also
-    /// selecting which lookup order is tried first on receive.
-    mask_index: bool,
     data_pad: crate::obfs::DataPad,
-    firewall: ArcSwap<Firewall>,
-    settings: ArcSwap<RuntimeSettings>,
-    routes: ArcSwap<RouteTable>,
-    /// Mirror of the lighthouse remote allow list for lock-free roaming checks.
-    remote_allow: ArcSwap<RemoteAllowList>,
+    firewall: Firewall,
+    settings: Arc<RuntimeSettings>,
+    /// Test-only overrides of `settings`.
+    #[cfg(test)]
+    pub(crate) tweaks: settings::Tweaks,
+    routes: RouteTable,
+    /// The lighthouse remote allow list, for lock-free roaming checks.
+    remote_allow: Arc<RemoteAllowList>,
     pub(crate) isolation: isolation::Isolation,
     /// Local interface subnets for on-link LAN path classification.
     local_nets: ArcSwap<Vec<IpNet>>,
@@ -473,9 +474,6 @@ pub struct Node {
     pub(crate) peers: Arc<parking_lot::RwLock<HashMap<IpAddr, Arc<peer::PeerEntry>>>>,
     /// Message 1 rate limiter, kept outside `control` so junk traffic never contends on it.
     pub(crate) msg1_limit: Mutex<ratelimit::RateLimiter>,
-    /// Recent datagrams of message 1 length no PSK opened, by source (leaf
-    /// lock; a lone one is only logged at debug, see [`outside::PskMisses`]).
-    pub(crate) psk_misses: Mutex<outside::PskMisses>,
     /// Tails that overtook their head (leaf lock; see [`halves::OrphanTails`]).
     pub(crate) orphan_tails: Mutex<halves::OrphanTails>,
     punch_queue: Mutex<Vec<(IpAddr, PunchReason)>>,
@@ -548,7 +546,6 @@ impl Node {
         );
         let node = Node {
             index_key: crate::wire::index_key(pki.credential.keys.public()),
-            mask_index: cfg.obfuscation.mask_index,
             data_pad: crate::obfs::DataPad {
                 range: (
                     cfg.obfuscation.pad_data[0] as usize,
@@ -562,15 +559,17 @@ impl Node {
                     .filter(|m| *m != 0)
                     .fold(tun.mtu, u32::min) as usize,
             },
-            pki: ArcSwap::from_pointee(pki),
+            pki: Arc::new(pki),
             book: ArcSwap::from_pointee(BookSnapshot::default()),
             advert: ArcSwap::from_pointee(sync::Advert::default()),
             synced_all: AtomicBool::new(false),
             book_store: ArcSwap::from_pointee(book_io::BookStore::default()),
-            firewall: ArcSwap::from_pointee(firewall),
-            settings: ArcSwap::from_pointee(settings),
-            routes: ArcSwap::from_pointee(routes),
-            remote_allow: ArcSwap::new(remote_allow),
+            firewall,
+            settings: Arc::new(settings),
+            #[cfg(test)]
+            tweaks: Default::default(),
+            routes,
+            remote_allow,
             isolation: isolation::Isolation::new(&cfg.isolation),
             local_nets: ArcSwap::from_pointee(Vec::new()),
             hostmap: HostMap::new(),
@@ -591,7 +590,6 @@ impl Node {
             pending_indexes,
             peers,
             msg1_limit: Mutex::new(ratelimit::RateLimiter::new(now.mono)),
-            psk_misses: Mutex::new(Default::default()),
             orphan_tails: Mutex::new(Default::default()),
             punch_queue: Mutex::new(Vec::new()),
             rekeys: Mutex::new(Vec::new()),
@@ -617,6 +615,15 @@ impl Node {
         Ok(node)
     }
 
+    /// Per-peer relay packet rate limit ([`settings::RELAY_MAX_PPS`],
+    /// lowered in tests).
+    pub(crate) fn relay_pps(&self) -> u64 {
+        #[cfg(test)]
+        return self.tweaks.relay_pps.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        settings::RELAY_MAX_PPS
+    }
+
     pub fn tun_settings(&self) -> TunSettings {
         self.tun_settings.clone()
     }
@@ -638,19 +645,19 @@ impl Node {
 
     /// Short public fingerprint of the primary PSK ([`crate::crypto::PskSet::network_id`]).
     pub fn network_id(&self) -> String {
-        self.pki.load().credential.psks.network_id()
+        self.pki.credential.psks.network_id()
     }
 
     pub fn pki(&self) -> Arc<PkiState> {
-        self.pki.load().state.clone()
+        self.pki.state.clone()
     }
 
     pub fn vpn_addrs(&self) -> Vec<IpAddr> {
-        self.pki.load().state.vpn_addrs().to_vec()
+        self.pki.state.vpn_addrs().to_vec()
     }
 
     pub fn vpn_networks(&self) -> Vec<IpNet> {
-        self.pki.load().state.vpn_networks().to_vec()
+        self.pki.state.vpn_networks().to_vec()
     }
 
     pub fn new_worker(self: &Arc<Self>) -> Worker {
@@ -769,7 +776,7 @@ impl Node {
         match ctl.next_fw_purge {
             Some(t) if t > now.mono => {}
             _ => {
-                self.firewall.load().purge_expired(now.mono);
+                self.firewall.purge_expired(now.mono);
                 ctl.next_fw_purge = if self.hostmap.is_empty() {
                     None
                 } else {
@@ -943,7 +950,7 @@ impl Node {
 
     #[cfg(test)]
     pub fn cert_by_vpn_addr(&self, vpn: IpAddr) -> Option<Arc<Certificate>> {
-        let pki = self.pki.load();
+        let pki = &self.pki;
         if pki.state.is_vpn_addr(vpn) {
             return Some(pki.cert.clone());
         }
@@ -1033,7 +1040,7 @@ impl Node {
 impl std::fmt::Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Node")
-            .field("vpn_addrs", &self.pki.load().state.vpn_addrs())
+            .field("vpn_addrs", &self.pki.state.vpn_addrs())
             .field("tunnels", &self.hostmap.len())
             .finish_non_exhaustive()
     }

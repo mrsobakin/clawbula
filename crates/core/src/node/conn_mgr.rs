@@ -50,7 +50,7 @@ impl Node {
     /// always dropped; other validation errors only drop when
     /// `pki.disconnect_invalid` is set.
     pub(crate) fn is_invalid_certificate(&self, now: Now, hi: &Session) -> Option<&'static str> {
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let peer = &hi.cs.peer_cert;
         let book = self.book.load();
         if let Some(why) =

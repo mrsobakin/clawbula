@@ -21,7 +21,7 @@ const _: () = assert!(TEST_PAD.1 <= MAX_PAD && CONTROL_PAD.1 <= MAX_PAD);
 /// as a path probe). Some mobile carriers block flows whose opening datagram
 /// is large and high-entropy.
 pub const FIRST_MAX_LEN: usize = 64;
-const _: () = assert!(FIRST_MAX_LEN < MSG1_MIN);
+const _: () = assert!(FIRST_MAX_LEN < MSG1_MIN && Junk::MAX_SIZE < MSG1_MIN);
 const _: () = assert!(HEADER_LEN + FRAME_LEN + PROBE_TOKEN_LEN + TAG_LEN + 12 <= FIRST_MAX_LEN);
 
 /// Padding range for a flow-opening framed message with a `body`-byte payload,
@@ -66,9 +66,9 @@ pub struct Junk {
 
 impl Junk {
     pub const MAX_COUNT: u32 = 16;
-    /// Shorter than `MSG1_MIN` so receivers discard junk by length without
+    /// Well below `MSG1_MIN` so receivers discard junk by length without
     /// attempting cryptographic verification.
-    pub const MAX_SIZE: usize = MSG1_MIN - 1;
+    pub const MAX_SIZE: usize = 399;
 
     #[cold]
     pub fn send(&self, mut send: impl FnMut(&[u8])) {

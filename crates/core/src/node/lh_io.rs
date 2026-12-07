@@ -36,9 +36,7 @@ impl Node {
         let mut io = LhIo::default();
         let r = f(&mut ctl.lighthouse, &mut io);
         for vpn in io.tests {
-            // Possibly queued behind a handshake: not counted as an advert
-            // sent ([`Session::advert_sent`](super::session::Session::advert_sent)).
-            let (body, _) = self.test_request_body();
+            let body = self.book_block();
             self.send_or_queue(ctl, now, vpn, Msg::new(Inner::TestRequest, &body), out);
         }
         r

@@ -138,7 +138,7 @@ impl Node {
             .collect();
         peers.sort_by(|a, b| (&a.name, &a.vpn_addrs).cmp(&(&b.name, &b.vpn_addrs)));
 
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let cert = &pki.cert;
         NodeStatus {
             now: now.unix_nanos / 1_000_000,
@@ -192,7 +192,7 @@ impl Node {
             last_rx: s.timers.last_rx().map(|t| unix_ms(now, t)),
             last_tx: s.timers.last_tx().map(|t| unix_ms(now, t)),
             initiator: s.cs.initiator,
-            fallback_psk: !self.pki.load().credential.psks.is_primary(s.cs.psk_id),
+            fallback_psk: !self.pki.credential.psks.is_primary(s.cs.psk_id),
             sessions,
             rx_bytes: traffic.rx_bytes,
             rx_packets: traffic.rx_packets,

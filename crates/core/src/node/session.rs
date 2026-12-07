@@ -444,8 +444,6 @@ struct HostCtl {
     replies: Option<Bucket>,
     /// `BookList` and `BookGet` requests answered ([`super::sync::BOOK_RATE`]).
     book: Option<Bucket>,
-    /// Certificates verified in `BookCerts` ([`super::sync::VERIFY_RATE`]).
-    verify: Option<Bucket>,
 }
 
 /// Per-peer rate limit for inbound `RelayControl` messages.
@@ -510,7 +508,6 @@ impl PeerShared {
                 relay_control: None,
                 replies: None,
                 book: None,
-                verify: None,
             })),
             relay_state: Arc::new(RelayState::default()),
             timers: Arc::new(PeerTimers::new(now, epoch)),
@@ -640,14 +637,6 @@ pub struct Session {
     reject_at: Option<Instant>,
     rekey_gate: Arc<RekeyGate>,
     rx_seen: AtomicBool,
-    /// The book advert ([`super::sync::Advert`]) this session last sent,
-    /// packed into one word as `generation << 2 | sends`: its generation
-    /// and how many packets carrying it went out (`1..=`
-    /// [`super::sync::ADVERT_SENDS`]; the full count also once the peer
-    /// advertised digests matching ours). Updated only by CAS to a larger
-    /// word, so a stale sender never regresses it and concurrent senders
-    /// never send an older advert as new.
-    book_adv: AtomicU64,
     ctl: Arc<Mutex<HostCtl>>,
     pub relay_state: Arc<RelayState>,
     pub relay: RelayCounters,
@@ -719,7 +708,6 @@ impl Session {
             reject_at,
             rekey_gate,
             rx_seen: AtomicBool::new(false),
-            book_adv: AtomicU64::new(super::sync::ADVERT_SENDS),
             ctl,
             relay_state,
             relay: RelayCounters::new(now),
@@ -828,60 +816,12 @@ impl Session {
             .check(now, r)
     }
 
-    /// Whether a passive keepalive on this session should carry advert
-    /// `generation`: it was sent fewer than [`super::sync::ADVERT_SENDS`]
-    /// times (and the peer has not advertised matching digests since).
-    pub(crate) fn advert_due(&self, generation: u64) -> bool {
-        let v = self.book_adv.load(Ordering::Relaxed);
-        let packed = advert_word(generation, 0);
-        v < packed || (v >> 2 == generation && v & 3 < super::sync::ADVERT_SENDS)
-    }
-
-    /// Records that a packet carrying advert `generation` went out on this
-    /// session (a later generation already sent is kept).
-    pub(crate) fn advert_sent(&self, generation: u64) {
-        let _ = self
-            .book_adv
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                if v >> 2 < generation {
-                    Some(advert_word(generation, 1))
-                } else if v >> 2 == generation && v & 3 < super::sync::ADVERT_SENDS {
-                    Some(v + 1)
-                } else {
-                    None
-                }
-            });
-    }
-
-    /// The peer advertised digests matching advert `generation`: no
-    /// keepalive needs to carry it again.
-    pub(crate) fn advert_heard(&self, generation: u64) {
-        self.book_adv.fetch_max(
-            advert_word(generation, super::sync::ADVERT_SENDS),
-            Ordering::Relaxed,
-        );
-    }
-
     pub(crate) fn book_allowed(&self, now: Instant) -> bool {
         let r = super::sync::BOOK_RATE;
         let mut c = self.ctl.lock();
         c.book
             .get_or_insert_with(|| Bucket::full(r, now))
             .check(now, r)
-    }
-
-    /// Takes `n` tokens of the [`super::sync::VERIFY_RATE`] bucket (all or
-    /// none; one for an `n` of zero, so even an empty message costs).
-    pub(crate) fn verify_allowed(&self, now: Instant, n: usize) -> bool {
-        let r = super::sync::VERIFY_RATE;
-        let mut c = self.ctl.lock();
-        let b = c.verify.get_or_insert_with(|| Bucket::full(r, now));
-        let n = n.max(1) as u64;
-        b.refill(now, r);
-        if b.credit < n.saturating_mul(crate::ratelimit::TOKEN) {
-            return false;
-        }
-        (0..n).all(|_| b.take())
     }
 
     pub(crate) fn reply_allowed(&self, now: Instant) -> bool {
@@ -1008,14 +948,6 @@ pub(crate) mod test_support {
             now: Instant::now(),
         }
     }
-}
-
-const _: () = assert!(super::sync::ADVERT_SENDS <= 3);
-
-/// `generation << 2 | sends` ([`Session`]'s `book_adv`); generations stay
-/// below `2^62` (one per book publish).
-fn advert_word(generation: u64, sends: u64) -> u64 {
-    (generation << 2) | (sends & 3)
 }
 
 #[cfg(test)]
@@ -1181,7 +1113,6 @@ mod tests {
                         expires: None,
                         spent: false,
                         invalid: None,
-                        counter_rekey: false,
                     }],
                     dead_since: None,
                     keepalive_since: None,

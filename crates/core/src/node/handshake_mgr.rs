@@ -27,10 +27,10 @@
 //! datagram under that key is dropped), then the DHs and payload, the
 //! timestamp ([`ReplayTable::judge`]), the certificate (verified for the
 //! book before `control` is taken, and not outranked by the book),
-//! isolation, relay and initial-sync checks. A head that passes waits as a [`PendingHead`] for its tail; one
-//! that fails has its tail id absorbed ([`PendingKind::Drop`]), unless only
-//! its path was refused (a copy may still come along an allowed one).
-//! Nothing on head alone touches replay state, keys, or the session machine.
+//! isolation, relay and initial-sync checks. A head that passes waits as a
+//! [`PendingHead`] for its tail; one that fails is dropped, and its tail then
+//! matches nothing. Nothing on head alone touches replay state, keys, or the
+//! session machine.
 //!
 //! A tail is opened outside `control` (path checks, AEAD, ML-KEM key
 //! validation), then, under `control`, its head is taken and classified
@@ -42,7 +42,8 @@
 //! overtook its head matches nothing and is held briefly
 //! ([`super::halves::OrphanTails`]); storing the head takes every datagram
 //! held under its tail id, and they go through the same tail path once
-//! `control` is released ([`Node::feed_orphans`]).
+//! `control` is released ([`Node::feed_orphans`]). One that fails to open is
+//! dropped and the head keeps waiting for its real tail.
 //!
 //! # Initiator
 //!
@@ -380,7 +381,7 @@ impl Node {
         vpn: IpAddr,
         now: Now,
     ) -> Option<&'a BookEntry> {
-        book.resolve_usable(self.pki.load().state.ca_pool(), vpn, now.unix_secs())
+        book.resolve_usable(self.pki.state.ca_pool(), vpn, now.unix_secs())
     }
 
     /// Returns the isolation level for `vpn`, defaulting to `Direct` while its
@@ -397,7 +398,7 @@ impl Node {
         let peer = match self.peer_entry(book, vpn, now) {
             Some(e) => Some(self.level_of(e.cert())),
             // Lighthouses always use Direct (see `level_of`).
-            None if self.settings.load().relays.contains(&vpn) => Some(Level::Direct),
+            None if self.settings.relays.contains(&vpn) => Some(Level::Direct),
             None => None,
         };
         clawbula_machines::node::round_level(peer, self.isolation.lowest())
@@ -406,7 +407,7 @@ impl Node {
     /// Returns the effective isolation level for `cert`. Configured relays are
     /// always `Direct`; on a lighthouse (which has no relays), `Relay` becomes `None`.
     pub(crate) fn level_of(&self, cert: &Certificate) -> Level {
-        let s = self.settings.load();
+        let s = &self.settings;
         if cert.networks().iter().any(|n| s.relays.contains(&n.addr())) {
             return Level::Direct;
         }
@@ -471,7 +472,7 @@ impl Node {
     /// and for relayed packets an accepted relay naming the peer.
     fn path_ok(&self, from: Via<'_>, vpn_addrs: &[IpAddr], level: Level) -> bool {
         if let Some(a) = from.direct_addr()
-            && !self.remote_allow.load().allow(a.ip())
+            && !self.remote_allow.allow(a.ip())
         {
             return false;
         }
@@ -547,13 +548,9 @@ impl Node {
 
     /// Responder handling for a head read (DHs, payload) outside `control`,
     /// with its datagram's fingerprint and its certificate checked
-    /// ([`verify_peer_cert`]) outside `control` too. A head that passes waits for its
-    /// tail; one refused has its tail id absorbed (unless only its path was
-    /// refused). Never touches replay
-    /// state, keys or the session machine. Returns the stored head's tail id
-    /// and every datagram held under it ([`super::halves::OrphanTails`]):
-    /// the caller feeds them to [`Node::feed_orphans`] once `control` is
-    /// released, so no AEAD or ML-KEM work runs under it.
+    /// ([`verify_peer_cert`]) outside `control` too. A head that passes waits
+    /// for its tail; one refused is dropped. Never touches replay state, keys
+    /// or the session machine.
     pub(crate) fn accept_head(
         &self,
         ctl: &mut Control,
@@ -568,10 +565,6 @@ impl Node {
             return None;
         }
         let id = head.tail_id();
-        let refuse = |ctl: &mut Control| {
-            ctl.hs.by_index.add_drop(id, now.mono);
-            None
-        };
         let peer_static = *head.peer_static();
         let stamp = head.stamp();
         match ctl.hs.replay.judge(&peer_static, stamp, now.unix_nanos) {
@@ -579,42 +572,38 @@ impl Node {
             // A copy of an accepted stamp under another ephemeral key, or older.
             Ok(true) | Err(Stale::Replayed) => {
                 self.replayed(from);
-                return refuse(ctl);
+                return None;
             }
             Err(Stale::Skewed(skew)) => {
                 inc(&self.stats.handshakes_stale);
                 crate::rate_limited!(INFO, now.mono, from.addr.ip(), "handshake refused: clock skew", %from, error = %skew);
-                return refuse(ctl);
+                return None;
             }
         }
-        let pki = self.pki.load_full();
+        let pki = self.pki.clone();
         let checked = match checked {
             Ok(c) => c,
             Err(e) => {
                 refuse_cert(now.mono, from, &head.payload().cert, &e);
-                return refuse(ctl);
+                return None;
             }
         };
         let peer = checked.peer.clone();
-        let Some(addrs) = Self::validate_peer_cert(&pki, now.mono, from, &peer) else {
-            return refuse(ctl);
-        };
+        let addrs = Self::validate_peer_cert(&pki, now.mono, from, &peer)?;
         // Checked again, and merged, when the tail comes.
         if self.book_outranks(ctl, &checked.book) {
             inc(&self.stats.handshakes_superseded);
             crate::rate_limited!(INFO, now.mono, addrs.0[0], "handshake refused: the address book holds a newer certificate or a revocation for the peer", %from, peer = %peer_label(&peer, &addrs.0), fingerprint = %peer.fingerprint);
-            return refuse(ctl);
+            return None;
         }
         if self.sync_holds(ctl, addrs.0[0]) {
             inc(&self.stats.handshakes_held);
             crate::rate_limited!(DEBUG, now.mono, addrs.0[0], "handshake held: waiting for the initial address book sync", %from, peer = %peer_label(&peer, &addrs.0));
-            return refuse(ctl);
+            return None;
         }
         let level = self.level_of(&peer.certificate);
-        // Relayed heads must arrive via an accepted relay naming this sender.
-        // Refused for its path alone, the same head may still come along an
-        // allowed one (direct and relayed copies race), so its tail id is
-        // not absorbed.
+        // Relayed heads must arrive via an accepted relay naming this sender
+        // (the same head may still come along an allowed path).
         if !self.path_ok(from, &addrs.0, level) {
             crate::rate_limited!(DEBUG, now.mono, addrs.0[0], "handshake refused: isolation, or not through one of our relays naming the peer", %from, peer = %peer_label(&peer, &addrs.0), ?level);
             return None;
@@ -646,14 +635,9 @@ impl Node {
             }
             Err(why) => {
                 crate::rate_limited!(DEBUG, now.mono, from.addr.ip(), "handshake head refused", %from, ?why);
-                refuse(ctl)
+                None
             }
         }
-    }
-
-    fn replayed(&self, from: Via<'_>) {
-        inc(&self.stats.handshakes_replayed);
-        tracing::debug!(%from, "handshake refused: timestamp is not newer than the last accepted handshake");
     }
 
     /// Feeds datagrams held under tail id `id` (taken once a head for `id`
@@ -667,7 +651,7 @@ impl Node {
     /// Race with a worker holding a tail as the head is stored: the head's
     /// worker writes the registry (`add_head`) before taking orphans, and the
     /// tail's worker re-reads the registry after holding (see
-    /// `Node::handle_msg1`). Both steps take the `orphan_tails` lock, which
+    /// `Node::unopened`). Both steps take the `orphan_tails` lock, which
     /// orders them: whichever takes it second sees the other's effect, so a
     /// held tail is always picked up by one of them.
     pub(crate) fn feed_orphans(
@@ -684,7 +668,7 @@ impl Node {
             let kind = self.pending_indexes.read().get(&id).cloned();
             match kind {
                 Some(PendingKind::Tail(crypto)) => {
-                    self.tail(now, via.as_via(), id, crypto, &o.bytes, false, out);
+                    self.handle_tail(now, via.as_via(), id, crypto, &o.bytes, out);
                 }
                 Some(PendingKind::Reply(session)) => {
                     self.handle_tail_copy(now, via.as_via(), session, &o.bytes, out);
@@ -718,10 +702,16 @@ impl Node {
         }
     }
 
+    fn replayed(&self, from: Via<'_>) {
+        inc(&self.stats.handshakes_replayed);
+        tracing::debug!(%from, "handshake refused: timestamp is not newer than the last accepted handshake");
+    }
+
     /// A datagram starting with the tail id `id` of a waiting head. Checks
     /// the path and opens the tail (AEAD, ML-KEM key validation) outside
-    /// `control`, so forged tails never take it; answers under it. Returns
-    /// false if the tail does not open (the caller tries it as a head).
+    /// `control`, so forged tails never take it (the head waits for its
+    /// real tail until it expires); answers under it. Returns false if the
+    /// tail does not open (the caller tries it as a head).
     pub(crate) fn handle_tail(
         &self,
         now: Now,
@@ -729,25 +719,6 @@ impl Node {
         id: u32,
         crypto: Arc<HeadCrypto>,
         buf: &[u8],
-        out: &mut dyn Transmit,
-    ) -> bool {
-        self.tail(now, from, id, crypto, buf, true, out)
-    }
-
-    /// [`Node::handle_tail`]; a tail that does not open counts against the
-    /// head's [`MAX_TAIL_FAILS`](super::halves::MAX_TAIL_FAILS) only if
-    /// `count` (not for orphans: they are bounded by the orphan caps and
-    /// tried once each, and a burst of forgeries held under a real tail id
-    /// must not drop the head before its real tail is tried).
-    #[allow(clippy::too_many_arguments)]
-    fn tail(
-        &self,
-        now: Now,
-        from: Via<'_>,
-        id: u32,
-        crypto: Arc<HeadCrypto>,
-        buf: &[u8],
-        count: bool,
         out: &mut dyn Transmit,
     ) -> bool {
         if !self.path_ok(from, &crypto.vpn_addrs, crypto.level) {
@@ -769,10 +740,6 @@ impl Node {
             }
             Err(e) => {
                 tracing::trace!(%from, error = %e, "a datagram for a waiting head is not its tail");
-                if count && crypto.failed() {
-                    self.note_now(now);
-                    self.control.lock().hs.by_index.forget_head_of(id, &crypto);
-                }
                 return false;
             }
         };
@@ -803,7 +770,7 @@ impl Node {
             return;
         };
         let e = *crypto.head.ephemeral();
-        // The taken tail id is absorbed unless answered.
+        // Unless answered, its ephemeral key is forgotten with it.
         let refuse = |ctl: &mut Control| ctl.hs.by_index.unlist_e(&e, id);
         let (peer, vpn_addrs, level) = (&crypto.peer, &crypto.vpn_addrs, crypto.level);
         let peer_static = *crypto.head.peer_static();
@@ -869,26 +836,18 @@ impl Node {
             Default::default()
         };
         let role = role_preference(
-            self.settings.load().am_lighthouse,
+            self.settings.am_lighthouse,
             vpn_addrs.iter().any(|a| ctl.lighthouse.is_static_host(*a)),
         );
-        let pki = self.pki.load_full();
+        let pki = self.pki.clone();
         let respond = msg1.respond(&pki.credential, (local_index, role), &cands, Pad2::Random);
-        let (mut p1, mut p2, completed) = match respond {
+        let (p1, p2, completed) = match respond {
             Ok(x) => x,
             Err(e) => {
                 crate::rate_limited!(WARN, now.mono, from.addr.ip(), "cannot answer a handshake", %from, peer = %peer_label(peer, vpn_addrs), error = %e);
                 return refuse(ctl);
             }
         };
-        if self.mask_index {
-            // Each part masks its own index, after its MAC (which skips it).
-            let key = crate::wire::index_key(&completed.peer_static);
-            if !crate::wire::mask_index(&key, &mut p1) || !crate::wire::mask_index(&key, &mut p2) {
-                tracing::error!(%from, "handshake message 2 too short to mask its index");
-                return refuse(ctl);
-            }
-        }
         #[cfg(test)]
         {
             crate::wiretap::record(crate::wiretap::Sent::Msg2, &p1);
@@ -1049,7 +1008,7 @@ impl Node {
             crate::rate_limited!(DEBUG, now.mono, vpn, "ignoring a certificate reply for another host", peer = %vpn);
             return;
         }
-        if self.pki.load().state.is_vpn_addr(addr) {
+        if self.pki.state.is_vpn_addr(addr) {
             return;
         }
         self.merge_offered(ctl, now, checked.book, out);
@@ -1085,7 +1044,7 @@ impl Node {
             peer.certificate.unsafe_networks(),
         );
         let ca_name = Self::ca_name_for(pki, &peer);
-        ConnectionState::from_completed(c, peer, my_cert, peer_networks, ca_name, self.mask_index)
+        ConnectionState::from_completed(c, peer, my_cert, peer_networks, ca_name)
     }
 
     /// Handles a datagram matching our round or certificate request `index`
@@ -1102,7 +1061,7 @@ impl Node {
         out: &mut dyn Transmit,
     ) -> bool {
         if let Some(addr) = from.direct_addr()
-            && !self.remote_allow.load().allow(addr.ip())
+            && !self.remote_allow.allow(addr.ip())
         {
             crate::rate_limited!(DEBUG, now.mono, addr.ip(), "handshake refused: lighthouse.remote_allow_list denies the address", %from);
             return true;
@@ -1118,7 +1077,7 @@ impl Node {
                 None => return false,
             }
         };
-        let pki = self.pki.load_full();
+        let pki = self.pki.clone();
         match got {
             Got::Held => {}
             Got::Cert(der) => {
@@ -1257,7 +1216,7 @@ impl Node {
             tracing::debug!(peer = %vpn, from = %via, "dropping handshake message 2: its round ended while the certificate was checked");
             return;
         }
-        let pki = self.pki.load_full();
+        let pki = self.pki.clone();
         let checked = match checked {
             Ok(c) => c,
             Err(e) => {
@@ -1424,7 +1383,7 @@ impl Node {
         out: &mut dyn Transmit,
     ) {
         let mut buf = vec![0u8; super::MTU + super::HEADROOM + super::TAILROOM];
-        let fw = self.firewall.load();
+        let fw = &self.firewall;
         for cp in store {
             if cp.firewall {
                 let fp = match ParsedPacket::parse(&cp.packet, false) {

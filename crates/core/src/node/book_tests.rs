@@ -63,7 +63,7 @@ fn new_key() -> Vec<u8> {
 /// Merges `cert` into node `i`'s book as an offer (a certificate reply or
 /// a sync answer would), acting on the outcome.
 fn offer(sim: &mut Sim, i: usize, cert: &Certificate) -> MergeOutcome {
-    let pki = sim.node(i).pki.load_full();
+    let pki = sim.node(i).pki.clone();
     let v = verify_for_book(pki.state.ca_pool(), cert.clone()).unwrap();
     sim.with_node(i, |n, now, out| {
         n.with_control(|c| n.merge_offered(c, now, v, out))
@@ -71,7 +71,7 @@ fn offer(sim: &mut Sim, i: usize, cert: &Certificate) -> MergeOutcome {
 }
 
 fn conntrack(sim: &Sim, i: usize) -> usize {
-    sim.node(i).firewall.load().conntrack_len()
+    sim.node(i).firewall.conntrack_len()
 }
 
 fn stat(sim: &Sim, i: usize, f: fn(&super::Stats) -> &std::sync::atomic::AtomicU64) -> u64 {
@@ -372,7 +372,7 @@ fn a_tail_is_checked_against_the_book_under_control() {
     assert!(!tails.borrow().is_empty());
     // A racing merge, without the eviction work (nothing to evict yet).
     let newer = sign(&ca, "b", "10.0.0.2/24", cb.not_before() + 5, new_key());
-    let pki = sim.node(a).pki.load_full();
+    let pki = sim.node(a).pki.clone();
     let v = verify_for_book(pki.state.ca_pool(), newer).unwrap();
     sim.node(a).with_control(|c| c.book.merge(v));
     let refused = stat(&sim, a, |s| &s.handshakes_superseded);
@@ -404,7 +404,7 @@ fn message_2_is_checked_against_the_book_under_control() {
         cb.not_before() + 5,
         Vec::new(),
     );
-    let pki = sim.node(a).pki.load_full();
+    let pki = sim.node(a).pki.clone();
     let v = verify_for_book(pki.state.ca_pool(), rev).unwrap();
     sim.node(a).with_control(|c| c.book.merge(v));
     let rejected = stat(&sim, a, |s| &s.handshakes_superseded);
@@ -594,7 +594,7 @@ fn an_expiring_ca_keeps_its_partition_and_loses_its_sessions() {
     // The expired CA's partition stays (its revocations would still
     // shadow), and is still advertised.
     assert_eq!(sim.node(a).book_snapshot().ca_ids().count(), 2);
-    let block = sim.node(a).book_block().0;
+    let block = sim.node(a).book_block();
     assert_eq!(block[0], 2, "both CAs advertised");
     let id = ca.ca.cert.ca_id();
     assert!(

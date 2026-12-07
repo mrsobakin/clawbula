@@ -516,9 +516,6 @@ pub struct ObfuscationConfig {
     pub junk_count: u32,
     /// `[min, max]` byte length range for junk datagrams.
     pub junk_size: [u16; 2],
-    /// Mask the 4-byte session index on outgoing packets so packets in a flow
-    /// share no plaintext bytes. Receivers always accept both forms.
-    pub mask_index: bool,
     /// `[min, max]` zero-padding bytes appended to encrypted IP packets
     /// (`[0, 0]` disables).
     pub pad_data: [u16; 2],
@@ -529,7 +526,6 @@ impl Default for ObfuscationConfig {
         ObfuscationConfig {
             junk_count: 0,
             junk_size: [40, 300],
-            mask_index: true,
             pad_data: [0, 0],
         }
     }

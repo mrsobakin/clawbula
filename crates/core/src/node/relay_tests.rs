@@ -649,9 +649,7 @@ fn relay_budget() {
     let Net {
         mut sim, r, a, b, ..
     } = relay_net(Opts::default());
-    let mut s = (**sim.node(r).settings.load()).clone();
-    s.relay_pps = 5;
-    sim.node(r).settings.store(std::sync::Arc::new(s));
+    sim.node(r).tweaks.set_relay_pps(5);
     kick(&mut sim, a, b, 5);
     let before = sim.node(r).stats.relay_forwarded.load(Ordering::Relaxed);
     for i in 0..20u16 {
@@ -758,9 +756,7 @@ fn a_follow_the_peer_never_hears_is_found() {
     sim.drop_fn = None;
     sim.add_nat(b, Duration::from_secs(30));
     for (x, l) in [(a, true), (b, false)] {
-        let mut s = (**sim.node(x).settings.load()).clone();
-        s.leads = Some(l);
-        sim.node(x).settings.store(std::sync::Arc::new(s));
+        sim.node(x).tweaks.set_leads(l);
     }
     let remote = |sim: &Sim, x: usize, y: usize| {
         sim.node(x)

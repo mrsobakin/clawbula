@@ -20,13 +20,12 @@
 //!
 //!   `counter`, `ack`, and `clock` are XORed with header protection; the AEAD
 //!   authenticates the unmasked header as AAD. The first plaintext byte is the
-//!   inner type ([`Inner`]). For session packets and message 2, `idx` may
-//!   optionally be masked (`obfuscation.mask_index`) with the receiver's
-//!   [`index_key`] so packets share no plaintext bytes; receivers accept both
-//!   masked and unmasked indices.
+//!   inner type ([`Inner`]). For session packets and message 2, `idx` is
+//!   always masked with the receiver's [`index_key`] so packets share no
+//!   plaintext bytes.
 //! - **Handshake message 1 heads** and **certificate requests**
 //!   (`handshake::cert_request`): carry no session header, are recognized by
-//!   length ([`MSG1_MIN`]..=[`MSG1_MAX`]) when the leading 4 bytes match no
+//!   length ([`MSG1_MIN`]`..=`[`MSG1_MAX`], i.e. [`HS_FLOOR`] to [`HS_MAX`]) when the leading 4 bytes match no
 //!   known session or pending index, and are distinguished by their trailing
 //!   MACs. Message 1 **tails** start with their unmasked, single-use tail id,
 //!   registered when the head was accepted. Certificate replies match by an
@@ -54,7 +53,7 @@
 )]
 
 use crate::crypto::TAG_LEN;
-use crate::crypto::hp::{HP_MASK_LEN, HP_SAMPLE_LEN, HpKey};
+use crate::crypto::hp::{Block, HP_MASK_LEN, HP_SAMPLE_LEN, HpKey};
 
 pub const INDEX_LEN: usize = 4;
 pub const HEADER_LEN: usize = INDEX_LEN + COUNTER_LEN + ACK_LEN + CLOCK_LEN;
@@ -125,22 +124,23 @@ pub fn get_relay_prefix(plain: &[u8]) -> Option<std::net::IpAddr> {
 
 // ---- handshake ------------------------------------------------------
 
-/// Minimum datagram size treated as a message 1 head or certificate request;
-/// shorter unknown-index datagrams are discarded as junk.
-pub const MSG1_MIN: usize = 400;
+/// Minimum datagram size treated as a message 1 head or certificate request
+/// (every initiator sends at least [`HS_FLOOR`]); shorter unknown-index
+/// datagrams are discarded as junk.
+pub const MSG1_MIN: usize = HS_FLOOR;
 /// Maximum size of every pre-session datagram (head, tail, certificate
 /// request, message 2 parts): with a relay hop, IPv6 and UDP it fits the
 /// IPv6 minimum MTU of 1,280 B.
 pub const MSG1_MAX: usize = 1100;
 pub const HS_MAX: usize = MSG1_MAX;
 const _: () = assert!(HS_MAX + RELAY_OVERHEAD + 40 + 8 <= 1280);
-/// Shortest head, tail or certificate request an initiator sends: every
-/// reply then fits on the first try (see `handshake::machine`).
+/// Shortest head, tail or certificate request: every reply then fits on the
+/// first try (see `handshake::machine`).
 pub const HS_FLOOR: usize = 933;
-/// Fixed bytes in a handshake payload: index (4), role (1), flags (1), cert
-/// length (2), candidate count (1). Payload 1 adds an 8-byte timestamp
+/// Fixed bytes in a handshake payload: index (4), role (1), cert length (2),
+/// candidate count (1). Payload 1 adds an 8-byte timestamp
 /// ([`HS_STAMP_LEN`]) and `ek1`'s length ([`EK1_LEN_LEN`]).
-pub const HS_PAYLOAD_FIXED: usize = 4 + 1 + 1 + 2 + 1;
+pub const HS_PAYLOAD_FIXED: usize = 4 + 1 + 2 + 1;
 pub const HS_STAMP_LEN: usize = 8;
 pub const EK1_LEN_LEN: usize = 2;
 /// The head without certificate, candidates, `ek1` and padding.
@@ -173,8 +173,8 @@ pub const X_MAX: usize = crate::crypto::noise::CTBOX_LEN - 56;
 pub const MAX_HANDSHAKE_CERT: usize = EK1_MAX - EK1_MIN;
 /// The largest candidate list body ([`MAX_CANDIDATES`](crate::node::path::MAX_CANDIDATES) IPv6 candidates).
 pub const MAX_CANDS_BODY: usize = crate::node::path::MAX_CANDIDATES * (1 + 16 + 2);
-const _: () = assert!(HEAD_BASE == 131 && TAIL_BASE == 20 && P1_BASE == 52 && P2_BASE == 1149);
-const _: () = assert!(EK1_MIN == 104 && EK1_MAX == 969 && X_MAX == 1048);
+const _: () = assert!(HEAD_BASE == 130 && TAIL_BASE == 20 && P1_BASE == 52 && P2_BASE == 1148);
+const _: () = assert!(EK1_MIN == 104 && EK1_MAX == 970 && X_MAX == 1048);
 const _: () = assert!(crate::cert::MAX_CERT_DER + MAX_CANDS_BODY <= MAX_HANDSHAKE_CERT);
 const _: () = assert!(P1_BASE + X_MIN >= INDEX_MASKED_MIN && P2_BASE - X_MAX >= INDEX_MASKED_MIN);
 
@@ -287,7 +287,7 @@ inner_types! {
     /// (`codec::BookGet`).
     BookGet = 0x0A, "book_get", true, false;
     /// `0x0B`: certificates and revocations (`codec::BookCerts`), answering
-    /// `BookGet` or pushed unsolicited (`clawbula book publish`).
+    /// `BookGet`.
     BookCerts = 0x0B, "book_certs", true, false;
 }
 
@@ -422,6 +422,49 @@ pub fn mask_index(key: &HpKey, buf: &mut [u8]) -> bool {
 #[inline]
 pub fn unmasked_index(key: &HpKey, buf: &[u8]) -> Option<u32> {
     Some(index(buf)? ^ index_mask(key, buf)?)
+}
+
+/// [`unmasked_index`] of a batch of datagrams under one key, with a single
+/// multi-block AES call ([`HpKey::mask_blocks`]) so the independent blocks
+/// pipeline instead of running one after another.
+#[derive(Debug, Default)]
+pub struct IndexBatch {
+    /// Each queued datagram's raw index, `None` if it is too short.
+    raw: Vec<Option<u32>>,
+    /// The samples of the datagrams with an index, in order.
+    samples: Vec<Block>,
+}
+
+impl IndexBatch {
+    pub fn clear(&mut self) {
+        self.raw.clear();
+        self.samples.clear();
+    }
+
+    /// Queues `buf` (nothing is read past its sample).
+    #[inline]
+    pub fn push(&mut self, buf: &[u8]) {
+        match (index(buf), sample(buf)) {
+            (Some(i), Some(s)) => {
+                self.raw.push(Some(i));
+                self.samples.push(Block::from(*s));
+            }
+            _ => self.raw.push(None),
+        }
+    }
+
+    /// The unmasked index of every queued datagram under `key`, in order.
+    pub fn unmask(&mut self, key: &HpKey) -> impl Iterator<Item = Option<u32>> + '_ {
+        key.mask_blocks(&mut self.samples);
+        let mut masks = self.samples.iter();
+        // Only datagrams with an index queued a sample: a short one takes
+        // no mask, so the rest stay aligned.
+        self.raw.iter().map(move |raw| {
+            let raw = (*raw)?;
+            let m = masks.next()?;
+            Some(raw ^ u32::from_be_bytes(*m.first_chunk()?))
+        })
+    }
 }
 
 /// Writes `index` to the first 4 bytes of `buf`, returning `false` without
@@ -650,6 +693,35 @@ mod tests {
         assert_eq!(unmasked_index(&key, &a[..INDEX_MASKED_MIN - 1]), None);
     }
 
+    /// A batch unmasks exactly what each datagram alone does, short ones
+    /// (no sample, or no index) included, across the pipeline width.
+    #[test]
+    fn index_batches_match_one_at_a_time() {
+        let key = index_key(&[7; 32]);
+        let mut bufs: Vec<Vec<u8>> = (0..19u32)
+            .map(|i| {
+                let mut b = vec![i as u8; MIN_SESSION_PACKET + i as usize];
+                assert!(put_index(&mut b, 0x1000 + i));
+                assert!(mask_index(&key, &mut b));
+                b
+            })
+            .collect();
+        bufs.insert(3, vec![1; INDEX_MASKED_MIN - 1]);
+        bufs.insert(11, vec![2; 2]);
+        let mut batch = IndexBatch::default();
+        for round in 0..2 {
+            batch.clear();
+            for b in &bufs {
+                batch.push(b);
+            }
+            let got: Vec<Option<u32>> = batch.unmask(&key).collect();
+            let want: Vec<Option<u32>> = bufs.iter().map(|b| unmasked_index(&key, b)).collect();
+            assert_eq!(got, want, "round {round}");
+            assert_eq!(want.iter().filter(|i| i.is_none()).count(), 2);
+            assert_eq!(want[0], Some(0x1000));
+        }
+    }
+
     #[test]
     fn acknowledgements() {
         let ack = |newest: u64| (newest + 1) as u32 & ACK_MASK;
@@ -671,8 +743,9 @@ mod tests {
     fn sizes() {
         assert_eq!(HEADER_LEN, 16);
         assert_eq!(MIN_SESSION_PACKET, 33);
-        assert_eq!(HEAD_BASE, 131);
-        assert_eq!(P2_BASE - X_MAX, 101);
+        assert_eq!(HEAD_BASE, 130);
+        assert_eq!(P2_BASE - X_MAX, 100);
+        assert_eq!(MSG1_MIN, HS_FLOOR);
         assert!(!is_msg1_len(MSG1_MIN - 1));
         assert!(is_msg1_len(MSG1_MIN) && is_msg1_len(MSG1_MAX));
         assert!(!is_msg1_len(MSG1_MAX + 1));

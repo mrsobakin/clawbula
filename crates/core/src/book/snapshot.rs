@@ -32,8 +32,10 @@ pub const SUMMARY_OVERHEAD: usize = 22;
 /// Most entries in one `BookSummary` (its count is one byte).
 pub const MAX_SUMMARY_COUNT: usize = 255;
 
-/// A `BookSummary` entry's wire `kind`: `0x04`/`0x06` for a certificate of
-/// an IPv4/IPv6 address, with `0x80` set for a revocation.
+/// An entry's `kind`, as hashed into the chain and held by a [`Cursor`]:
+/// `0x04`/`0x06` for a certificate of an IPv4/IPv6 address, with `0x80` set
+/// for a revocation. On the wire, a listing key carries the two halves
+/// apart (`keyless` and the address family tag, see `codec::book`).
 pub fn kind(keyless: bool, addr: IpAddr) -> u8 {
     let fam = match addr {
         IpAddr::V4(_) => 4,
@@ -54,9 +56,10 @@ fn addr_bytes(addr: &IpAddr) -> ([u8; 16], usize) {
     }
 }
 
-/// Length of a `BookSummary` entry: `kind(1) | addr(4|16) | nb(8) | fp8(8)`.
+/// Length of a `BookSummary` entry: `keyless(1) | fam(1) | addr(4|16) |
+/// nb(8) | fp8(8)`.
 pub fn summary_entry_len(addr: IpAddr) -> usize {
-    1 + addr_bytes(&addr).1 + 8 + 8
+    1 + 1 + addr_bytes(&addr).1 + 8 + 8
 }
 
 fn sha256(parts: &[&[u8]]) -> [u8; 32] {

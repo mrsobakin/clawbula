@@ -70,15 +70,15 @@ pub enum BookCommand {
         json: bool,
     },
     /// Admit certificates or key-less revocations (`clawbula-cert revoke`)
-    /// into the book, all or none, and push them to the lighthouses.
-    Publish {
+    /// into the book, all or none; peers learn of them by book sync.
+    Import {
         /// A PEM bundle of one or more certificates, or one DER certificate.
         #[arg(value_name = "FILE")]
         file: PathBuf,
         /// The control socket.
         #[arg(short, long, value_name = "PATH")]
         socket: Option<PathBuf>,
-        /// Publish certificates whose notBefore is more than 300s in the
+        /// Import certificates whose notBefore is more than 300s in the
         /// future. Such a certificate outranks the address's current one
         /// everywhere at once, leaving the host unreachable until then.
         /// (Revocations dated ahead need no flag: they take effect at once.)
@@ -326,7 +326,7 @@ fn book_inner(config: Option<&Path>, action: BookCommand) -> Result<(), String> 
             print!("{}", control::book::render_status(&v));
             Ok(())
         }
-        BookCommand::Publish {
+        BookCommand::Import {
             file,
             socket,
             force,
@@ -334,7 +334,7 @@ fn book_inner(config: Option<&Path>, action: BookCommand) -> Result<(), String> 
             let data = std::fs::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
             let ders =
                 control::book::read_certs(&data).map_err(|e| format!("{}: {e}", file.display()))?;
-            let req = control::publish_request(&ders, force);
+            let req = control::import_request(&ders, force);
             if req.len() >= control::MAX_REQUEST {
                 return Err(format!(
                     "{}: {} certificates are too many for one request, split the bundle",
@@ -346,11 +346,11 @@ fn book_inner(config: Option<&Path>, action: BookCommand) -> Result<(), String> 
             let v = parse(&path, &answer)?;
             if let Some(e) = v.get("error") {
                 return Err(format!(
-                    "publish failed: {}",
+                    "import failed: {}",
                     e.as_str().unwrap_or("unknown error")
                 ));
             }
-            print!("{}", control::book::render_publish(&v["ok"]));
+            print!("{}", control::book::render_import(&v["ok"]));
             Ok(())
         }
     }
@@ -520,39 +520,39 @@ mod tests {
                 json: true
             })
         );
-        let a = p(&["-c", "x.toml", "book", "publish", "revoked.crt"]).unwrap();
+        let a = p(&["-c", "x.toml", "book", "import", "revoked.crt"]).unwrap();
         assert_eq!(a.config, Some("x.toml".into()));
         assert_eq!(
             a.command,
-            book(BookCommand::Publish {
+            book(BookCommand::Import {
                 file: "revoked.crt".into(),
                 socket: None,
                 force: false
             })
         );
         assert_eq!(
-            p(&["book", "publish", "--force", "future.crt"])
+            p(&["book", "import", "--force", "future.crt"])
                 .unwrap()
                 .command,
-            book(BookCommand::Publish {
+            book(BookCommand::Import {
                 file: "future.crt".into(),
                 socket: None,
                 force: true
             })
         );
         assert_eq!(
-            p(&["book", "publish", "--socket=/s", "b.pem"])
+            p(&["book", "import", "--socket=/s", "b.pem"])
                 .unwrap()
                 .command,
-            book(BookCommand::Publish {
+            book(BookCommand::Import {
                 file: "b.pem".into(),
                 socket: Some("/s".into()),
                 force: false
             })
         );
         assert!(p(&["book"]).is_err());
-        assert!(p(&["book", "publish"]).is_err());
-        assert!(p(&["book", "publish", "a", "b"]).is_err());
+        assert!(p(&["book", "import"]).is_err());
+        assert!(p(&["book", "import", "a", "b"]).is_err());
         assert!(p(&["book", "status", "--stats"]).is_err());
         assert!(p(&["book", "nope"]).is_err());
         assert!(p(&["--nope"]).is_err());

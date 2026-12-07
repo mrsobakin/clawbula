@@ -18,51 +18,8 @@ use super::worker::{Bufs, HostCache, WorkerState};
 use super::{Node, SortKey, Transmit, inc};
 use crate::handshake::{cert_request, head_mac};
 use crate::packet::ParsedPacket;
-use crate::time::{Instant, Now};
+use crate::time::Now;
 use crate::wire::{self, HEADER_LEN, Inner};
-
-/// How soon a second unopenable datagram from the same source makes a lone
-/// PSK miss worth reporting.
-const PSK_MISS_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
-/// Sources whose last PSK miss is remembered.
-const MAX_PSK_MISSES: usize = 64;
-
-/// The last datagram of message 1 length no PSK opened, per source: when,
-/// and its first four bytes. Bounded at [`MAX_PSK_MISSES`] (expired entries
-/// go first, then the oldest). A leaf lock.
-#[derive(Default)]
-pub(crate) struct PskMisses(std::collections::HashMap<std::net::IpAddr, (Instant, u32)>);
-
-impl PskMisses {
-    /// Records a miss from `source` on a datagram starting with `prefix`.
-    /// True if a different datagram from the same source missed within
-    /// [`PSK_MISS_WINDOW`] (a round's head and tail: the likely PSK
-    /// mismatch); copies of one datagram (a tail along several paths) are
-    /// not a repeat.
-    fn note(&mut self, source: std::net::IpAddr, prefix: u32, now: Instant) -> bool {
-        let recent = |t: Instant| now.saturating_duration_since(t) < PSK_MISS_WINDOW;
-        let repeated = self
-            .0
-            .get(&source)
-            .is_some_and(|&(t, p)| recent(t) && p != prefix);
-        if !self.0.contains_key(&source) && self.0.len() >= MAX_PSK_MISSES {
-            self.0.retain(|_, (t, _)| recent(*t));
-            let oldest = self.0.iter().min_by_key(|(_, (t, _))| *t).map(|(a, _)| *a);
-            if self.0.len() >= MAX_PSK_MISSES
-                && let Some(a) = oldest
-            {
-                self.0.remove(&a);
-            }
-        }
-        self.0.insert(source, (now, prefix));
-        repeated
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-}
 
 impl Node {
     /// Processes a raw UDP datagram. `unmasked` carries a precomputed
@@ -103,7 +60,7 @@ impl Node {
         bufs: &mut Bufs,
         now: Now,
         via: Via<'_>,
-        mut unmasked: Option<Option<u32>>,
+        unmasked: Option<Option<u32>>,
         buf: &mut [u8],
         out: &mut dyn Transmit,
     ) {
@@ -112,40 +69,21 @@ impl Node {
             return;
         };
         // A derived alias of our network is just as much an overlay address.
-        if !via.is_relayed()
-            && self
-                .pki
-                .load()
-                .state
-                .in_vpn_networks_canonical(via.addr.ip())
-        {
+        if !via.is_relayed() && self.pki.state.in_vpn_networks_canonical(via.addr.ip()) {
             inc(&self.stats.rx_invalid);
             crate::rate_limited!(DEBUG, now.mono, via.addr.ip(), "dropping packets from an overlay address on the underlay", from = %via);
             return;
         }
-        // Senders may or may not mask indexes (`obfuscation.mask_index`). Try
-        // our own send mode first, then fall back to the other; leave `buf`
-        // untouched until a session matches.
-        let mut read = |masked: bool, buf: &[u8]| {
-            if masked {
-                *unmasked.get_or_insert_with(|| self.unmasked_index(buf))
-            } else {
-                Some(raw)
-            }
-        };
-        let first = read(self.mask_index, buf);
-        let mut idx = first;
-        let mut hi = idx.and_then(|i| cache.by_index(&self.hostmap, i).cloned());
-        if hi.is_none() {
-            idx = read(!self.mask_index, buf);
-            hi = idx.and_then(|i| cache.by_index(&self.hostmap, i).cloned());
-        }
+        // Session packets and our rounds' message 2 parts carry masked
+        // indexes; leave `buf` untouched until a session matches.
+        let idx = unmasked.unwrap_or_else(|| self.unmasked_index(buf));
+        let hi = idx.and_then(|i| cache.by_index(&self.hostmap, i).cloned());
         #[cfg(test)]
         if crate::wiretap::is_data(buf) {
             crate::wiretap::session(
                 std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
                 crate::wiretap::SessionObs::DataArrived {
-                    index: hi.as_ref().map_or(first.unwrap_or(raw), |h| h.local_index),
+                    index: hi.as_ref().map_or(idx.unwrap_or(raw), |h| h.local_index),
                 },
             );
         }
@@ -156,26 +94,26 @@ impl Node {
             }
             return;
         }
-        // A pending index: our round's message 2 parts (masked or not), or,
-        // never masked, a cert reply, a tail, or a refused head's tail. A
-        // datagram failing its index's checks may still be a head.
+        // A pending index: our round's message 2 parts (masked), or a cert
+        // reply, a tail or a copy of an answered tail (single-use ids, never
+        // masked). A datagram failing its index's checks may still be a head.
         let pending: [Option<(u32, PendingKind)>; 2] = {
             let p = self.pending_indexes.read();
-            let masked = [first, idx]
-                .into_iter()
-                .flatten()
-                .find(|&i| i != raw && matches!(p.get(&i), Some(PendingKind::Round(_))));
-            [
-                p.get(&raw).map(|k| (raw, k.clone())),
-                masked.and_then(|i| Some((i, p.get(&i)?.clone()))),
-            ]
+            let round = idx.and_then(|i| match p.get(&i) {
+                Some(k @ PendingKind::Round(_)) => Some((i, k.clone())),
+                _ => None,
+            });
+            let single = match p.get(&raw) {
+                Some(PendingKind::Round(_)) | None => None,
+                Some(k) => Some((raw, k.clone())),
+            };
+            [round, single]
         };
         // Only a datagram whose index stands for nothing may be a tail that
         // overtook its head.
-        let unmatched = pending[0].is_none();
+        let unmatched = pending.iter().all(Option::is_none);
         for (index, kind) in pending.into_iter().flatten() {
             let handled = match kind {
-                PendingKind::Drop => return,
                 PendingKind::Round(_) | PendingKind::CertReply => {
                     self.handle_msg2(now, via, index, buf, out)
                 }
@@ -343,9 +281,8 @@ impl Node {
                 return;
             }
             Inner::TestRequest => {
-                match crate::codec::book::decode_test_request(&buf[body.clone()]) {
-                    Ok(Some(block)) => self.on_book_block(now, hi, &block, out),
-                    Ok(None) => {}
+                match crate::codec::book::decode_block(&buf[body.clone()]) {
+                    Ok(block) => self.on_book_block(now, hi, &block, out),
                     Err(_) => inc(&self.stats.rx_invalid),
                 }
                 Body::Session(Packet::TestRequest)
@@ -373,9 +310,7 @@ impl Node {
                     inc(&self.stats.rx_invalid);
                     return;
                 };
-                if let Some(block) = block {
-                    self.on_book_block(now, hi, &block, out);
-                }
+                self.on_book_block(now, hi, &block, out);
                 if let Some(&seen) = seen.first() {
                     self.note_now(now);
                     let mut ctl = self.control.lock();
@@ -426,7 +361,7 @@ impl Node {
                 return;
             }
         };
-        let lighthouse = self.settings.load().am_lighthouse;
+        let lighthouse = self.settings.am_lighthouse;
         let move_heard = hi.path.move_heard(snap);
         let then = clawbula_machines::node::then(ask, from, hi.level, move_heard, lighthouse);
         if let Some(p) = then.answer {
@@ -437,22 +372,17 @@ impl Node {
                 // A reply carries the observed candidates and our book
                 // digests; a request (answering a request whose sender has
                 // not heard our latest move) carries only the digests.
-                // One load of the advert gives both the block and its
-                // generation, so a concurrent publish cannot mark a newer
-                // advert sent with an older block.
-                let (block, generation) = self.test_request_body();
+                let block = self.book_block();
                 let body = if p == Packet::TestReply {
                     let mut body = Vec::new();
-                    crate::codec::encode_cands(&mut body, via.direct_addr().as_slice());
-                    body.extend(block);
+                    let seen = via.direct_addr();
+                    crate::codec::book::encode_test_reply(&mut body, seen.as_slice(), &block);
                     body
                 } else {
                     block
                 };
                 let msg = Msg::new(super::send::test_kind(p), &body);
-                if self.send_to(now, on, snap, None, msg, &mut bufs.scratch, out) {
-                    on.advert_sent(generation);
-                }
+                self.send_to(now, on, snap, None, msg, &mut bufs.scratch, out);
             }
         }
         if let Some(ev) = then.path {
@@ -479,7 +409,7 @@ impl Node {
         else {
             return;
         };
-        let settings = self.settings.load();
+        let settings = &self.settings;
         let own = hi.vpn_addrs.iter().any(|a| settings.relays.contains(a));
         let relayed = Via {
             addr: via.addr,
@@ -508,7 +438,7 @@ impl Node {
         out: &mut dyn Transmit,
     ) {
         if let Some(addr) = via.direct_addr()
-            && !self.remote_allow.load().allow(addr.ip())
+            && !self.remote_allow.allow(addr.ip())
         {
             crate::rate_limited!(DEBUG, now.mono, addr.ip(), "handshake refused: lighthouse.remote_allow_list denies the address", from = %via);
             return;
@@ -521,7 +451,7 @@ impl Node {
             crate::rate_limited!(DEBUG, now.mono, source, "handshake refused: rate limited", from = %via, ?why);
             return;
         }
-        let pki = self.pki.load_full();
+        let pki = self.pki.clone();
         // `mac1` first (no DH), once: an exact copy of a known head needs
         // nothing more, and a head is then read under that PSK alone.
         let Some(maced) = head_mac(&pki.credential, buf) else {
@@ -563,8 +493,8 @@ impl Node {
     }
 
     /// A datagram of message 1 length whose MAC no accepted PSK verifies: a
-    /// certificate request, a tail that overtook its head (held briefly), or
-    /// a PSK mismatch.
+    /// certificate request, a tail that overtook its head (held briefly), a
+    /// stray tail or late `p2`, or a PSK mismatch.
     pub(super) fn unopened(
         &self,
         now: Now,
@@ -575,7 +505,7 @@ impl Node {
         out: &mut dyn Transmit,
     ) {
         if clawbula_machines::node::answers_cert_request(
-            self.settings.load().public,
+            self.settings.public,
             via.relay.is_some_and(|r| r.own),
         ) && self.answer_cert_request(now, via, pki, buf, out)
         {
@@ -607,31 +537,10 @@ impl Node {
                 return;
             }
         }
-        self.psk_miss(now, via, buf, pki);
-    }
-
-    /// Logs a datagram of message 1 length that no PSK opens. Stray tails
-    /// and late `p2`s share the head's length range, so a lone miss is only
-    /// a debug message; a different datagram from the same source missing
-    /// soon after (a round's head and tail) is the likely PSK mismatch, at
-    /// info.
-    fn psk_miss(&self, now: Now, via: Via<'_>, buf: &[u8], pki: &super::PkiSnapshot) {
+        // Stray tails and late `p2`s share the head's length range, so this
+        // is not evidence of a PSK mismatch on its own.
         let source = via.relay.map_or_else(|| via.addr.ip(), |r| r.stamp);
-        let prefix = wire::index(buf).unwrap_or(0);
-        let repeated = self.psk_misses.lock().note(source, prefix, now.mono);
-        let network_id = pki.credential.psks.network_id();
-        if repeated {
-            crate::rate_limited!(
-                INFO,
-                now.mono,
-                source,
-                "handshake refused: no pre-shared key matched",
-                from = %via,
-                network_id = %network_id
-            );
-        } else {
-            tracing::debug!(from = %via, network_id = %network_id, "no pre-shared key opens a datagram of message 1 length (or it is not a handshake)");
-        }
+        crate::rate_limited!(DEBUG, now.mono, source, "no pre-shared key opens a datagram of message 1 length (or it is not a handshake)", from = %via, network_id = %pki.credential.psks.network_id());
     }
 
     /// Statelessly replies to a valid certificate request along its arrival path.
@@ -695,7 +604,7 @@ impl Node {
                 return;
             }
         };
-        let firewall = self.firewall.load();
+        let firewall = &self.firewall;
         if let Err(reason) = firewall.check(
             now.mono,
             &fw,
@@ -901,34 +810,5 @@ impl clawbula_machines::node::Receive for SessionRx<'_, '_, '_> {
             Machines::Step(s) => s.event(Event::Tunnel(TunnelEvent::FirstRx(hi.local_index))),
             Machines::Apart(out) => self.node.on_first_rx(now, hi, *out),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn psk_misses_repeat_only_for_another_datagram_and_stay_bounded() {
-        let now = Instant::now();
-        let soon = now + Duration::from_millis(500);
-        let late = now + PSK_MISS_WINDOW;
-        let a: std::net::IpAddr = "198.51.100.1".parse().unwrap();
-        let mut m = PskMisses::default();
-        assert!(!m.note(a, 7, now), "a lone miss");
-        assert!(!m.note(a, 7, soon), "a copy of it along another path");
-        assert!(m.note(a, 8, soon), "another datagram: a head and its tail");
-        assert!(!m.note(a, 9, late + Duration::from_millis(500)), "too late");
-        // Busy nodes keep other sources' misses, within the bound.
-        for i in 0..200u32 {
-            let src = std::net::IpAddr::from(std::net::Ipv4Addr::from(0xcb00_7100 + i));
-            m.note(src, 1, soon);
-            assert!(m.len() <= MAX_PSK_MISSES);
-        }
-        let b: std::net::IpAddr = "192.0.2.1".parse().unwrap();
-        m.note(b, 1, soon);
-        assert!(m.note(b, 2, soon), "a fresh source after eviction");
-        assert_eq!(m.len(), MAX_PSK_MISSES);
     }
 }

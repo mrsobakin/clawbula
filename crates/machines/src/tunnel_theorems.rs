@@ -412,8 +412,8 @@ pub open spec fn calm_env<A, C>(v: Snapshot<A, C>, out: Seq<Action>, v2: Snapsho
     ) > 0
 }
 
-pub open(crate) spec fn budget<A, C>(t: Tunnel, v: Snapshot<A, C>) -> B6 {
-    b6(t, v, Seq::empty())
+pub open(crate) spec fn budget<A, C>(t: Tunnel, v: Snapshot<A, C>) -> B5 {
+    b5(t, v, Seq::empty())
 }
 
 pub open(crate) spec fn calm_tick<A, C>(
@@ -552,22 +552,21 @@ pub proof fn calm_forever<A, C>(ts: Seq<Tunnel>, vs: Seq<Snapshot<A, C>>, outs: 
 // Supporting lemmas (proved, not trusted)
 // ===================================================================
 
-pub open spec fn bounded(b: B6) -> bool {
+pub open spec fn bounded(b: B5) -> bool {
     &&& 0 <= b.0 <= 1
     &&& 0 <= b.1 <= CONFIRM_TRIES
     &&& 0 <= b.2 <= 1
     &&& 0 <= b.3 <= 1
-    &&& 0 <= b.4 <= 1
-    &&& 0 <= b.5 <= 513
+    &&& 0 <= b.4 <= 513
 }
 
 /// Mixed-radix encoding of the lexicographic budget as one natural number.
-pub open spec fn enc(b: B6) -> int {
-    b.0 * 24672 + b.1 * 4112 + b.2 * 2056 + b.3 * 1028 + b.4 * 514 + b.5
+pub open spec fn enc(b: B5) -> int {
+    b.0 * 12336 + b.1 * 2056 + b.2 * 1028 + b.3 * 514 + b.4
 }
 
 /// Each step sends at most `MAX_ACTIONS` times, so ranks scale by it.
-pub open spec fn rank(b: B6) -> int {
+pub open spec fn rank(b: B5) -> int {
     MAX_ACTIONS * enc(b)
 }
 
@@ -579,7 +578,7 @@ pub proof fn lemma_budget_bounded<A, C>(t: Tunnel, v: Snapshot<A, C>)
 {
 }
 
-pub proof fn lemma_rank(a: B6, b: B6)
+pub proof fn lemma_rank(a: B5, b: B5)
     requires
         bounded(a),
         bounded(b),

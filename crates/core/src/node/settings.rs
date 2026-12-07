@@ -258,16 +258,58 @@ pub struct RuntimeSettings {
     pub public: bool,
     /// Configured lighthouses used as relays (empty on a lighthouse itself).
     pub relays: Vec<IpAddr>,
-    /// Per-peer relay packet rate limit ([`RELAY_MAX_PPS`]; lowered in tests).
-    pub relay_pps: u64,
     pub junk: Junk,
     /// Minimum spacing between time-based rekey attempts (longer than handshake
     /// timeout so a failed attempt finishes first).
     pub rekey_retry: Duration,
-    #[cfg(test)]
-    pub no_rounds: bool,
-    #[cfg(test)]
-    pub leads: Option<bool>,
+}
+
+/// Test-only overrides of fixed settings, changed while a node runs.
+#[cfg(test)]
+#[derive(Debug)]
+pub struct Tweaks {
+    /// Runs no path rounds of its own, as a hub.
+    pub no_rounds: std::sync::atomic::AtomicBool,
+    /// Overrides who leads path promotion: 0 computed, 1 follows, 2 leads.
+    pub leads: std::sync::atomic::AtomicU8,
+    /// Per-peer relay packet rate limit (lowered from [`RELAY_MAX_PPS`]).
+    pub relay_pps: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+impl Default for Tweaks {
+    fn default() -> Tweaks {
+        Tweaks {
+            no_rounds: Default::default(),
+            leads: Default::default(),
+            relay_pps: std::sync::atomic::AtomicU64::new(RELAY_MAX_PPS),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Tweaks {
+    pub fn set_no_rounds(&self, on: bool) {
+        self.no_rounds
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_leads(&self, leads: bool) {
+        self.leads
+            .store(1 + u8::from(leads), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn set_relay_pps(&self, pps: u64) {
+        self.relay_pps
+            .store(pps, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn leads(&self) -> Option<bool> {
+        match self.leads.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            n => Some(n == 2),
+        }
+    }
 }
 
 impl RuntimeSettings {
@@ -283,7 +325,6 @@ impl RuntimeSettings {
             } else {
                 cfg.lighthouse.hosts.clone()
             },
-            relay_pps: RELAY_MAX_PPS,
             junk: Junk {
                 count: cfg.obfuscation.junk_count,
                 size: (
@@ -293,10 +334,6 @@ impl RuntimeSettings {
             },
             // Exceed the handshake timeout so the previous attempt has finished.
             rekey_retry: HandshakeConfig::default().timeout() + Duration::from_secs(1),
-            #[cfg(test)]
-            no_rounds: false,
-            #[cfg(test)]
-            leads: None,
         }
     }
 }

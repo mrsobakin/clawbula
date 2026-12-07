@@ -73,38 +73,33 @@ fn data_padding() {
     );
 }
 
+/// Every session packet's index is masked: none shows the receiver's
+/// index in the clear, and each unmasks to it under the receiver's key.
 #[test]
-fn index_masking_is_each_senders() {
-    let cfg = |on: bool| format!("[obfuscation]\nmask_index = {on}\n");
-    for (a_on, b_on) in [(true, true), (true, false), (false, true), (false, false)] {
-        for a_starts in [true, false] {
-            let (mut sim, a, b) = pair_of(&cfg(a_on), &cfg(b_on));
-            let (x, y) = if a_starts { (a, b) } else { (b, a) };
-            assert!(sim.ping_pong(x, y, 1, 1), "{a_on} {b_on} {a_starts}");
-            let seen = tap(&mut sim);
-            for n in 2..6 {
-                assert!(sim.ping_pong(x, y, 1, n));
-            }
-            let (ip_a, ip_b) = (ip("10.0.0.1"), ip("10.0.0.2"));
-            for (to, from_ip, masked) in [(a, ip_b, b_on), (b, ip_a, a_on)] {
-                let index = sim
-                    .node(to)
-                    .hostmap
-                    .by_vpn_addr(from_ip)
-                    .unwrap()
-                    .local_index;
-                let addr = sim.nodes[to].addr;
-                let shown: Vec<_> = seen
-                    .borrow()
-                    .iter()
-                    .filter(|d| d.dst == addr)
-                    .map(|d| wire::index(&d.data))
-                    .collect();
-                assert!(shown.len() >= 4);
-                assert!(
-                    shown.iter().all(|i| (*i == Some(index)) != masked),
-                    "{a_on} {b_on} {a_starts}"
-                );
+fn indexes_are_always_masked() {
+    for a_starts in [true, false] {
+        let (mut sim, a, b) = pair("");
+        let (x, y) = if a_starts { (a, b) } else { (b, a) };
+        assert!(sim.ping_pong(x, y, 1, 1), "{a_starts}");
+        let seen = tap(&mut sim);
+        for n in 2..6 {
+            assert!(sim.ping_pong(x, y, 1, n));
+        }
+        let (ip_a, ip_b) = (ip("10.0.0.1"), ip("10.0.0.2"));
+        for (to, from_ip) in [(a, ip_b), (b, ip_a)] {
+            let node = sim.node(to);
+            let index = node.hostmap.by_vpn_addr(from_ip).unwrap().local_index;
+            let addr = sim.nodes[to].addr;
+            let datagrams: Vec<Vec<u8>> = seen
+                .borrow()
+                .iter()
+                .filter(|d| d.dst == addr)
+                .map(|d| d.data.clone())
+                .collect();
+            assert!(datagrams.len() >= 4, "{a_starts}");
+            for d in &datagrams {
+                assert_ne!(wire::index(d), Some(index), "{a_starts}");
+                assert_eq!(wire::unmasked_index(&node.index_key, d), Some(index));
             }
         }
     }
@@ -504,7 +499,8 @@ fn many_hosts_behind_one_address() {
         for step in 0..1300 {
             if with_flood {
                 for _ in 0..100 {
-                    let mut data = vec![0u8; 600];
+                    // Of message 1 length, so each is tried as a head.
+                    let mut data = vec![0u8; wire::MSG1_MIN + 67];
                     crate::random::bytes(&mut data);
                     sim.queue.push_back(Datagram {
                         src: attacker,

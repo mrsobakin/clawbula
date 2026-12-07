@@ -48,7 +48,7 @@ impl Node {
             return;
         }
         let path = self.current_class(hi);
-        let psks = &self.pki.load().credential.psks;
+        let psks = &self.pki.credential.psks;
         let fallback_psk = !psks.is_primary(hi.cs.psk_id);
         let msg = if ctl.lighthouse.is_any_lighthouse_addr(&hi.vpn_addrs) {
             "lighthouse reachable"

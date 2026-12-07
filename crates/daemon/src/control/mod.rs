@@ -5,11 +5,11 @@
 //!
 //! - `status` returns [`clawbula_net::Status`].
 //! - `book status` returns [`clawbula_core::node::BookStatus`].
-//! - `book publish [--force] <hex-der> [<hex-der>...]` admits the
+//! - `book import [--force] <hex-der> [<hex-der>...]` admits the
 //!   certificates or key-less revocations (all or none) and returns
-//!   `{"ok": PublishReport}` or `{"error": "..."}`. Without `--force`, a
+//!   `{"ok": ImportReport}` or `{"error": "..."}`. Without `--force`, a
 //!   certificate whose `notBefore` is more than 300s in the future is
-//!   refused (see `Node::book_publish`).
+//!   refused (see `Node::book_import`).
 //!
 //! Anything else returns `{"error": "..."}`. A single thread handles
 //! connections sequentially with short per-connection timeouts.
@@ -164,7 +164,7 @@ fn answer(stream: UnixStream, src: &StatusSource) -> io::Result<()> {
         Ok(Request::BookStatus) => {
             serde_json::to_string(&src.book_status()).map_err(io::Error::other)?
         }
-        Ok(Request::BookPublish { ders, force }) => match src.book_publish(ders, force) {
+        Ok(Request::BookImport { ders, force }) => match src.book_import(ders, force) {
             Ok(report) => serde_json::json!({ "ok": report }).to_string(),
             Err(e) => error(&e),
         },
@@ -183,7 +183,7 @@ fn error(e: &str) -> String {
 pub enum Request {
     Status,
     BookStatus,
-    BookPublish {
+    BookImport {
         /// DER certificates, in order.
         ders: Vec<Vec<u8>>,
         /// Admit certificates whose `notBefore` lies in the future.
@@ -201,22 +201,22 @@ pub fn parse(line: &str) -> Result<Request, String> {
     match words.as_slice() {
         ["status"] => Ok(Request::Status),
         ["book", "status"] => Ok(Request::BookStatus),
-        ["book", "publish", rest @ ..] => {
+        ["book", "import", rest @ ..] => {
             let (force, certs) = match rest {
                 [FORCE, certs @ ..] => (true, certs),
                 certs => (false, certs),
             };
             if certs.is_empty() {
-                return Err("book publish: no certificate".into());
+                return Err("book import: no certificate".into());
             }
             certs
                 .iter()
                 .enumerate()
                 .map(|(i, h)| {
-                    hex::decode(h).map_err(|e| format!("book publish: certificate {}: {e}", i + 1))
+                    hex::decode(h).map_err(|e| format!("book import: certificate {}: {e}", i + 1))
                 })
                 .collect::<Result<_, _>>()
-                .map(|ders| Request::BookPublish { ders, force })
+                .map(|ders| Request::BookImport { ders, force })
         }
         _ => Err(format!("unknown request {:?}", echo(line.trim()))),
     }
@@ -234,13 +234,13 @@ fn echo(s: &str) -> &str {
     &s[..end]
 }
 
-/// The `book publish` flag admitting future-dated certificates (never valid
+/// The `book import` flag admitting future-dated certificates (never valid
 /// hex, so never a certificate).
 const FORCE: &str = "--force";
 
-/// Encodes a `book publish` request line (without the newline).
-pub fn publish_request(ders: &[Vec<u8>], force: bool) -> String {
-    let mut s = String::from("book publish");
+/// Encodes a `book import` request line (without the newline).
+pub fn import_request(ders: &[Vec<u8>], force: bool) -> String {
+    let mut s = String::from("book import");
     if force {
         s.push(' ');
         s.push_str(FORCE);
@@ -288,8 +288,8 @@ mod tests {
         assert_eq!(parse(" status "), Ok(Request::Status));
         assert_eq!(parse("book status\n"), Ok(Request::BookStatus));
         assert_eq!(
-            parse("book  publish 00ff a1\n"),
-            Ok(Request::BookPublish {
+            parse("book  import 00ff a1\n"),
+            Ok(Request::BookImport {
                 ders: vec![vec![0, 0xff], vec![0xa1]],
                 force: false
             })
@@ -297,39 +297,39 @@ mod tests {
         let ders = vec![vec![1, 2, 3], vec![0xde, 0xad]];
         for force in [false, true] {
             assert_eq!(
-                parse(&format!("{}\n", publish_request(&ders, force))),
-                Ok(Request::BookPublish {
+                parse(&format!("{}\n", import_request(&ders, force))),
+                Ok(Request::BookImport {
                     ders: ders.clone(),
                     force
                 })
             );
         }
         assert_eq!(
-            publish_request(&ders, true),
-            "book publish --force 010203 dead"
+            import_request(&ders, true),
+            "book import --force 010203 dead"
         );
         assert!(
-            parse("book publish\n")
+            parse("book import\n")
                 .unwrap_err()
                 .contains("no certificate")
         );
         assert!(
-            parse("book publish --force\n")
+            parse("book import --force\n")
                 .unwrap_err()
                 .contains("no certificate")
         );
         // The flag goes first; anywhere else it is a bad certificate.
         assert!(
-            parse("book publish 00 --force\n")
+            parse("book import 00 --force\n")
                 .unwrap_err()
                 .contains("certificate 2")
         );
         assert!(
-            parse("book publish 00 zz\n")
+            parse("book import 00 zz\n")
                 .unwrap_err()
                 .contains("certificate 2")
         );
-        assert!(parse("book publish abc\n").is_err());
+        assert!(parse("book import abc\n").is_err());
         assert!(parse("book\n").unwrap_err().contains("unknown request"));
         // An unknown request is echoed back cut to 64 bytes.
         let junk = format!("{}\n", "é".repeat(100));
@@ -341,14 +341,14 @@ mod tests {
         assert!(parse("status x\n").is_err());
         assert!(parse("\n").is_err());
         // A line cut off at the limit is refused, a full one is not.
-        let long = format!("book publish {}", "00".repeat(MAX_REQUEST));
+        let long = format!("book import {}", "00".repeat(MAX_REQUEST));
         assert!(
             parse(&long[..MAX_REQUEST])
                 .unwrap_err()
                 .contains("longer than")
         );
-        let fits = format!("book publish {}\n", "00".repeat((MAX_REQUEST - 14) / 2));
+        let fits = format!("book import {}\n", "00".repeat((MAX_REQUEST - 13) / 2));
         assert!(fits.len() <= MAX_REQUEST);
-        assert!(matches!(parse(&fits), Ok(Request::BookPublish { .. })));
+        assert!(matches!(parse(&fits), Ok(Request::BookImport { .. })));
     }
 }

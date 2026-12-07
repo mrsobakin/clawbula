@@ -402,7 +402,7 @@ impl Node {
         dst: SocketAddr,
         out: &mut dyn Transmit,
     ) {
-        let settings = self.settings.load();
+        let settings = &self.settings;
         if settings.junk.count > 0 {
             tracing::trace!(udp_addr = %dst, "probably a new flow, junk first");
             settings.junk.send(|d| out.send_udp(dst, d));
@@ -521,7 +521,7 @@ impl Node {
     }
 
     fn queue_rekey(&self, now: Now, hi: &Session, why: super::tunnel::Why) {
-        if !hi.take_rekey_try(now.mono, self.settings.load().rekey_retry) {
+        if !hi.take_rekey_try(now.mono, self.settings.rekey_retry) {
             return;
         }
         let mut q = self.rekeys.lock();
@@ -557,18 +557,14 @@ impl Node {
         buf: &mut [u8],
         out: &mut dyn Transmit,
     ) {
-        let (body, generation) = self.test_request_body();
+        let body = self.book_block();
         let msg = Msg::new(Inner::TestRequest, &body);
-        if self.send_to(now, hi, snap, None, msg, buf, out) {
-            hi.advert_sent(generation);
-        }
+        self.send_to(now, hi, snap, None, msg, buf, out);
     }
 
     /// Sends a keepalive (`TestRequest` if our latest move is still unheard, else
     /// `TestReply`; see [`clawbula_machines::node::keepalive`]). A request
-    /// carries our `book_block`; a reply carries `0x00 | book_block` only
-    /// while the advert is due on this session ([`Session::advert_due`]).
-    /// The session counts the advert sent only if the packet went out.
+    /// carries our `book_block`, a reply no candidates and the block.
     pub(crate) fn send_keepalive(
         &self,
         now: Now,
@@ -579,18 +575,15 @@ impl Node {
         out: &mut dyn Transmit,
     ) {
         let kind = test_kind(clawbula_machines::node::keepalive(heard));
-        let (body, generation) = match kind {
-            Inner::TestRequest => {
-                let (b, g) = self.test_request_body();
-                (b, Some(g))
-            }
-            _ => self.keepalive_body(hi),
+        let block = self.book_block();
+        let body = if kind == Inner::TestRequest {
+            block
+        } else {
+            let mut b = Vec::with_capacity(1 + block.len());
+            crate::codec::book::encode_test_reply(&mut b, &[], &block);
+            b
         };
-        if self.send_to(now, hi, snap, None, Msg::new(kind, &body), buf, out)
-            && let Some(g) = generation
-        {
-            hi.advert_sent(g);
-        }
+        self.send_to(now, hi, snap, None, Msg::new(kind, &body), buf, out);
     }
 
     /// Sends `msg` on the primary session for `vpn`, or starts a handshake and
@@ -620,7 +613,7 @@ impl Node {
         if let Some(hi) = live {
             let mut buf = vec![0u8; msg.buf_len()];
             let snap = hi.path.load();
-            self.on_tunnel_send(now, &self.settings.load(), &hi, &snap);
+            self.on_tunnel_send(now, &self.settings, &hi, &snap);
             self.send_to(now, &hi, &snap, None, msg, &mut buf, out);
         }
     }
@@ -649,7 +642,7 @@ impl Node {
     }
 
     pub(crate) fn reject_inside(&self, packet: &[u8], reject: &mut [u8], out: &mut dyn Transmit) {
-        if !self.firewall.load().outbound_send_reject() {
+        if !self.firewall.outbound_send_reject() {
             return;
         }
         if let Some(n) = create_reject_packet(packet, reject) {
@@ -681,7 +674,7 @@ impl Node {
         scratch: &mut [u8],
         out: &mut dyn Transmit,
     ) {
-        if !self.firewall.load().inbound_send_reject() {
+        if !self.firewall.inbound_send_reject() {
             return;
         }
         let Some(n) = create_reject_packet(packet, reject) else {

@@ -162,7 +162,7 @@ pub struct Worker {
     node: Arc<Node>,
     st: WorkerState,
     /// The indexes of the batch being handled ([`Worker::handle_udp_batch`]).
-    indexes: Vec<Option<u32>>,
+    indexes: crate::wire::IndexBatch,
 }
 
 impl Worker {
@@ -179,7 +179,7 @@ impl Worker {
                 },
             },
             node,
-            indexes: Vec::new(),
+            indexes: Default::default(),
         }
     }
 
@@ -237,8 +237,8 @@ impl Worker {
     }
 
     /// Processes a batch of UDP datagrams visited deterministically by `each`.
-    /// When `obfuscation.mask_index` is enabled, unmasks all indexes in a first
-    /// pass so independent AES blocks pipeline across the batch.
+    /// A first pass unmasks every index with one multi-block AES call
+    /// ([`crate::wire::IndexBatch`]), so the independent blocks pipeline.
     #[inline]
     pub fn handle_udp_batch(
         &mut self,
@@ -250,12 +250,10 @@ impl Worker {
         if node.is_retired() {
             return;
         }
-        let indexes = &mut self.indexes;
-        indexes.clear();
-        if node.mask_index {
-            each(&mut |_, buf| indexes.push(node.unmasked_index(buf)));
-        }
-        let mut indexes = indexes.iter().copied();
+        let batch = &mut self.indexes;
+        batch.clear();
+        each(&mut |_, buf| batch.push(buf));
+        let mut indexes = batch.unmask(&node.index_key);
         let st = &mut self.st;
         each(&mut |from, buf| node.handle_udp(st, now, from, indexes.next(), buf, out));
     }

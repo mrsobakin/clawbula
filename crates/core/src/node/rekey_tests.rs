@@ -159,8 +159,11 @@ fn traffic_flows_across_rekeys_without_loss() {
         for i in [a, b] {
             assert!(sim.node(i).tunnels_by_index().len() <= 2);
         }
-        assert_eq!(stat(&sim, a, |s| &s.sessions_expired), 0);
-        assert_eq!(stat(&sim, b, |s| &s.sessions_expired), 0);
+        // Only a switch's `previous` expires (at `REJECT_AFTER_TIME`,
+        // unless the next switch evicts it first), never the primary.
+        for i in [a, b] {
+            assert!(stat(&sim, i, |s| &s.sessions_expired) <= n);
+        }
     }
 }
 
@@ -279,7 +282,11 @@ fn packets_in_flight_during_the_switch_are_delivered() {
     assert_eq!(sim.nodes[b].take_tun(), vec![pa]);
     assert_eq!(sim.nodes[a].take_tun(), vec![pb]);
     assert!(sim.ping_pong(a, b, 3, 4));
+    // The old sessions stay as `previous` until they expire (or a later
+    // switch evicts them).
     sim.advance(secs(30), ms(500));
+    assert!(sim.node(a).hostmap.by_index(old_a.local_index).is_some());
+    sim.advance(super::conn_state::REJECT_AFTER_TIME, ms(500));
     assert!(sim.node(a).hostmap.by_index(old_a.local_index).is_none());
     assert!(sim.node(b).hostmap.by_index(old_b.local_index).is_none());
     assert!(sim.ping_pong(a, b, 5, 6));
@@ -785,8 +792,8 @@ fn forged_message_1_is_refused_and_changes_nothing() {
     let (mut sim, a, b) = pair("");
     assert!(sim.ping_pong(a, b, 1, 2));
     let old_b = primary(&sim, b, a);
-    let a_cred = sim.node(a).pki.load().credential.clone();
-    let b_key = *sim.node(b).pki.load().credential.keys.public();
+    let a_cred = sim.node(a).pki.credential.clone();
+    let b_key = *sim.node(b).pki.credential.keys.public();
     let a_key = *a_cred.keys.public();
     let replay_before = sim.node(b).with_control(|c| c.hs.replay.last(&a_key));
     let sessions = sim.node(b).tunnels_by_index().len();
@@ -871,7 +878,7 @@ fn simultaneous_open_converges_on_one_session() {
 #[test]
 fn backward_clock_jump_recovers_without_wedging_hs_time() {
     let (mut sim, a, b) = pair("");
-    let a_key = *sim.node(a).pki.load().credential.keys.public();
+    let a_key = *sim.node(a).pki.credential.keys.public();
 
     // Small backward step (up to and including MAX_CLOCK_SKEW) stays strictly monotonic;
     // stepping past MAX_CLOCK_SKEW resets to `now`.
@@ -957,7 +964,7 @@ fn held_message_1(sim: &mut Sim, a: usize, b: usize) -> Vec<Datagram> {
     m1
 }
 
-fn registry_ok(sim: &Sim, i: usize) -> (usize, usize, usize) {
+fn registry_ok(sim: &Sim, i: usize) -> (usize, usize) {
     sim.node(i).with_control(|c| {
         c.hs.by_index.check().unwrap();
         c.hs.by_index.halves()
@@ -971,7 +978,7 @@ fn only_exact_tail_copies_get_p2_again() {
     let now = sim.now;
     let first = inject_all(&mut sim, b, &m1, None, now);
     assert_eq!(first.len(), 2);
-    assert_eq!(registry_ok(&sim, b), (0, 1, 0), "one answered message 1");
+    assert_eq!(registry_ok(&sim, b), (0, 1), "one answered message 1");
     let p2 = &first[1].1;
     let tail = &m1[1];
     // Not the tail: truncated, extended, or altered (same length, another
@@ -1011,7 +1018,7 @@ fn only_exact_tail_copies_get_p2_again() {
     }
     sim.run();
     assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 3, 4));
-    assert_eq!(registry_ok(&sim, b), (0, 0, 0));
+    assert_eq!(registry_ok(&sim, b), (0, 0));
     let now = sim.now;
     assert!(inject(&mut sim, b, tail, now).is_empty());
 }
@@ -1022,9 +1029,9 @@ fn a_head_waits_for_its_tail_only_so_long() {
     let m1 = held_message_1(&mut sim, a, b);
     let now = sim.now;
     // A head alone gets nothing and changes no replay state.
-    let key = *sim.node(a).pki.load().credential.keys.public();
+    let key = *sim.node(a).pki.credential.keys.public();
     assert!(inject(&mut sim, b, &m1[0], now).is_empty());
-    assert_eq!(registry_ok(&sim, b), (1, 0, 0));
+    assert_eq!(registry_ok(&sim, b), (1, 0));
     assert_eq!(sim.node(b).with_control(|c| c.hs.replay.last(&key)), None);
     // Copies of it along other paths are recorded, not answered.
     for port in [1, 2, 3, 4, 5] {
@@ -1035,12 +1042,12 @@ fn a_head_waits_for_its_tail_only_so_long() {
         };
         assert!(inject(&mut sim, b, &d, now).is_empty());
     }
-    assert_eq!(registry_ok(&sim, b), (1, 0, 0));
+    assert_eq!(registry_ok(&sim, b), (1, 0));
     // A tail after the head expired gets nothing.
     sim.drop_fn = Some(Box::new(|_| true));
     sim.advance(super::handshake_mgr::HALF_TTL + ms(100), ms(100));
     sim.drop_fn = None;
-    assert_eq!(registry_ok(&sim, b), (0, 0, 0));
+    assert_eq!(registry_ok(&sim, b), (0, 0));
     let now = sim.now;
     assert!(inject(&mut sim, b, &m1[1], now).is_empty());
     assert!(sim.node(b).tunnels_by_index().is_empty());
@@ -1125,7 +1132,7 @@ fn a_tail_that_overtakes_its_head_is_answered() {
     let sent = inject(&mut sim, b, &m1[0], now);
     assert_eq!(sent.len(), 2, "p1 and p2 once the head comes");
     assert_eq!(sim.node(b).orphan_tails.lock().len(), 0);
-    assert_eq!(registry_ok(&sim, b), (0, 1, 0));
+    assert_eq!(registry_ok(&sim, b), (0, 1));
     let src = sim.nodes[b].addr;
     for (dst, data) in sent {
         sim.queue.push_back(Datagram { src, dst, data });
@@ -1213,8 +1220,8 @@ fn with_data(d: &Datagram, data: Vec<u8>) -> Datagram {
 fn an_invalid_ml_kem_key_is_refused_at_the_node() {
     use crate::handshake::{Fixed, Initiator, Pad};
     let (mut sim, a, b) = pair("");
-    let a_cred = sim.node(a).pki.load().credential.clone();
-    let b_key = *sim.node(b).pki.load().credential.keys.public();
+    let a_cred = sim.node(a).pki.credential.clone();
+    let b_key = *sim.node(b).pki.credential.keys.public();
     let a_key = *a_cred.keys.public();
     let fixed = Fixed {
         bad_ek: true,
@@ -1245,7 +1252,7 @@ fn an_invalid_ml_kem_key_is_refused_at_the_node() {
     assert!(sim.node(b).tunnels_by_index().is_empty());
     assert_eq!(sim.node(b).with_control(|c| c.hs.replay.last(&a_key)), None);
     // The head is taken; its tail id is absorbed, so copies change nothing.
-    assert_eq!(registry_ok(&sim, b), (0, 0, 1));
+    assert_eq!(registry_ok(&sim, b), (0, 0));
     assert!(
         inject(
             &mut sim,
@@ -1265,26 +1272,20 @@ fn an_invalid_ml_kem_key_is_refused_at_the_node() {
 }
 
 #[test]
-fn failed_tails_drop_their_head() {
-    for forged in [
-        super::halves::MAX_TAIL_FAILS - 1,
-        super::halves::MAX_TAIL_FAILS,
-    ] {
-        let (mut sim, a, b) = pair("");
-        let m1 = held_message_1(&mut sim, a, b);
-        let now = sim.now;
-        assert!(inject(&mut sim, b, &m1[0], now).is_empty());
-        for i in 0..forged {
-            let mut t = m1[1].data.clone();
-            t[100 + usize::from(i)] ^= 1;
-            assert!(inject(&mut sim, b, &with_data(&m1[1], t), now).is_empty());
-        }
-        let left = forged < super::halves::MAX_TAIL_FAILS;
-        assert_eq!(registry_ok(&sim, b), (usize::from(left), 0, 0), "{forged}");
-        assert_eq!(sim.node(b).orphan_tails.lock().len(), 0, "never held");
-        let sent = inject(&mut sim, b, &m1[1], now);
-        assert_eq!(sent.len(), if left { 2 } else { 0 }, "{forged}");
+fn forged_tails_leave_the_head_waiting() {
+    let (mut sim, a, b) = pair("");
+    let m1 = held_message_1(&mut sim, a, b);
+    let now = sim.now;
+    assert!(inject(&mut sim, b, &m1[0], now).is_empty());
+    for i in 0..8 {
+        let mut t = m1[1].data.clone();
+        t[100 + i] ^= 1;
+        assert!(inject(&mut sim, b, &with_data(&m1[1], t), now).is_empty());
+        assert_eq!(registry_ok(&sim, b), (1, 0), "{i}");
     }
+    // Witness: the real tail is still answered.
+    assert_eq!(inject(&mut sim, b, &m1[1], now).len(), 2);
+    assert_eq!(registry_ok(&sim, b), (0, 1));
 }
 
 #[test]
@@ -1292,25 +1293,23 @@ fn a_newer_round_absorbs_the_older_heads_tail() {
     let (mut sim, a, b) = pair("");
     let rounds = held_rounds(&mut sim, a, b, 2);
     let now = sim.now;
-    let rejected = stat(&sim, b, |s| &s.handshakes_psk_rejected);
     assert!(inject(&mut sim, b, &rounds[0][0], now).is_empty());
     assert!(inject(&mut sim, b, &rounds[1][0], now).is_empty());
-    assert_eq!(registry_ok(&sim, b), (1, 0, 1));
+    assert_eq!(registry_ok(&sim, b), (1, 0));
     // The older head again is no copy of anything waiting: refused as older.
     assert!(inject(&mut sim, b, &rounds[0][0], now).is_empty());
-    assert_eq!(registry_ok(&sim, b), (1, 0, 1));
-    // Its tail is absorbed: not answered, not held, not a PSK miss.
+    assert_eq!(registry_ok(&sim, b), (1, 0));
+    // Its tail matches nothing waiting: not answered.
     assert!(inject(&mut sim, b, &rounds[0][1], now).is_empty());
-    assert_eq!(sim.node(b).orphan_tails.lock().len(), 0);
-    assert_eq!(stat(&sim, b, |s| &s.handshakes_psk_rejected), rejected);
+    assert_eq!(registry_ok(&sim, b), (1, 0));
     assert_eq!(inject(&mut sim, b, &rounds[1][1], now).len(), 2);
-    assert_eq!(registry_ok(&sim, b), (0, 1, 1));
+    assert_eq!(registry_ok(&sim, b), (0, 1));
 }
 
 /// `head` re-signed (valid `mac1`, same `e`) after `edit`.
 fn forge_head(sim: &Sim, a: usize, b: usize, head: &[u8], edit: impl Fn(&mut Vec<u8>)) -> Vec<u8> {
-    let cred = sim.node(a).pki.load().credential.clone();
-    let b_key = *sim.node(b).pki.load().credential.keys.public();
+    let cred = sim.node(a).pki.credential.clone();
+    let b_key = *sim.node(b).pki.credential.keys.public();
     let mac = crate::crypto::noise::MAC_LEN;
     let mut body = head[..head.len() - mac].to_vec();
     edit(&mut body);
@@ -1322,7 +1321,7 @@ fn forge_head(sim: &Sim, a: usize, b: usize, head: &[u8], edit: impl Fn(&mut Vec
 }
 
 fn cred_of(sim: &Sim, i: usize) -> crate::handshake::Credential {
-    (*sim.node(i).pki.load().credential).clone()
+    (*sim.node(i).pki.credential).clone()
 }
 
 #[test]
@@ -1377,7 +1376,7 @@ fn only_exact_head_copies_get_p1() {
     let again = inject(&mut sim, b, &copy, now);
     assert_eq!(again, vec![(copier, sent[0].1.clone())]);
     assert_eq!(stat(&sim, b, |s| &s.handshakes_resent), 1);
-    assert_eq!(registry_ok(&sim, b), (0, 1, 0));
+    assert_eq!(registry_ok(&sim, b), (0, 1));
 }
 
 #[test]
@@ -1387,16 +1386,16 @@ fn an_answered_tail_id_goes_with_its_waiting_session() {
     let m1 = held_message_1(&mut sim, a, b);
     let now = sim.now;
     assert_eq!(inject_all(&mut sim, b, &m1, None, now).len(), 2);
-    assert_eq!(registry_ok(&sim, b), (0, 1, 0));
+    assert_eq!(registry_ok(&sim, b), (0, 1));
     let b_addr = sim.nodes[b].addr;
     let a_addr = sim.nodes[a].addr;
     sim.drop_fn = Some(Box::new(move |d| d.dst == b_addr || d.dst == a_addr));
     sim.advance(REJECT_AFTER_TIME - secs(5), secs(1));
-    assert_eq!(registry_ok(&sim, b), (0, 1, 0), "still waiting");
+    assert_eq!(registry_ok(&sim, b), (0, 1), "still waiting");
     sim.advance(secs(10), secs(1));
     sim.drop_fn = None;
     assert!(sim.node(b).tunnels_by_index().is_empty(), "expired");
-    assert_eq!(registry_ok(&sim, b), (0, 0, 0));
+    assert_eq!(registry_ok(&sim, b), (0, 0));
     let now = sim.now;
     assert!(inject(&mut sim, b, &m1[1], now).is_empty());
 
@@ -1406,7 +1405,7 @@ fn an_answered_tail_id_goes_with_its_waiting_session() {
     let now = sim.now;
     assert_eq!(inject_all(&mut sim, b, &rounds[0], None, now).len(), 2);
     assert_eq!(inject_all(&mut sim, b, &rounds[1], None, now).len(), 2);
-    assert_eq!(registry_ok(&sim, b), (0, 1, 0), "only the newer reply");
+    assert_eq!(registry_ok(&sim, b), (0, 1), "only the newer reply");
     let old_id = crate::wire::index(&rounds[0][1].data).unwrap();
     let new_id = crate::wire::index(&rounds[1][1].data).unwrap();
     let reg = sim.node(b).pending_indexes.clone();
@@ -1431,8 +1430,8 @@ fn an_answered_tail_id_goes_with_its_waiting_session() {
         1
     );
     sim.advance(super::handshake_mgr::HALF_TTL + ms(100), ms(100));
-    assert_eq!(registry_ok(&sim, a), (0, 0, 0));
-    assert_eq!(registry_ok(&sim, b), (0, 0, 0));
+    assert_eq!(registry_ok(&sim, a), (0, 0));
+    assert_eq!(registry_ok(&sim, b), (0, 0));
 }
 
 /// Holds `bytes` in `i`'s orphan buffer as if it came along `via`.
@@ -1488,10 +1487,9 @@ fn a_forged_orphan_does_not_shadow_the_real_tail() {
     let spoofed: Vec<SocketAddr> = (1..=3)
         .map(|i| SocketAddr::new(ip(&format!("203.0.113.{i}")), 7))
         .collect();
-    // Forgeries under the real tail id from other sources: enough before
-    // the real tail to exhaust the head's failed tail budget were they
-    // counted, and two more after it.
-    let before = usize::from(super::halves::MAX_TAIL_FAILS);
+    // Forgeries under the real tail id from other sources: eight before
+    // the real tail, and two more after it.
+    let before = 8;
     let forged: Vec<Vec<u8>> = (0..before + 2)
         .map(|i| {
             let mut t = m1[1].data.clone();
@@ -1541,7 +1539,7 @@ fn a_forged_orphan_does_not_shadow_the_real_tail() {
         "the same p2"
     );
     assert_eq!(sim.node(b).orphan_tails.lock().len(), 0);
-    assert_eq!(registry_ok(&sim, b), (0, 1, 0));
+    assert_eq!(registry_ok(&sim, b), (0, 1));
     let src = sim.nodes[b].addr;
     for (dst, data) in sent.into_iter().take(2) {
         sim.queue.push_back(Datagram { src, dst, data });
@@ -1556,18 +1554,18 @@ fn a_tail_held_as_its_head_is_stored_is_picked_up() {
     let m1 = held_message_1(&mut sim, a, b);
     let now = sim.now;
     assert!(inject(&mut sim, b, &m1[0], now).is_empty());
-    assert_eq!(registry_ok(&sim, b), (1, 0, 0));
+    assert_eq!(registry_ok(&sim, b), (1, 0));
     // The tail's worker classified it before the head was stored (so it is
     // unmatched) and holds it after the head's worker took the orphans.
     let via = super::relay::Via::direct(m1[1].src);
-    let pki = sim.node(b).pki.load_full();
+    let pki = Arc::clone(&sim.node(b).pki);
     let sent = sim.with_node(b, |node, now, out| {
         node.unopened(now, via, &pki, &m1[1].data, true, out);
         std::mem::take(&mut out.udp)
     });
     assert_eq!(sent.len(), 2, "p1 and p2");
     assert_eq!(sim.node(b).orphan_tails.lock().len(), 0);
-    assert_eq!(registry_ok(&sim, b), (0, 1, 0));
+    assert_eq!(registry_ok(&sim, b), (0, 1));
 }
 
 #[test]

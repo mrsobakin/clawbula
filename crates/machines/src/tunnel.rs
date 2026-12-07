@@ -97,8 +97,6 @@ const _: () =
 /// CHECK_JITTER` per mille).
 pub const CHECK_INTERVAL: Duration = Duration::from_nanos(CHECK_INTERVAL_NS);
 pub const FIRST_CHECK: Duration = Duration::from_nanos(FIRST_CHECK_NS);
-/// Silence period after which `previous` is removed once the peer has sent on `current`.
-pub const ALTERNATE_SILENCE: Duration = Duration::from_nanos(ALTERNATE_SILENCE_NS);
 /// Interval between confirmation `TestRequest` retries on a newly initiated session.
 pub const CONFIRM_GAP: Duration = Duration::from_nanos(CONFIRM_GAP_NS);
 
@@ -118,7 +116,6 @@ pub const DEAD_PEER_NS: u64 = 15_000_000_000;
 pub const UNCONFIRMED_NS: u64 = DEAD_PEER_NS;
 pub const CHECK_INTERVAL_NS: u64 = 5_000_000_000;
 pub const FIRST_CHECK_NS: u64 = 1_000_000_000;
-pub const ALTERNATE_SILENCE_NS: u64 = 10_000_000_000;
 pub const CONFIRM_GAP_NS: u64 = 1_000_000_000;
 pub const MIN_ROUND_NS: u64 = 250_000_000;
 /// Jitter of [`KEEPALIVE_TIMEOUT`] and [`CHECK_INTERVAL`], per mille.
@@ -293,14 +290,10 @@ pub enum Why {
     NoPath,
     /// Dead-peer timer expired.
     NoAnswer,
-    /// Message counter reached the rekey threshold.
-    CounterRekey,
     Expired,
     /// Responder session was never confirmed by the initiator.
     NeverConfirmed,
     CounterSpent,
-    /// `previous` session remained silent after the peer moved to `current`.
-    Silent,
     /// Unconfirmed `next` session replaced by a newer peer handshake ([`Tunnel::displace`]).
     Replaced,
     /// `previous` session evicted by a session switch.
@@ -368,8 +361,6 @@ pub struct Facts<A = Option<SocketAddr>, C = Candidates> {
     /// Read only by the periodic check, so callers may leave it `None` unless
     /// [`Tunnel::check_due`].
     pub invalid: Option<&'static str>,
-    /// True if the message counter passed the soft rehandshake threshold.
-    pub counter_rekey: bool,
 }
 
 /// Everything a [`Tunnel`] step reads from outside the machine: the facts of
@@ -392,7 +383,6 @@ pub struct Seen {
     pub expires: Option<u64>,
     pub spent: bool,
     pub invalid: Option<&'static str>,
-    pub counter_rekey: bool,
 }
 
 fn opt_nanos(t: Option<Instant>) -> (r: Option<u64>)
@@ -430,7 +420,6 @@ impl<A, C> Snapshot<A, C> {
                     expires: opt_nanos(f.expires),
                     spent: f.spent,
                     invalid: f.invalid,
-                    counter_rekey: f.counter_rekey,
                 };
             }
             proof {
@@ -445,7 +434,6 @@ impl<A, C> Snapshot<A, C> {
             expires: Some(0),
             spent: true,
             invalid: None,
-            counter_rekey: false,
         }
     }
 }
@@ -492,17 +480,6 @@ impl Seen {
             Some(r) => passed(r, self.created, UNCONFIRMED_NS),
             None => false,
         }
-    }
-
-    fn quiet_since(&self) -> u64 {
-        match self.last_rx {
-            Some(r) => r,
-            None => self.created,
-        }
-    }
-
-    fn silent(&self, now: u64) -> bool {
-        passed(now, self.quiet_since(), ALTERNATE_SILENCE_NS)
     }
 }
 
@@ -643,8 +620,6 @@ pub struct Tunnel {
     pub(crate) attempt: Option<Attempt>,
     pub(crate) confirm: Option<Confirm>,
     pub(crate) check_at: Option<Instant>,
-    /// Timestamp of the last periodic check, used to detect traffic for `counter_rekey`.
-    pub(crate) looked_at: Option<Instant>,
     pub(crate) published: Option<u32>,
     pub(crate) published_top: Option<u32>,
 }
@@ -694,7 +669,6 @@ impl Tunnel {
             attempt: None,
             confirm: None,
             check_at: None,
-            looked_at: None,
             published: None,
             published_top: None,
         }
@@ -856,7 +830,6 @@ impl Tunnel {
         emit(out, Action::Removed { s, why });
         if !self.holds() {
             self.check_at = None;
-            self.looked_at = None;
             emit(out, Action::Down { why });
         }
     }
@@ -967,7 +940,6 @@ impl Tunnel {
             fair(final(out)@, *v, now.nanos()),
             final(self).attempt == old(self).attempt,
             final(self).confirm == old(self).confirm || final(self).confirm is None,
-            final(self).looked_at == old(self).looked_at || !holds(*final(self)),
             judged_only(old(out)@, final(out)@),
             final(self).next == old(self).next,
             final(self).current == old(self).current,
@@ -1728,46 +1700,10 @@ impl Tunnel {
             }
             return true;
         }
-        if let Slot::Previous = slot {
-            let current_proven = match self.current {
-                Some(k) => v.seen(k).proven(),
-                None => false,
-            };
-            if !f.unconfirmed() && current_proven {
-                if f.silent(n) {
-                    self.remove(s, Why::Silent, out);
-                    proof {
-                        lemma_fair(old(out)@, out@, *v, now.nanos());
-                    }
-                    return true;
-                }
-                *next = earliest(*next, Instant::from_nanos(plus_nanos(f.quiet_since(), ALTERNATE_SILENCE_NS)));
-            }
-        }
         if let Some(e) = f.expires {
             *next = earliest(*next, Instant::from_nanos(e));
         }
         true
-    }
-
-    /// Traffic passed in either direction since `looked_at`.
-    fn traffic<A, C>(&self, v: &Snapshot<A, C>) -> (r: bool)
-        ensures
-            r == newer(*v, self.looked_at),
-    {
-        let f = |a: Option<Instant>| -> (r: bool)
-            ensures
-                r == fresher(a, self.looked_at),
-            {
-                match a {
-                    Some(a) => match self.looked_at {
-                        Some(l) => a.as_nanos() > l.as_nanos(),
-                        None => true,
-                    },
-                    None => false,
-                }
-            };
-        f(v.last_tx) || f(v.last_peer_rx)
     }
 
     /// Declares the peer dead once outbound data went unanswered for
@@ -1861,7 +1797,7 @@ impl Tunnel {
         next
     }
 
-    /// The primary's timers: keepalive, dead peer, and counter rekey.
+    /// The primary's timers: keepalive and dead peer.
     fn check_live<A, C, R: Jitter>(
         &mut self,
         now: Instant,
@@ -1888,18 +1824,7 @@ impl Tunnel {
             final(out)@.len() <= old(out)@.len() + 3,
     {
         let next = Self::keepalive_check(now, p, v, rng, next, out);
-        let ghost s1 = out@;
-        let next = self.dead_check(now, p, v, next, out);
-        let ghost (t2, s2) = (*self, out@);
-        if self.traffic(v) && v.seen(p).counter_rekey {
-            self.rekey(now, Why::CounterRekey, Some(p), out);
-        }
-        proof {
-            if dead_due(*v, now.nanos()) {
-                lemma_contains_prefix(s2, out@, Action::Dead { disarm: true });
-            }
-        }
-        next
+        self.dead_check(now, p, v, next, out)
     }
 
     fn check_primary<A, C, R: Jitter>(
@@ -1953,7 +1878,6 @@ impl Tunnel {
             None => next,
         };
         let ghost (t1, s1) = (*self, out@);
-        self.looked_at = Some(now);
         let least = later(now, CHECK_GAP_NS);
         self.check_at = Some(
             if next.as_nanos() > least.as_nanos() {
@@ -2528,11 +2452,9 @@ impl core::fmt::Display for Why {
             Why::Age => "session age",
             Why::NoPath => "no path left",
             Why::NoAnswer => "no answer from the peer",
-            Why::CounterRekey => "message counter rehandshake threshold reached",
             Why::Expired => "expired",
             Why::NeverConfirmed => "never confirmed",
             Why::CounterSpent => "message counter exhausted",
-            Why::Silent => "old session silent",
             Why::Replaced => "replaced by a newer handshake",
             Why::Evicted => "evicted by a newer session",
             Why::Invalid(_) => unreachable!(),
@@ -2595,7 +2517,6 @@ impl Facts {
         expires: Some(Instant::from_nanos(0)),
         spent: true,
         invalid: None,
-        counter_rekey: false,
     };
 }
 
@@ -2645,10 +2566,6 @@ impl Tunnel {
 
     pub fn check_at(&self) -> Option<Instant> {
         self.check_at
-    }
-
-    pub fn looked_at(&self) -> Option<Instant> {
-        self.looked_at
     }
 
     pub fn published(&self) -> Option<u32> {
@@ -2758,7 +2675,6 @@ mod tests {
         expires: Option<Instant>,
         spent: bool,
         invalid: Option<&'static str>,
-        counter_rekey: bool,
     }
 
     #[derive(Default)]
@@ -2782,7 +2698,6 @@ mod tests {
                 expires: f.expires,
                 spent: f.spent,
                 invalid: f.invalid,
-                counter_rekey: f.counter_rekey,
             };
             Snapshot {
                 sessions: self.s.borrow().iter().map(facts).collect(),
@@ -3001,7 +2916,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_goes_once_silent_or_evicted() {
+    fn previous_goes_when_expired_or_evicted() {
         let t0 = Instant::now();
         let v = V::default();
         let mut e = E { next: 100 };
@@ -3009,22 +2924,29 @@ mod tests {
         add(&v, 2, true, t0);
         let out = run(&mut t, t0, Event::Install(2), &v, &mut e);
         assert!(out.contains(&Action::Primary(Some(2))));
-        // Session 1 stays while session 2 has not yet received traffic.
+        // Session 1 stays, silent or not, once session 2 is heard from too.
         let late = t0 + Duration::from_secs(60);
+        rx(&v, 2, t0);
+        run(&mut t, t0, Event::FirstRx(2), &v, &mut e);
         while t.next_wake().is_some_and(|w| w <= late) {
             let w = t.next_wake().unwrap();
+            rx(&v, 2, w);
             run(&mut t, w, Event::Tick, &v, &mut e);
         }
         assert_eq!(sessions(&t), [2, 1]);
-        rx(&v, 2, late);
-        run(&mut t, late, Event::FirstRx(2), &v, &mut e);
+        // It goes once it expires.
+        v.s.borrow_mut().get_mut(&1).unwrap().expires = Some(late);
         let mut now = late;
-        while sessions(&t).len() == 2 {
-            now = t.next_wake().unwrap();
+        for _ in 0..4 {
+            if sessions(&t).len() == 1 {
+                break;
+            }
+            now = t.next_wake().unwrap().max(late);
+            rx(&v, 2, now);
             run(&mut t, now, Event::Tick, &v, &mut e);
         }
         assert_eq!(sessions(&t), [2]);
-        assert!(now <= late + CHECK_INTERVAL, "1 was silent long before");
+        assert!(now <= late + CHECK_INTERVAL);
 
         let mut t = up(t0, &v, &mut e);
         run(&mut t, t0, Event::Install(2), &v, &mut e);
@@ -3279,10 +3201,7 @@ mod tests {
             assert_eq!(s.created, f.created.as_nanos());
             assert_eq!(s.last_rx, f.last_rx.map(Instant::as_nanos));
             assert_eq!(s.expires, f.expires.map(Instant::as_nanos));
-            assert_eq!(
-                (s.spent, s.invalid, s.counter_rekey),
-                (f.spent, f.invalid, f.counter_rekey)
-            );
+            assert_eq!((s.spent, s.invalid), (f.spent, f.invalid));
         }
     }
 
@@ -3357,7 +3276,6 @@ mod tests {
                         6 => f.expires = Some(now),
                         7 => f.spent = true,
                         8 => f.invalid = Some("revoked"),
-                        9 => f.counter_rekey = true,
                         _ => {}
                     }
                 }
@@ -3459,7 +3377,6 @@ mod tests {
                                 Why::Replaced => "replaced",
                                 Why::NeverConfirmed => "orphan",
                                 Why::Evicted => "evicted",
-                                Why::Silent => "silent",
                                 _ => "removed",
                             }
                         }
@@ -3492,7 +3409,6 @@ mod tests {
             "replaced",
             "orphan",
             "evicted",
-            "silent",
         ] {
             assert!(
                 seen.get(what).is_some_and(|&n| n > 0),

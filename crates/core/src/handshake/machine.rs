@@ -9,15 +9,16 @@
 //!
 //! - `ek1` uniformly in `[EK1_MIN, min(EK1_MAX - cert - cands, 804)]`;
 //! - `head` uniformly in `[max(HS_FLOOR, head_min), HS_MAX]`;
-//! - `tail` uniformly in `[max(HS_FLOOR, tail_min, 2033 - head), HS_MAX]`.
+//! - `tail` uniformly in `[max(HS_FLOOR, tail_min, 2032 - head), HS_MAX]`.
 //!
-//! So `head, tail >= 933` and `head + tail >= 2033`. The responder answers
-//! with `p1 <= head` and `p2 <= tail` (no amplification): with `R = cert_r +
-//! cands_r <= 832`, `p1 + p2 = 1201 + R + pad`, and the split `x` (encrypted
-//! ciphertext bytes in `p1`) ranges over
+//! So `head, tail >= 933` and `head + tail >= 2032`, which the responder
+//! requires of every message 1 (a head shorter than `HS_FLOOR` is junk, see
+//! [`wire::MSG1_MIN`], and [`Head::read_tail`] refuses a shorter tail or
+//! pair). It answers with `p1 <= head` and `p2 <= tail` (no
+//! amplification): with `R = cert_r + cands_r <= 832`, `p1 + p2 = 1200 + R +
+//! pad`, and the split `x` (encrypted ciphertext bytes in `p1`) ranges over
 //! `[max(X_MIN, P2_BASE + R - tail), min(X_MAX, head - P1_BASE)]`, which is
-//! never empty under those bounds. Candidates that would not fit a shorter
-//! (foreign) message 1 are left out.
+//! never empty under those bounds: every reply carries all candidates.
 
 use std::net::SocketAddr;
 
@@ -40,11 +41,11 @@ const EK1_PICK_MAX: usize = 804;
 /// Every head and tail together are at least this long, so a reply with the
 /// largest certificate and all candidates fits: `P1_BASE + P2_BASE +
 /// MAX_CERT_DER + MAX_CANDS_BODY`.
-pub const MSG1_PAIR_MIN: usize = 2033;
+pub const MSG1_PAIR_MIN: usize = 2032;
 /// The most padding a responder adds to `p2`.
 const P2_PAD_MAX: usize = 64;
 const _: () = assert!(
-    MSG1_PAIR_MIN >= P1_BASE + P2_BASE + crate::cert::MAX_CERT_DER + crate::wire::MAX_CANDS_BODY
+    MSG1_PAIR_MIN == P1_BASE + P2_BASE + crate::cert::MAX_CERT_DER + crate::wire::MAX_CANDS_BODY
 );
 const _: () =
     assert!(HS_FLOOR >= P2_BASE - X_MAX + crate::cert::MAX_CERT_DER + crate::wire::MAX_CANDS_BODY);
@@ -109,7 +110,7 @@ pub struct Initiator {
     pub tail_len: usize,
     pub tail_id: u32,
     role: RolePreference,
-    /// Unmasks message 2's index, if the responder masked it: our own key.
+    /// Unmasks message 2's index: our own key.
     index_key: HpKey,
 }
 
@@ -272,12 +273,11 @@ impl Initiator {
         ))
     }
 
-    /// Which part of message 2 `packet` is, if it carries our index (masked
-    /// or not), its MAC verifies and it is no longer than the message 1
-    /// datagram it answers. Never changes the initiator.
+    /// Which part of message 2 `packet` is, if it carries our masked index,
+    /// its MAC verifies and it is no longer than the message 1 datagram it
+    /// answers. Never changes the initiator.
     pub fn part(&self, packet: &[u8]) -> Option<Part> {
-        let index = Some(self.local_index);
-        if wire::index(packet) != index && wire::unmasked_index(&self.index_key, packet) != index {
+        if wire::unmasked_index(&self.index_key, packet) != Some(self.local_index) {
             return None;
         }
         let n = packet.len();
@@ -479,11 +479,16 @@ impl Head {
         }
     }
 
-    /// Reads the tail that completes this head: its tail id, its AEAD, and
-    /// the reassembled ML-KEM key's validity (FIPS 203 modulus check). Works
-    /// on a copy, so a forged tail changes nothing.
+    /// Reads the tail that completes this head: its tail id, its length
+    /// (at least [`HS_FLOOR`], and [`MSG1_PAIR_MIN`] with the head, so every
+    /// reply fits), its AEAD, and the reassembled ML-KEM key's validity
+    /// (FIPS 203 modulus check). Works on a copy, so a forged tail changes
+    /// nothing.
     pub fn read_tail(&self, tail: &[u8]) -> Result<Msg1, HandshakeError> {
-        if wire::index(tail) != Some(self.tail_id()) || tail.len() > HS_MAX {
+        if wire::index(tail) != Some(self.tail_id())
+            || !(HS_FLOOR..=HS_MAX).contains(&tail.len())
+            || self.len + tail.len() < MSG1_PAIR_MIN
+        {
             return Err(HandshakeError::BadLength(tail.len()));
         }
         let mut hs = self.hs.clone();
@@ -539,8 +544,10 @@ impl Msg1 {
     }
 
     /// Builds message 2 (`p1`, `p2`), with our `role` preference and carrying
-    /// our candidates `cands`, `p1` no longer than the head and `p2` no
-    /// longer than the tail: candidates that do not fit are left out.
+    /// our first [`MAX_CANDS`] candidates `cands`, `p1` no longer than the
+    /// head and `p2` no longer than the tail (always room enough, see the
+    /// module docs). Each part's index is masked with the initiator's index
+    /// key.
     pub fn respond(
         self,
         cred: &Credential,
@@ -561,16 +568,15 @@ impl Msg1 {
     ) -> Result<(Vec<u8>, Vec<u8>, Completed), HandshakeError> {
         let cert = &cred.cert;
         let (head, tail) = (self.head_len, self.tail_len);
-        let x_hi = X_MAX.min(head.saturating_sub(P1_BASE));
-        // `x_lo <= x_hi` iff `R = cert + cands <= x_hi + tail - P2_BASE`.
-        let r_max = (x_hi + tail).checked_sub(P2_BASE);
-        let room = r_max
-            .filter(|_| x_hi >= X_MIN)
-            .and_then(|r| r.checked_sub(cert.len()))
-            .ok_or(HandshakeError::BadLength(tail))?;
-        let cands = fit(&cands[..cands.len().min(MAX_CANDS)], room);
+        let cands = &cands[..cands.len().min(MAX_CANDS)];
         let r = cert.len() + cands_len(cands);
+        let x_hi = X_MAX.min(head.saturating_sub(P1_BASE));
         let x_lo = X_MIN.max((P2_BASE + r).saturating_sub(tail));
+        // Never empty for a read message 1 and a certificate of at most
+        // `MAX_CERT_DER` (module docs); a caller bug otherwise.
+        if x_lo > x_hi {
+            return Err(HandshakeError::BadLength(tail));
+        }
         let (x_f, pad_f) = match pad {
             Pad2::Random => (None, None),
             Pad2::Fixed { x, pad } => (Some(x), Some(pad)),
@@ -593,10 +599,16 @@ impl Msg1 {
             let mac = self.hs.m2_mac(label, body).expect("after the head");
             [&index[..], body, &mac].concat()
         };
-        let (p1, p2) = (frame(b"p1", a), frame(b"p2", b));
+        let (mut p1, mut p2) = (frame(b"p1", a), frame(b"p2", b));
         debug_assert!(p1.len() <= head && p2.len() <= tail);
         debug_assert_eq!(p2.len(), p2_min + pad2);
         let peer_static = *self.peer_static();
+        // Each part masks its own index, after its MAC (which skips it); both
+        // are long enough (`X_MIN`, `X_MAX`).
+        let key = wire::index_key(&peer_static);
+        if !wire::mask_index(&key, &mut p1) || !wire::mask_index(&key, &mut p2) {
+            return Err(HandshakeError::BadLength(p2.len()));
+        }
         Ok((
             p1,
             p2,

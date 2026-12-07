@@ -13,12 +13,10 @@ use crate::firewall::{PeerInfo, PeerNetworks, peer_id};
 use crate::handshake::Completed;
 use crate::wire;
 
-/// Trigger a rekey well inside the AES-GCM data-volume limit.
-pub const REHANDSHAKE_AFTER_MESSAGES: u64 = 1 << 34;
-/// First counter refused by both the send path and the replay window.
+/// First counter refused by both the send path and the replay window: a
+/// session stops sending there (time-based rekeys replace it long before).
 pub const REJECT_AFTER: u64 = wire::COUNTER_LIMIT;
 
-const _: () = assert!(REHANDSHAKE_AFTER_MESSAGES < REJECT_AFTER);
 const _: () = assert!(REJECT_AFTER <= REJECT_AFTER_MESSAGES);
 const _: () = assert!(REJECT_AFTER <= window::LIMIT);
 
@@ -94,9 +92,9 @@ pub struct ConnectionState {
     e_key: AeadKey,
     d_key: AeadKey,
     hp_tx: HpKey,
-    /// Masks the index of outbound packets when `obfuscation.mask_index` is enabled
-    /// (derived from the peer's public key via [`wire::index_key`]).
-    index_tx: Option<HpKey>,
+    /// Masks the index of outbound packets (derived from the peer's public
+    /// key via [`wire::index_key`]).
+    index_tx: HpKey,
     hp_rx: HpKey,
     /// Certificate presented during the handshake, used to detect local cert rotation.
     pub my_cert: Arc<Certificate>,
@@ -144,7 +142,6 @@ impl ConnectionState {
         my_cert: Arc<Certificate>,
         peer_networks: PeerNetworks,
         ca_name: Option<String>,
-        mask_index: bool,
     ) -> ConnectionState {
         let message_index = crate::handshake::MESSAGE_INDEX;
         let k = c.keys;
@@ -158,7 +155,7 @@ impl ConnectionState {
             e_key,
             d_key,
             hp_tx: HpKey::new(&hp_tx),
-            index_tx: mask_index.then(|| wire::index_key(peer_cert.certificate.public_key())),
+            index_tx: wire::index_key(peer_cert.certificate.public_key()),
             hp_rx: HpKey::new(&hp_rx),
             my_cert,
             peer_cert,
@@ -190,7 +187,7 @@ impl ConnectionState {
             e_key: AeadKey::new(e_key),
             d_key: AeadKey::new(d_key),
             hp_tx: hp(e_key),
-            index_tx: Some(wire::index_key(peer_cert.certificate.public_key())),
+            index_tx: wire::index_key(peer_cert.certificate.public_key()),
             hp_rx: hp(d_key),
             my_cert,
             peer_cert,
@@ -229,7 +226,7 @@ impl ConnectionState {
 
     /// Encrypts a session packet in place: writes the header into `pkt[..HEADER_LEN]`,
     /// encrypts `len` plaintext bytes after it, appends the tag, and applies header
-    /// and optional index masking. Returns the wire length, or
+    /// protection and index masking. Returns the wire length, or
     /// [`CryptoError::BufferTooSmall`] if any of these does not fit (the
     /// packet is then not to be sent).
     #[inline]
@@ -247,12 +244,7 @@ impl ConnectionState {
         }
         let n = self.e_key.encrypt_packet(counter, pkt, len)?;
         let sealed = pkt.get_mut(..n).ok_or(CryptoError::BufferTooSmall)?;
-        if !wire::protect(&self.hp_tx, sealed) {
-            return Err(CryptoError::BufferTooSmall);
-        }
-        if let Some(key) = &self.index_tx
-            && !wire::mask_index(key, sealed)
-        {
+        if !wire::protect(&self.hp_tx, sealed) || !wire::mask_index(&self.index_tx, sealed) {
             return Err(CryptoError::BufferTooSmall);
         }
         Ok(n)

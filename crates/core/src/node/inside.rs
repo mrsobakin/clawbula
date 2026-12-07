@@ -95,7 +95,7 @@ impl Node {
                 return None;
             }
         };
-        let pki = self.pki.load();
+        let pki = &self.pki;
         // Canonical first, so the alias of our broadcast address counts too.
         let addr = pki.state.canonical(fw.remote_addr);
         if settings.drop_local_broadcast && pki.state.is_vpn_broadcast_addr(addr) {
@@ -128,14 +128,11 @@ impl Node {
             inc(&self.stats.tun_drops);
             return;
         };
-        let settings = self.settings.load();
-        let Some((fw, dest)) = self.inside_prelude(&settings, packet) else {
+        let settings = &self.settings;
+        let Some((fw, dest)) = self.inside_prelude(settings, packet) else {
             return;
         };
-        let cx = Cx {
-            now,
-            settings: &settings,
-        };
+        let cx = Cx { now, settings };
         let WorkerState {
             cache,
             relays,
@@ -164,14 +161,11 @@ impl Node {
         out: &mut impl Transmit,
     ) {
         let out: &mut dyn Transmit = out;
-        let settings = self.settings.load();
-        let Some((fw, dest)) = self.inside_prelude(&settings, segs.packet()) else {
+        let settings = &self.settings;
+        let Some((fw, dest)) = self.inside_prelude(settings, segs.packet()) else {
             return;
         };
-        let cx = Cx {
-            now,
-            settings: &settings,
-        };
+        let cx = Cx { now, settings };
         let WorkerState {
             cache,
             relays,
@@ -215,7 +209,7 @@ impl Node {
             }
         };
         let hi = snap.sending(cx.now.mono)?;
-        let firewall = self.firewall.load();
+        let firewall = &self.firewall;
         match firewall.check(
             cx.now.mono,
             fw,
@@ -255,7 +249,7 @@ impl Node {
         if in_vpn {
             return self.get_or_handshake(cache, cx, dest, Some(packet), out);
         }
-        let routes = self.routes.load();
+        let routes = &self.routes;
         let gateways = routes.routes_for(dest);
         match gateways.len() {
             0 => Route::Unroutable,

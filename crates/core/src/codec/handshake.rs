@@ -2,17 +2,16 @@
 //! and 2 (in message 2):
 //!
 //! ```text
-//! payload 1: | index (4) | role (1) | flags (1) | stamp (8) | cert_len (2) | cert (n)
+//! payload 1: | index (4) | role (1) | stamp (8) | cert_len (2) | cert (n)
 //!            | cands | ek1_len (2) | ek1 | padding
-//! payload 2: | index (4) | role (1) | flags (1) | cert_len (2) | cert (n) | cands | padding
-//! cands:     | count (1) | (4 | ip (4) | port (2)) or (6 | ip (16) | port (2)), count times
+//! payload 2: | index (4) | role (1) | cert_len (2) | cert (n) | cands | padding
+//! cands:     | count (1) | count * ( fam (1: 4 | 6) | addr (4 | 16) | port (2) )
 //! ```
 //!
 //! All integers are big-endian. `index` is the sender's local session index;
 //! `stamp` is the initiator's Unix nanosecond timestamp (strictly increasing
 //! per static key for replay protection, see `node::replay`); `role` is the
 //! sender's [`RolePreference`] (`clawbula_machines::path::View::leads`);
-//! `flags` is 0 (unknown bits are ignored, reserved for later versions);
 //! `cert` is the full DER certificate, whose public key the receiver checks
 //! against the Noise static key; `cands` lists up to [`MAX_CANDS`] underlay
 //! addresses; `ek1` is the first part of the initiator's ML-KEM encapsulation
@@ -20,22 +19,16 @@
 //! Trailing zero padding only adjusts datagram size. Protocol versioning is
 //! mixed into the PSK-derived keys (`crypto::noise::VERSION`).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 
 use crate::node::path::MAX_CANDIDATES as MAX_CANDS;
 use crate::node::path::RolePreference;
 use crate::wire::{EK1_LEN_LEN, EK1_MAX, EK1_MIN, HS_PAYLOAD_FIXED, HS_STAMP_LEN};
 
-/// Encoded lengths of an IPv4 and an IPv6 candidate: tag, address, port.
-const V4_CAND: usize = 1 + 4 + 2;
-const V6_CAND: usize = 1 + 16 + 2;
-
-/// The encoded length of a candidate.
+/// The encoded length of a candidate: tagged address ([`super::put_addr`])
+/// and port.
 pub fn cand_len(a: &SocketAddr) -> usize {
-    match a.ip().to_canonical() {
-        IpAddr::V4(_) => V4_CAND,
-        IpAddr::V6(_) => V6_CAND,
-    }
+    super::addr_len(a.ip().to_canonical()).saturating_add(2)
 }
 
 /// Fixed bytes of payload 1 ([`HS_PAYLOAD_FIXED`] plus the stamp and `ek1_len`).
@@ -131,7 +124,6 @@ impl HandshakePayload {
         out.reserve(self.encoded_len().saturating_add(pad));
         out.extend_from_slice(&self.index.to_be_bytes());
         out.push(self.role as u8);
-        out.push(0); // flags
         if let Some(t) = self.time {
             out.extend_from_slice(&t.to_be_bytes());
         }
@@ -151,7 +143,7 @@ impl HandshakePayload {
     }
 
     /// Decodes a payload, payload 1 if `stamped`; trailing bytes are
-    /// padding, unknown flag bits are ignored.
+    /// padding.
     pub fn decode(b: &[u8], stamped: bool) -> Result<HandshakePayload, PayloadError> {
         use PayloadError::Truncated;
         let fixed = if stamped {
@@ -174,7 +166,6 @@ impl HandshakePayload {
             2 => RolePreference::Follow,
             _ => return Err(PayloadError::BadRole),
         };
-        let (_flags, b) = b.split_first().ok_or(Truncated)?;
         let (time, b) = match stamped {
             true => {
                 let (t, b) = b.split_first_chunk().ok_or(Truncated)?;
@@ -218,16 +209,7 @@ pub fn encode_cands(out: &mut Vec<u8>, cands: &[SocketAddr]) {
     let cands = cands.get(..MAX_CANDS).unwrap_or(cands);
     out.push(cands.len() as u8);
     for a in cands {
-        match a.ip().to_canonical() {
-            IpAddr::V4(ip) => {
-                out.push(4);
-                out.extend_from_slice(&ip.octets());
-            }
-            IpAddr::V6(ip) => {
-                out.push(6);
-                out.extend_from_slice(&ip.octets());
-            }
-        }
+        super::put_addr(out, a.ip().to_canonical());
         out.extend_from_slice(&a.port().to_be_bytes());
     }
 }
@@ -242,17 +224,12 @@ pub fn decode_cands(b: &[u8]) -> Result<(Vec<SocketAddr>, &[u8]), PayloadError> 
     }
     let mut cands = Vec::with_capacity(count);
     for _ in 0..count {
-        let (&tag, r) = rest.split_first().ok_or(Truncated)?;
-        let (ip, r) = match tag {
-            4 => {
-                let (ip, r) = r.split_first_chunk::<4>().ok_or(Truncated)?;
-                (IpAddr::V4(Ipv4Addr::from(*ip)), r)
+        let (ip, r) = match super::split_addr(rest) {
+            Some(x) => x,
+            None if rest.first().is_some_and(|f| !matches!(f, 4 | 6)) => {
+                return Err(PayloadError::BadCandidate);
             }
-            6 => {
-                let (ip, r) = r.split_first_chunk::<16>().ok_or(Truncated)?;
-                (IpAddr::V6(Ipv6Addr::from(*ip)), r)
-            }
-            _ => return Err(PayloadError::BadCandidate),
+            None => return Err(Truncated),
         };
         let (port, r) = r.split_first_chunk().ok_or(Truncated)?;
         cands.push(SocketAddr::new(

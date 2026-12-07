@@ -2,8 +2,8 @@
 # book: the address book through `clawbula book`. Every node keeps its book
 # in a file (book.path). c syncs the lighthouse's book, which learned a and
 # b from their handshakes (`book status`, text and --json). An untrusted
-# certificate is refused by `book publish`; a key-less revocation of b
-# (`clawbula-cert revoke`) published on a reaches c through the lighthouse
+# certificate is refused by `book import`; a key-less revocation of b
+# (`clawbula-cert revoke`) imported on a reaches c through the lighthouse
 # and evicts c's tunnel to b. The book survives restarts: c and the
 # lighthouse come back (c while the lighthouse is down) with b revoked.
 source "$E2E_DIR/lib/topo.sh"
@@ -44,13 +44,13 @@ sys.exit(0 if ok else 1)
 ' "$json" "$2" "$1" 2>"$RUN_DIR/book_ok.last"
 }
 
-# publish NAME FILE: `clawbula book publish FILE` on NAME; PUB_OUT and
-# PUB_ERR hold its output, the status is its exit status.
-publish() {
+# import_book NAME FILE: `clawbula book import FILE` on NAME; IMP_OUT and
+# IMP_ERR hold its output, the status is its exit status.
+import_book() {
 	local rc=0
-	PUB_OUT=$(node_book "$1" publish "$2" 2>"$RUN_DIR/publish.err") || rc=$?
-	PUB_ERR=$(cat "$RUN_DIR/publish.err")
-	info "book publish $2 on $1 (exit $rc): $(tr '\n' '|' <<<"$PUB_OUT$PUB_ERR")"
+	IMP_OUT=$(node_book "$1" import "$2" 2>"$RUN_DIR/import.err") || rc=$?
+	IMP_ERR=$(cat "$RUN_DIR/import.err")
+	info "book import $2 on $1 (exit $rc): $(tr '\n' '|' <<<"$IMP_OUT$IMP_ERR")"
 	return "$rc"
 }
 
@@ -99,20 +99,19 @@ scenario_main() {
 	timeout 30 "$CLAWBULA_CERT" sign --ca-crt "$PKI/other/ca.crt" --ca-key "$PKI/other/ca.key" \
 		--name rogue --networks "$B/24" --out-crt "$PKI/other/rogue.crt" --out-key "$PKI/other/rogue.key" \
 		>"$PKI/other/rogue.log" 2>&1 || die "clawbula-cert sign rogue ($(cat "$PKI/other/rogue.log"))"
-	check "publish of an untrusted certificate fails" not publish a "$PKI/other/rogue.crt"
-	check "  with the daemon's reason" grep -q '^publish failed: certificate 1: ' <<<"$PUB_ERR"
+	check "import of an untrusted certificate fails" not import_book a "$PKI/other/rogue.crt"
+	check "  with the daemon's reason" grep -q '^import failed: certificate 1: ' <<<"$IMP_ERR"
 	echo "not a certificate" >"$RUN_DIR/junk.crt"
-	check "publish of junk fails before reaching the daemon" not publish a "$RUN_DIR/junk.crt"
-	check "  naming the file" grep -q "junk.crt: certificate 1: " <<<"$PUB_ERR"
+	check "import of junk fails before reaching the daemon" not import_book a "$RUN_DIR/junk.crt"
+	check "  naming the file" grep -q "junk.crt: certificate 1: " <<<"$IMP_ERR"
 	check "a's book still has b usable" book_ok a 'usable("'"$B"'")'
 
 	# (b) Revoke b on a; c hears of it through the lighthouse.
 	timeout 30 "$CLAWBULA_CERT" revoke --ca-crt "$PKI/ca.crt" --ca-key "$PKI/ca.key" \
 		--cert "$PKI/b.crt" --out-crt "$PKI/b.revoked.crt" >"$PKI/b.revoked.log" 2>&1 ||
 		die "clawbula-cert revoke b ($(cat "$PKI/b.revoked.log"))"
-	must "publish of b's revocation on a succeeds" publish a "$PKI/b.revoked.crt"
-	check "  outcome: revoked" grep -qE "^  $B +b +revocation +revoked$" <<<"$PUB_OUT"
-	check "  pushed to the lighthouse" grep -qE "^pushed to: (.*, )?$L(,|$)" <<<"$PUB_OUT"
+	must "import of b's revocation on a succeeds" import_book a "$PKI/b.revoked.crt"
+	check "  outcome: revoked" grep -qE "^  $B +b +revocation +revoked$" <<<"$IMP_OUT"
 	check "a's book: b revoked" book_ok a 'revoked("'"$B"'") and not usable("'"$B"'")'
 	check "the lighthouse's book: b revoked" wait_until 10 book_ok lighthouse 'revoked("'"$B"'")'
 	check "c's book: b revoked (through the lighthouse)" wait_until 30 book_ok c 'revoked("'"$B"'")'
@@ -122,9 +121,9 @@ scenario_main() {
 	check "c still has no tunnel to b" status_ok c 'peer("b") is None'
 	text=$(node_book c status)
 	check "book status text: b's revocation" grep -qE "^  $B +b +[0-9a-f]{8} +revocation +revoked " <<<"$text"
-	check "republishing the revocation changes nothing" publish a "$PKI/b.revoked.crt"
-	check "  outcome: unchanged" grep -qE "^  $B +b +revocation +unchanged$" <<<"$PUB_OUT"
-	check "  nothing evicted" grep -qx "evicted: 0 sessions" <<<"$PUB_OUT"
+	check "importing the revocation again changes nothing" import_book a "$PKI/b.revoked.crt"
+	check "  outcome: unchanged" grep -qE "^  $B +b +revocation +unchanged$" <<<"$IMP_OUT"
+	check "  nothing evicted" grep -qx "evicted: 0 sessions" <<<"$IMP_OUT"
 
 	# (c) Persistence: c restarts while the lighthouse is down, so its book
 	# can only come from its file; then the lighthouse restarts.

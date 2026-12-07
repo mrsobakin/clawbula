@@ -561,7 +561,7 @@ fn pages_walk_the_listing() {
     let mut book = listing_book(&ca, &pool, 300);
     let snap = book.snapshot();
     let listing = snap.listing(id);
-    for max_body in [990, 200, 22 + 33] {
+    for max_body in [990, 200, 22 + 34] {
         let mut cursor = Cursor::START;
         let mut seen = 0;
         loop {
@@ -588,8 +588,8 @@ fn pages_walk_the_listing() {
         }
         assert_eq!(seen, listing.len());
     }
-    // A 990 B page holds up to 46 IPv4 entries.
-    assert!(snap.page(id, &Cursor::START, 990).unwrap().entries.len() <= 46);
+    // A 990 B page holds up to 44 IPv4 entries (22 B each).
+    assert!(snap.page(id, &Cursor::START, 990).unwrap().entries.len() <= 44);
     assert!(
         snap.page(id, &Cursor::START, 21)
             .unwrap()

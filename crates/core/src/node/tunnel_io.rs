@@ -15,7 +15,7 @@ use parking_lot::RwLock;
 
 #[cfg(test)]
 use super::HostSummary;
-use super::conn_state::{REHANDSHAKE_AFTER_MESSAGES, REJECT_AFTER};
+use super::conn_state::REJECT_AFTER;
 use super::handshake_mgr::{Hello, Pending, PendingIndexes, Round};
 use super::path::role_preference;
 use super::peer::{PeerEntry, PeerState, Tracked};
@@ -120,20 +120,16 @@ impl Node {
         // Certificate validity is only read by the periodic check, and is the
         // one costly fact; a check never becomes due during a step.
         let check = st.peer.tunnel().check_due(now.mono);
-        let facts = |s: &Session| {
-            let counter = s.cs.message_counter();
-            tunnel::Facts {
-                id: s.local_index,
-                initiator: s.cs.initiator,
-                created: s.created,
-                from: s.from,
-                cands: s.cands,
-                last_rx: s.last_rx(),
-                expires: s.reject_at(),
-                spent: counter >= REJECT_AFTER,
-                invalid: check.then(|| self.is_invalid_certificate(now, s)).flatten(),
-                counter_rekey: counter >= REHANDSHAKE_AFTER_MESSAGES,
-            }
+        let facts = |s: &Session| tunnel::Facts {
+            id: s.local_index,
+            initiator: s.cs.initiator,
+            created: s.created,
+            from: s.from,
+            cands: s.cands,
+            last_rx: s.last_rx(),
+            expires: s.reject_at(),
+            spent: s.cs.message_counter() >= REJECT_AFTER,
+            invalid: check.then(|| self.is_invalid_certificate(now, s)).flatten(),
         };
         tunnel::Snapshot {
             sessions: st
@@ -246,7 +242,7 @@ impl RoundBuilder<'_> {
             (
                 time,
                 role_preference(
-                    self.node.settings.load().am_lighthouse,
+                    self.node.settings.am_lighthouse,
                     self.lighthouse.is_static_host(self.vpn),
                 ),
             ),
@@ -412,7 +408,7 @@ impl Node {
                     node: self,
                     now,
                     vpn: key,
-                    pki: self.pki.load_full(),
+                    pki: self.pki.clone(),
                     pending: &ctl.hs.by_index,
                     book: &ctl.book,
                     lighthouse: &ctl.lighthouse,
@@ -551,7 +547,7 @@ impl Node {
                 }
                 self.hostmap.write().remove(&s);
                 if matches!(why, tunnel::Why::Invalid(_)) {
-                    self.firewall.load().flush_peer(s.cs.peer_id);
+                    self.firewall.flush_peer(s.cs.peer_id);
                 }
                 if self.hostmap.by_vpn_addr(s.vpn_addrs[0]).is_none() {
                     self.sync_peer_gone(ctl, now, s.vpn_addrs[0]);
@@ -708,7 +704,7 @@ impl Node {
                 network_id = %self.network_id()
             );
         }
-        let settings = self.settings.load();
+        let settings = &self.settings;
         for addr in &remote_addrs {
             settings.junk.send(|d| out.send_udp(*addr, d));
             for msg in &firsts {
@@ -732,7 +728,7 @@ impl Node {
                 hi.relay_state.set_advertised(&relays);
             }
             for &relay in &relays {
-                if relay == vpn || self.pki.load().state.is_vpn_addr(relay) {
+                if relay == vpn || self.pki.state.is_vpn_addr(relay) {
                     continue;
                 }
                 match self.relay_hop(relay, now.mono) {

@@ -1,28 +1,31 @@
 //! Address book sync messages (`node::sync`), all big-endian, carried only
 //! inside an authenticated session as framed control messages with bodies of
 //! at most [`MAX_BOOK_BODY`] bytes (`ca_id` is the first 4 bytes of the CA
-//! fingerprint):
+//! fingerprint, `addr` the tagged address of [`super::put_addr`]):
 //!
 //! ```text
 //! book_block:   nca(1, <= 8) | nca * ( ca_id(4) | digest(12) )
-//! TestRequest:  empty OR book_block
-//! TestReply:    empty OR cands | [book_block]
-//! BookList:     req_id(4) | ca_id(4) | after_nb(8) | after_kind(1) | after_fp8(8) | after_addr(0|4|16)
-//! BookSummary:  req_id(4) | ca_id(4) | flags(1: bit0 = more) | count(1) | count * entry | rest_digest(12)
-//!   entry:      kind(1) | addr(4|16) | nb(8) | fp8(8)
-//! BookGet:      req_id(4) | ca_id(4) | count(1, 1..=8) | count * ( fam(1: 4|6) | addr(4|16) )
-//! BookCerts:    flags(1: bit0 = push) | req_id(4, 0 if push) | ca_id(4) | count(1) | count * ( len(2) | der(len) )
+//! TestRequest:  book_block
+//! TestReply:    cands | book_block
+//! BookList:     req_id(4) | ca_id(4) | [key]
+//! BookSummary:  req_id(4) | ca_id(4) | flags(1: bit0 = more) | count(1) | count * key | rest_digest(12)
+//!   key:        keyless(1: 0 | 1) | addr(5 | 17) | nb(8) | fp8(8)
+//! BookGet:      req_id(4) | ca_id(4) | count(1, 1..=8) | count * addr
+//! BookCerts:    req_id(4) | ca_id(4) | count(1) | count * ( len(2) | der(len) )
 //! ```
 //!
-//! `kind` is `0x04`/`0x06` for a certificate of an IPv4/IPv6 address and
-//! `0x84`/`0x86` for a key-less revocation; `BookList`'s start sentinel is
-//! [`Cursor::START`] with an empty `after_addr`. A `BookCerts` entry of
-//! length 0 marks an address the responder no longer holds. Decoders reject
-//! trailing bytes, out-of-range counts, unknown kinds and families, and
+//! A `key` names an entry's place in a CA's listing (a [`Cursor`]: a
+//! certificate, or with `keyless` a key-less revocation); `BookList` asks
+//! for the page after its key, or from the top ([`Cursor::START`]) without
+//! one. `cands` is empty (`0x00`) on a passive keepalive. `BookCerts`
+//! answers a `BookGet` in its order; an entry of length 0 marks an address
+//! the responder no longer holds. Decoders reject trailing bytes,
+//! out-of-range counts, unknown flags of a key and address families, and
 //! bodies over [`MAX_BOOK_BODY`].
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
 
+use super::{put_addr, split_addr};
 use crate::book::snapshot::{DIGEST_LEN, Page, SUMMARY_OVERHEAD, kind as entry_kind};
 use crate::book::{CaId, Cursor};
 use crate::cert::MAX_CERT_DER;
@@ -34,8 +37,8 @@ pub const MAX_BOOK_BODY: usize = 990;
 pub const MAX_BLOCK_CAS: usize = 8;
 /// Most addresses in one `BookGet`.
 pub const MAX_GET: usize = 8;
-/// `BookCerts` header: `flags(1) | req_id(4) | ca_id(4) | count(1)`.
-pub const CERTS_HEADER: usize = 10;
+/// `BookCerts` header: `req_id(4) | ca_id(4) | count(1)`.
+pub const CERTS_HEADER: usize = 9;
 /// A `book_block` entry: `ca_id(4) | digest(12)`.
 const BLOCK_ENTRY: usize = 4 + DIGEST_LEN;
 /// Largest `book_block`.
@@ -56,14 +59,8 @@ pub enum BookCodecError {
     TooLong,
     #[error("book message has a count out of range")]
     BadCount,
-    #[error("book message has an unknown entry kind or address family")]
+    #[error("book message has an unknown entry flag or address family")]
     BadKind,
-    #[error("book listing cursor is malformed")]
-    BadCursor,
-    #[error("book push carries a request id")]
-    BadReqId,
-    #[error("book push carries an empty entry")]
-    EmptyPush,
 }
 
 use BookCodecError::{BadCount, BadKind, Trailing, Truncated};
@@ -104,13 +101,31 @@ impl<'a> Reader<'a> {
         Ok(i64::from_be_bytes(self.array()?))
     }
 
-    /// An address of family `fam` (`4` or `6`).
-    fn addr(&mut self, fam: u8) -> Result<IpAddr, BookCodecError> {
-        match fam {
-            4 => Ok(IpAddr::V4(Ipv4Addr::from(self.array::<4>()?))),
-            6 => Ok(IpAddr::V6(Ipv6Addr::from(self.array::<16>()?))),
-            _ => Err(BadKind),
+    /// A tagged address ([`put_addr`]).
+    fn addr(&mut self) -> Result<IpAddr, BookCodecError> {
+        match split_addr(self.0) {
+            Some((a, t)) => {
+                self.0 = t;
+                Ok(a)
+            }
+            None if self.0.first().is_some_and(|f| !matches!(f, 4 | 6)) => Err(BadKind),
+            None => Err(Truncated),
         }
+    }
+
+    /// An entry key: `keyless | addr | nb | fp8`.
+    fn key(&mut self) -> Result<SummaryEntry, BookCodecError> {
+        let keyless = match self.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(BadKind),
+        };
+        Ok(SummaryEntry {
+            keyless,
+            addr: self.addr()?,
+            nb: self.i64()?,
+            fp8: self.array()?,
+        })
     }
 
     fn end(self) -> Result<(), BookCodecError> {
@@ -122,23 +137,12 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn put_addr(out: &mut Vec<u8>, a: IpAddr) {
-    match a {
-        IpAddr::V4(a) => out.extend_from_slice(&a.octets()),
-        IpAddr::V6(a) => out.extend_from_slice(&a.octets()),
-    }
-}
-
-fn fam(a: IpAddr) -> u8 {
-    match a {
-        IpAddr::V4(_) => 4,
-        IpAddr::V6(_) => 6,
-    }
-}
-
-/// Whether `kind` is a valid entry kind (`0x04`, `0x06`, `0x84`, `0x86`).
-fn valid_kind(kind: u8) -> bool {
-    matches!(kind, 0x04 | 0x06 | 0x84 | 0x86)
+/// Appends an entry key: `keyless | addr | nb | fp8`.
+fn put_key(out: &mut Vec<u8>, keyless: bool, addr: IpAddr, nb: i64, fp8: &[u8; 8]) {
+    out.push(u8::from(keyless));
+    put_addr(out, addr);
+    out.extend_from_slice(&nb.to_be_bytes());
+    out.extend_from_slice(fp8);
 }
 
 // ---- book_block ------------------------------------------------------------
@@ -154,7 +158,7 @@ pub fn encode_block(out: &mut Vec<u8>, cas: &[(CaId, Digest)]) {
     }
 }
 
-/// Decodes a whole `book_block`.
+/// Decodes a whole `book_block`: a `TestRequest` body.
 pub fn decode_block(b: &[u8]) -> Result<Vec<(CaId, Digest)>, BookCodecError> {
     let mut r = Reader::new(b)?;
     let n = usize::from(r.u8()?);
@@ -169,28 +173,21 @@ pub fn decode_block(b: &[u8]) -> Result<Vec<(CaId, Digest)>, BookCodecError> {
     Ok(cas)
 }
 
-/// Decodes a `TestRequest` body: empty, or a `book_block`.
-pub fn decode_test_request(b: &[u8]) -> Result<Option<Vec<(CaId, Digest)>>, BookCodecError> {
-    if b.is_empty() {
-        return Ok(None);
-    }
-    decode_block(b).map(Some)
+/// What a `TestReply` body carries: the observed address candidates and
+/// the sender's `book_block`.
+pub type TestReplyBody = (Vec<std::net::SocketAddr>, Vec<(CaId, Digest)>);
+
+/// Appends a `TestReply` body: `cands` (the observed source address, none
+/// on a passive keepalive) and the `book_block` bytes `block`.
+pub fn encode_test_reply(out: &mut Vec<u8>, cands: &[std::net::SocketAddr], block: &[u8]) {
+    super::encode_cands(out, cands);
+    out.extend_from_slice(block);
 }
 
-/// What a `TestReply` body carries: the observed address candidates and an
-/// optional `book_block`.
-pub type TestReplyBody = (Vec<std::net::SocketAddr>, Option<Vec<(CaId, Digest)>>);
-
-/// Decodes a `TestReply` body: empty, or `cands | [book_block]`.
+/// Decodes a `TestReply` body: `cands | book_block`.
 pub fn decode_test_reply(b: &[u8]) -> Result<TestReplyBody, BookCodecError> {
-    if b.is_empty() {
-        return Ok((Vec::new(), None));
-    }
     let (cands, rest) = super::decode_cands(b).map_err(|_| BadKind)?;
-    if rest.is_empty() {
-        return Ok((cands, None));
-    }
-    Ok((cands, Some(decode_block(rest)?)))
+    Ok((cands, decode_block(rest)?))
 }
 
 // ---- BookList --------------------------------------------------------------
@@ -207,40 +204,23 @@ impl BookList {
     pub fn encode(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.req_id.to_be_bytes());
         out.extend_from_slice(&self.ca_id);
-        out.extend_from_slice(&self.after.nb.to_be_bytes());
-        out.push(self.after.kind);
-        out.extend_from_slice(&self.after.fp8);
-        if let Some(a) = self.after.addr {
-            put_addr(out, a);
+        let c = &self.after;
+        if let Some(a) = c.addr {
+            put_key(out, c.kind & 0x80 != 0, a, c.nb, &c.fp8);
         }
     }
 
-    /// Decodes a request; the cursor is an entry's key (its `kind`
-    /// matching its address family) or exactly [`Cursor::START`].
+    /// Decodes a request: an entry key, or none for [`Cursor::START`].
     pub fn decode(b: &[u8]) -> Result<BookList, BookCodecError> {
         let mut r = Reader::new(b)?;
         let req_id = r.u32()?;
         let ca_id = r.array()?;
-        let nb = r.i64()?;
-        let kind = r.u8()?;
-        let fp8 = r.array()?;
-        let addr = if r.0.is_empty() {
-            None
-        } else if valid_kind(kind) {
-            Some(r.addr(kind & 0x7F).map_err(|_| BookCodecError::BadCursor)?)
+        let after = if r.0.is_empty() {
+            Cursor::START
         } else {
-            return Err(BookCodecError::BadCursor);
+            r.key()?.cursor()
         };
         r.end()?;
-        let after = Cursor {
-            nb,
-            kind,
-            fp8,
-            addr,
-        };
-        if addr.is_none() && after != Cursor::START {
-            return Err(BookCodecError::BadCursor);
-        }
         Ok(BookList {
             req_id,
             ca_id,
@@ -292,10 +272,7 @@ impl BookSummary {
         out.push(u8::try_from(page.entries.len()).unwrap_or(u8::MAX));
         for e in page.entries.iter().take(usize::from(u8::MAX)) {
             let c = Cursor::of(e);
-            out.push(c.kind);
-            put_addr(out, e.addr());
-            out.extend_from_slice(&c.nb.to_be_bytes());
-            out.extend_from_slice(&c.fp8);
+            put_key(out, e.is_revocation(), e.addr(), c.nb, &c.fp8);
         }
         out.extend_from_slice(&page.rest_digest);
     }
@@ -306,10 +283,7 @@ impl BookSummary {
         out.push(u8::from(self.more));
         out.push(u8::try_from(self.entries.len()).unwrap_or(u8::MAX));
         for e in self.entries.iter().take(usize::from(u8::MAX)) {
-            out.push(entry_kind(e.keyless, e.addr));
-            put_addr(out, e.addr);
-            out.extend_from_slice(&e.nb.to_be_bytes());
-            out.extend_from_slice(&e.fp8);
+            put_key(out, e.keyless, e.addr, e.nb, &e.fp8);
         }
         out.extend_from_slice(&self.rest_digest);
     }
@@ -326,17 +300,7 @@ impl BookSummary {
         let count = usize::from(r.u8()?);
         let mut entries = Vec::with_capacity(count);
         for _ in 0..count {
-            let kind = r.u8()?;
-            if !valid_kind(kind) {
-                return Err(BadKind);
-            }
-            let addr = r.addr(kind & 0x7F)?;
-            entries.push(SummaryEntry {
-                keyless: kind & 0x80 != 0,
-                addr,
-                nb: r.i64()?,
-                fp8: r.array()?,
-            });
+            entries.push(r.key()?);
         }
         let rest_digest = r.array()?;
         r.end()?;
@@ -369,7 +333,6 @@ impl BookGet {
         out.extend_from_slice(&self.ca_id);
         out.push(u8::try_from(addrs.len()).unwrap_or(0));
         for &a in addrs {
-            out.push(fam(a));
             put_addr(out, a);
         }
     }
@@ -384,8 +347,7 @@ impl BookGet {
         }
         let mut addrs = Vec::with_capacity(count);
         for _ in 0..count {
-            let f = r.u8()?;
-            addrs.push(r.addr(f)?);
+            addrs.push(r.addr()?);
         }
         r.end()?;
         Ok(BookGet {
@@ -398,12 +360,10 @@ impl BookGet {
 
 // ---- BookCerts -------------------------------------------------------------
 
-/// Certificates (canonical DER) answering a `BookGet` in its order, or
-/// pushed (`push`, `req_id == 0`). An empty entry marks an address the
-/// sender no longer holds.
+/// Certificates (canonical DER) answering a `BookGet` in its order. An
+/// empty entry marks an address the sender no longer holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookCerts<'a> {
-    pub push: bool,
     pub req_id: u32,
     pub ca_id: CaId,
     pub certs: Vec<&'a [u8]>,
@@ -414,13 +374,11 @@ pub struct BookCerts<'a> {
 /// whose body fits [`MAX_BOOK_BODY`]; returns how many entries it holds.
 pub fn encode_certs<'a>(
     out: &mut Vec<u8>,
-    push: bool,
     req_id: u32,
     ca_id: CaId,
     ders: impl IntoIterator<Item = &'a [u8]>,
 ) -> usize {
     let start = out.len();
-    out.push(u8::from(push));
     out.extend_from_slice(&req_id.to_be_bytes());
     out.extend_from_slice(&ca_id);
     let count_at = out.len();
@@ -450,20 +408,14 @@ pub fn encode_certs<'a>(
 }
 
 impl<'a> BookCerts<'a> {
-    /// Decodes a message of at least one entry; a push must carry
-    /// `req_id == 0` and no empty entry (an empty entry answers a `BookGet`
-    /// for an address the responder lacks). Unknown flag bits are ignored.
+    /// Decodes a message of at least one entry.
     pub fn decode(b: &'a [u8]) -> Result<BookCerts<'a>, BookCodecError> {
         let mut r = Reader::new(b)?;
-        let push = r.u8()? & 1 == 1;
         let req_id = r.u32()?;
         let ca_id = r.array()?;
         let count = usize::from(r.u8()?);
         if count == 0 {
             return Err(BadCount);
-        }
-        if push && req_id != 0 {
-            return Err(BookCodecError::BadReqId);
         }
         let mut certs = Vec::with_capacity(count);
         for _ in 0..count {
@@ -471,14 +423,10 @@ impl<'a> BookCerts<'a> {
             if len > MAX_CERT_DER {
                 return Err(BookCodecError::TooLong);
             }
-            if push && len == 0 {
-                return Err(BookCodecError::EmptyPush);
-            }
             certs.push(r.take(len)?);
         }
         r.end()?;
         Ok(BookCerts {
-            push,
             req_id,
             ca_id,
             certs,
@@ -527,37 +475,44 @@ mod tests {
     }
 
     #[test]
-    fn test_messages_carry_an_optional_block() {
-        assert_eq!(decode_test_request(&[]).unwrap(), None);
+    fn test_messages_always_carry_a_block() {
         let mut block = Vec::new();
         encode_block(&mut block, &[([1; 4], [2; 12])]);
-        assert_eq!(
-            decode_test_request(&block).unwrap(),
-            Some(vec![([1; 4], [2; 12])])
-        );
-        assert!(decode_test_request(&[1, 2]).is_err());
-        // A reply: empty, candidates alone, or candidates and a block.
-        assert_eq!(decode_test_reply(&[]).unwrap(), (vec![], None));
+        assert_eq!(decode_block(&block).unwrap(), vec![([1; 4], [2; 12])]);
+        assert!(decode_block(&[1, 2]).is_err());
+        // A reply: candidates, then the block; neither is optional.
         let seen: std::net::SocketAddr = "192.0.2.1:4242".parse().unwrap();
-        let mut cands = Vec::new();
-        crate::codec::encode_cands(&mut cands, &[seen]);
-        assert_eq!(decode_test_reply(&cands).unwrap(), (vec![seen], None));
-        let mut both = cands.clone();
-        both.extend(&block);
+        let mut both = Vec::new();
+        encode_test_reply(&mut both, &[seen], &block);
         assert_eq!(
             decode_test_reply(&both).unwrap(),
-            (vec![seen], Some(vec![([1; 4], [2; 12])]))
+            (vec![seen], vec![([1; 4], [2; 12])])
         );
         // A passive keepalive: no candidates, then the block.
-        let mut ka = vec![0];
-        ka.extend(&block);
+        let mut ka = Vec::new();
+        encode_test_reply(&mut ka, &[], &block);
+        assert_eq!(ka[0], 0);
         assert_eq!(
             decode_test_reply(&ka).unwrap(),
-            (vec![], Some(vec![([1; 4], [2; 12])]))
+            (vec![], vec![([1; 4], [2; 12])])
         );
+        // Empty, candidates alone, and trailing bytes are refused.
+        assert!(decode_test_reply(&[]).is_err());
+        let mut cands = Vec::new();
+        crate::codec::encode_cands(&mut cands, &[seen]);
+        assert_eq!(decode_test_reply(&cands), Err(Truncated));
         let mut bad = both.clone();
         bad.push(7);
-        assert!(decode_test_reply(&bad).is_err());
+        assert_eq!(decode_test_reply(&bad), Err(Trailing));
+    }
+
+    /// The bytes of a listing key: `keyless | fam | addr | nb | fp8`.
+    fn key_bytes(keyless: u8, addr: IpAddr, nb: i64, fp8: [u8; 8]) -> Vec<u8> {
+        let mut b = vec![keyless];
+        put_addr(&mut b, addr);
+        b.extend(nb.to_be_bytes());
+        b.extend(fp8);
+        b
     }
 
     #[test]
@@ -569,13 +524,13 @@ mod tests {
         };
         let mut b = Vec::new();
         start.encode(&mut b);
-        assert_eq!(b.len(), 25);
+        assert_eq!(b.len(), 8);
         assert_eq!(BookList::decode(&b).unwrap(), start);
-        for (kind, addr) in [
-            (0x04, ip("10.0.0.1")),
-            (0x84, ip("10.0.0.1")),
-            (0x06, ip("fd00::1")),
-            (0x86, ip("fd00::1")),
+        for (kind, addr, len) in [
+            (0x04, ip("10.0.0.1"), 8 + 22),
+            (0x84, ip("10.0.0.1"), 8 + 22),
+            (0x06, ip("fd00::1"), 8 + 34),
+            (0x86, ip("fd00::1"), 8 + 34),
         ] {
             let l = BookList {
                 req_id: 1,
@@ -589,45 +544,31 @@ mod tests {
             };
             let mut b = Vec::new();
             l.encode(&mut b);
+            assert_eq!(b.len(), len);
+            assert_eq!(b[8..], key_bytes(kind >> 7, addr, 1234, [5; 8])[..]);
             assert_eq!(BookList::decode(&b).unwrap(), l);
         }
-        // Malformed cursors: a kind whose family does not match its
-        // address, an unknown kind, an empty address that is not the start
-        // sentinel, an address with the sentinel kind.
-        let mut v4 = Vec::new();
-        BookList {
-            req_id: 1,
-            ca_id: [9; 4],
-            after: Cursor {
-                nb: 1,
-                kind: 0x04,
-                fp8: [0; 8],
-                addr: Some(ip("10.0.0.1")),
-            },
-        }
-        .encode(&mut v4);
-        let mut wrong_fam = v4.clone();
-        wrong_fam[16] = 0x06;
-        assert_eq!(BookList::decode(&wrong_fam), Err(BookCodecError::BadCursor));
-        let mut unknown = v4.clone();
-        unknown[16] = 0x05;
-        assert_eq!(BookList::decode(&unknown), Err(BookCodecError::BadCursor));
-        let mut sentinel_addr = v4.clone();
-        sentinel_addr[16] = 0xFF;
-        assert_eq!(
-            BookList::decode(&sentinel_addr),
-            Err(BookCodecError::BadCursor)
-        );
-        let not_start = &v4[..25];
-        assert_eq!(BookList::decode(not_start), Err(BookCodecError::BadCursor));
-        assert_eq!(BookList::decode(&v4[..24]), Err(Truncated));
+        // Malformed keys: an unknown `keyless` byte or address family, a
+        // truncated key, trailing bytes.
+        let mut v4 = vec![0, 0, 0, 1, 9, 9, 9, 9];
+        v4.extend(key_bytes(0, ip("10.0.0.1"), 1, [0; 8]));
+        assert!(BookList::decode(&v4).is_ok());
+        let mut keyless = v4.clone();
+        keyless[8] = 2;
+        assert_eq!(BookList::decode(&keyless), Err(BadKind));
+        let mut fam = v4.clone();
+        fam[9] = 5;
+        assert_eq!(BookList::decode(&fam), Err(BadKind));
+        assert_eq!(BookList::decode(&v4[..v4.len() - 1]), Err(Truncated));
+        assert_eq!(BookList::decode(&v4[..9]), Err(Truncated));
+        assert_eq!(BookList::decode(&v4[..7]), Err(Truncated));
         let mut long = v4.clone();
         long.push(0);
         assert_eq!(BookList::decode(&long), Err(Trailing));
     }
 
     #[test]
-    fn summaries_round_trip_and_reject_bad_kinds() {
+    fn summaries_round_trip_and_reject_bad_keys() {
         let s = BookSummary {
             req_id: 3,
             ca_id: [1; 4],
@@ -650,11 +591,22 @@ mod tests {
         };
         let mut b = Vec::new();
         s.encode(&mut b);
-        assert_eq!(b.len(), 22 + 21 + 33);
+        assert_eq!(b.len(), SUMMARY_OVERHEAD + 22 + 34);
+        assert_eq!(
+            22 + 34,
+            crate::book::snapshot::summary_entry_len(ip("10.0.0.2"))
+                + crate::book::snapshot::summary_entry_len(ip("fd00::2"))
+        );
         assert_eq!(BookSummary::decode(&b).unwrap(), s);
-        // The entry kind byte sits after the 10 byte header.
+        assert_eq!(s.entries[0].cursor().kind, 0x84);
+        assert_eq!(s.entries[1].cursor().kind, 0x06);
+        // The first key's `keyless` byte sits after the 10 byte header, its
+        // family tag after that.
         let mut bad = b.clone();
-        bad[10] = 0x05;
+        bad[10] = 2;
+        assert_eq!(BookSummary::decode(&bad), Err(BadKind));
+        let mut bad = b.clone();
+        bad[11] = 5;
         assert_eq!(BookSummary::decode(&bad), Err(BadKind));
         assert_eq!(BookSummary::decode(&b[..b.len() - 1]), Err(Truncated));
         let mut long = b.clone();
@@ -679,6 +631,7 @@ mod tests {
         };
         let mut b = Vec::new();
         g.encode(&mut b);
+        assert_eq!(b.len(), 9 + 5 + 17);
         assert_eq!(BookGet::decode(&b).unwrap(), g);
         let full = BookGet {
             req_id: 5,
@@ -687,6 +640,7 @@ mod tests {
         };
         let mut b = Vec::new();
         full.encode(&mut b);
+        assert_eq!(b.len(), 9 + MAX_GET * 5);
         assert_eq!(BookGet::decode(&b).unwrap().addrs.len(), MAX_GET);
         let mut zero = b[..9].to_vec();
         zero[8] = 0;
@@ -697,6 +651,7 @@ mod tests {
         let mut fam = b.clone();
         fam[9] = 5;
         assert_eq!(BookGet::decode(&fam), Err(BadKind));
+        assert_eq!(BookGet::decode(&b[..b.len() - 1]), Err(Truncated));
     }
 
     #[test]
@@ -705,13 +660,12 @@ mod tests {
         let small = [0xCD; 200];
         // One certificate of the largest size always fits.
         let mut b = Vec::new();
-        assert_eq!(encode_certs(&mut b, false, 9, [1; 4], [&big[..]]), 1);
+        assert_eq!(encode_certs(&mut b, 9, [1; 4], [&big[..]]), 1);
         assert_eq!(b.len(), CERTS_HEADER + 2 + MAX_CERT_DER);
-        // 680 + 200 fits (10 + 682 + 202 = 894), a third (+ 202) does not.
+        // 680 + 200 fits (9 + 682 + 202 = 893), a third (+ 202) does not.
         let mut b = Vec::new();
         let n = encode_certs(
             &mut b,
-            false,
             9,
             [1; 4],
             [&big[..], &small[..], &small[..], &[][..]],
@@ -719,13 +673,12 @@ mod tests {
         assert_eq!(n, 2);
         assert!(b.len() <= MAX_BOOK_BODY);
         let m = BookCerts::decode(&b).unwrap();
-        assert_eq!((m.push, m.req_id, m.ca_id), (false, 9, [1; 4]));
+        assert_eq!((m.req_id, m.ca_id), (9, [1; 4]));
         assert_eq!(m.certs, vec![&big[..], &small[..]]);
-        // Empty entries mark absent addresses; four small ones fit exactly.
+        // Empty entries mark absent addresses.
         let mut b = Vec::new();
         let n = encode_certs(
             &mut b,
-            false,
             7,
             [2; 4],
             [&[][..], &small[..], &small[..], &small[..], &small[..]],
@@ -733,23 +686,15 @@ mod tests {
         assert_eq!(n, 5);
         assert_eq!(b.len(), CERTS_HEADER + 2 + 4 * 202);
         let m = BookCerts::decode(&b).unwrap();
-        assert!(!m.push && m.certs[0].is_empty());
-        // The same entries as a push are refused: a push names no absent
-        // address.
+        assert!(m.certs[0].is_empty());
+        // No entries, an entry over 680 bytes, truncation and trailing
+        // bytes are refused.
         let mut b = Vec::new();
-        encode_certs(&mut b, true, 0, [2; 4], [&small[..], &[][..]]);
-        assert_eq!(BookCerts::decode(&b), Err(BookCodecError::EmptyPush));
-        // A push with a request id, no entries, an entry over 680 bytes,
-        // truncation and trailing bytes are refused.
-        let mut b = Vec::new();
-        encode_certs(&mut b, true, 0, [2; 4], [&small[..]]);
-        let mut req = b.clone();
-        req[4] = 1;
-        assert_eq!(BookCerts::decode(&req), Err(BookCodecError::BadReqId));
-        let mut none = b[..10].to_vec();
-        none[9] = 0;
+        encode_certs(&mut b, 1, [2; 4], [&small[..]]);
+        let mut none = b[..CERTS_HEADER].to_vec();
+        none[8] = 0;
         assert_eq!(BookCerts::decode(&none), Err(BadCount));
-        let mut huge = b[..10].to_vec();
+        let mut huge = b[..CERTS_HEADER].to_vec();
         huge.extend(((MAX_CERT_DER + 1) as u16).to_be_bytes());
         huge.extend(vec![0; MAX_CERT_DER + 1]);
         assert_eq!(BookCerts::decode(&huge), Err(BookCodecError::TooLong));

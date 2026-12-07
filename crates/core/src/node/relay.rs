@@ -376,14 +376,14 @@ impl Node {
             return None;
         }
         let inner_len = plain_len - prefix;
-        let am_relay = self.settings.load().am_lighthouse;
+        let am_relay = self.settings.am_lighthouse;
         if !am_relay {
             return Some((addr, HEADER_LEN + prefix, inner_len));
         }
         let dest = cache.by_vpn(&self.hostmap, addr).map(|d| d.path.load());
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let mut budget = Some(|| {
-            let limit = self.settings.load().relay_pps;
+            let limit = self.relay_pps();
             hi.relay.take(now.mono, limit)
         });
         let decision = forward(
@@ -395,7 +395,6 @@ impl Node {
             addr,
             &mut budget,
         );
-        drop(pki);
         #[cfg(test)]
         if let Forward::Send { stamp } = decision {
             crate::wiretap::relay(crate::wiretap::RelayObs::Forwarded {
@@ -451,7 +450,7 @@ impl Node {
     /// in `hop.vpn_addrs` if any, else `hop.vpn_addrs[0]`. Prevents dual-stack
     /// lighthouses from appearing under two addresses in `RelayState`.
     pub(crate) fn relay_id(&self, hop: &Session) -> IpAddr {
-        let relays = &self.settings.load().relays;
+        let relays = &self.settings.relays;
         hop.vpn_addrs
             .iter()
             .copied()
@@ -546,7 +545,7 @@ impl Node {
 
     /// Configured lighthouses usable as relays for `vpn_addrs` (excluding the peer itself).
     pub(crate) fn relays_for(&self, vpn_addrs: &[IpAddr]) -> Vec<IpAddr> {
-        let mut v = self.settings.load().relays.clone();
+        let mut v = self.settings.relays.clone();
         v.retain(|r| !vpn_addrs.contains(r));
         v
     }

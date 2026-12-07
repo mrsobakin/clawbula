@@ -508,6 +508,12 @@ fn close_tunnel_and_shutdown() {
         .stats
         .handshakes_completed
         .load(Ordering::Relaxed);
+    let old_b = sim
+        .node(b)
+        .hostmap
+        .by_vpn_addr(ip("10.0.0.1"))
+        .unwrap()
+        .local_index;
     assert!(sim.with_node(a, |n, now, out| n.close_tunnel(now, ip("10.0.0.2"), out)));
     assert!(!sim.tunnel(a, b));
     assert!(sim.tunnel(b, a), "the peer is not told");
@@ -519,10 +525,15 @@ fn close_tunnel_and_shutdown() {
             .load(Ordering::Relaxed),
         hs + 1
     );
+    // The old session stays as `previous` until it expires.
     sim.advance(Duration::from_secs(12), Duration::from_secs(1));
-    assert_eq!(
-        sim.node(b).tunnels_by_index().len(),
-        1,
+    assert!(sim.node(b).hostmap.by_index(old_b).is_some(), "kept");
+    for i in 0..10 {
+        sim.advance(Duration::from_secs(20), Duration::from_secs(1));
+        assert!(sim.ping_pong(a, b, 5, 6 + i));
+    }
+    assert!(
+        sim.node(b).hostmap.by_index(old_b).is_none(),
         "the old session went"
     );
     assert_eq!(sim.node(a).shutdown(), 1);
@@ -763,6 +774,12 @@ fn rebuild_with_renewed_cert_rehandshakes_at_once() {
         .stats
         .handshakes_completed
         .load(Ordering::Relaxed);
+    let stale = sim
+        .node(b)
+        .hostmap
+        .by_vpn_addr(ip("10.0.0.1"))
+        .unwrap()
+        .local_index;
 
     let new_not_after = sim.now.unix_secs() + 90 * 86400;
     let renewed = ca.reissue(&ma, new_not_after);
@@ -785,7 +802,16 @@ fn rebuild_with_renewed_cert_rehandshakes_at_once() {
             .not_after(),
         new_not_after
     );
-    assert_eq!(sim.node(b).tunnels_by_index().len(), 1, "no stale session");
+    // The stale session stays as `previous` until it expires.
+    assert!(sim.node(b).hostmap.by_index(stale).is_some());
+    for i in 0..10 {
+        sim.advance(Duration::from_secs(20), Duration::from_secs(1));
+        assert!(sim.ping_pong(a, b, 7, 8 + i));
+    }
+    assert!(
+        sim.node(b).hostmap.by_index(stale).is_none(),
+        "no stale session"
+    );
 }
 
 #[test]
@@ -1039,12 +1065,12 @@ fn unauthenticated_input_gets_no_answer() {
     let other = crate::crypto::Psk::new([0x77; 32]);
     let cred = crate::handshake::Credential {
         psks: crate::crypto::PskSet::configured(vec![other.clone()]).unwrap(),
-        ..(*sim.node(a).pki.load().credential).clone()
+        ..(*sim.node(a).pki.credential).clone()
     };
     let (_, wrong, wrong_tail) = crate::handshake::Initiator::new(
         &cred,
         &other,
-        sim.node(b).pki.load().credential.keys.public(),
+        sim.node(b).pki.credential.keys.public(),
         9,
         (sim.now.unix_nanos, RolePreference::Either),
         &[],
@@ -1213,7 +1239,7 @@ mod session_helpers {
             true,
         );
         let mut cs = cs;
-        cs.psk_id = Some(node.pki.load().credential.psks.primary().id());
+        cs.psk_id = Some(node.pki.credential.psks.primary().id());
         let hi = Arc::new(Session::new(SessionInit {
             vpn_addrs: vec![vpn],
             local_index,
@@ -1306,6 +1332,8 @@ fn connection_manager_timers() {
     assert!(hi.timers.dead_since().is_none(), "one shot");
 }
 
+/// A displaced `previous` session stays, silent or not, until it expires
+/// or the next session switch evicts it.
 #[test]
 fn connection_manager_old_sessions() {
     let mut sim = single_node("");
@@ -1323,15 +1351,11 @@ fn connection_manager_old_sessions() {
 
     new.note_rx(t30.mono);
     old.note_rx(t30.mono);
-    let t35 = t30.advance(Duration::from_secs(5));
-    tunnel_tick(&node, t35, vpn, &mut sink);
-    assert!(
-        node.hostmap.by_index(1099).is_some(),
-        "not silent long enough"
-    );
-    let t41 = t30.advance(Duration::from_secs(11));
-    tunnel_tick(&node, t41, vpn, &mut sink);
-    assert!(node.hostmap.by_index(1099).is_none(), "dropped");
+    for secs in [5, 11, 60] {
+        let t = t30.advance(Duration::from_secs(secs));
+        tunnel_tick(&node, t, vpn, &mut sink);
+        assert!(node.hostmap.by_index(1099).is_some(), "silent {secs} s");
+    }
     assert!(node.hostmap.by_index(2099).is_some());
 }
 
@@ -1345,19 +1369,17 @@ fn connection_manager_counter_limits() {
     let t0 = sim.now;
     hi.note_rx(t0.mono);
 
-    hi.cs.set_message_counter(REHANDSHAKE_AFTER_MESSAGES - 1);
+    // No soft counter threshold: traffic alone starts no rehandshake.
+    hi.cs.set_message_counter(REJECT_AFTER - 1);
     hi.timers.on_send(t0.mono, false);
     let t5 = t0.advance(Duration::from_secs(6));
     tunnel_tick(&node, t5, vpn, &mut sink);
     assert!(node.pending_handshake(vpn).is_none());
+    assert!(node.hostmap.by_index(1099).is_some());
 
-    hi.cs.set_message_counter(REHANDSHAKE_AFTER_MESSAGES);
-    hi.timers.on_send(t5.mono + Duration::from_secs(1), false);
-    let t11 = t5.advance(Duration::from_secs(6));
-    tunnel_tick(&node, t11, vpn, &mut sink);
-    assert!(node.pending_handshake(vpn).is_some());
-
+    // The hard stop drops the session.
     hi.cs.set_message_counter(REJECT_AFTER);
+    let t11 = t5;
     let t17 = t11.advance(Duration::from_secs(6));
     tunnel_tick(&node, t17, vpn, &mut sink);
     assert!(node.hostmap.by_index(1099).is_none());
@@ -2174,7 +2196,7 @@ fn old_cert_reply_cannot_pin_key_rotation() {
     // An attacker sharing the network PSK races a forged cert_reply carrying the
     // old (unexpired) cert ahead of b's genuine reply.
     let vb = ip("10.0.0.2");
-    let psk = sim.node(a).pki.load().credential.psks.primary().clone();
+    let psk = sim.node(a).pki.credential.psks.primary().clone();
     let old_der = cb1.marshal();
     let attacker_addr = sim.alloc_addr();
     let forged_replies: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>> = Default::default();
@@ -2223,7 +2245,7 @@ fn old_cert_reply_cannot_pin_key_rotation() {
     assert_eq!(sim.node(a).book_key(vb, sim.now.unix_secs()), Some(key2));
     // The old certificate can no longer pin it back.
     {
-        let pki = sim.node(a).pki.load_full();
+        let pki = sim.node(a).pki.clone();
         let v = crate::book::verify_for_book(pki.state.ca_pool(), cb1.clone()).unwrap();
         let outcome = sim.with_node(a, |n, now, out| {
             n.with_control(|c| n.merge_offered(c, now, v, out))

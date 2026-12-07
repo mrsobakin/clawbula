@@ -34,8 +34,7 @@
      hashed).
    - handshake/machine.rs: payload 1 is (index, role, stamp, full
      certificate, candidates, ek1); payload 2 is (index, role, full
-     certificate, candidates). The flags byte is constant and ignored,
-     so it is omitted.
+     certificate, candidates).
    - cert/: a certificate is the CA's signature over (address, static
      key). The handshake carries the full certificate including its
      static key; the receiver verifies the signature and checks that the
@@ -102,7 +101,7 @@
      split_i2r/split_r2i are functions of k4.
    - Nonces, header protection keys, padding, lengths, the ctbox split
      point between p1 and p2, rate limits, transport receiver indices,
-     PendingHead/OrphanTails caps and timers, and resend caps are omitted.
+     PendingHead caps and timers, and resend caps are omitted.
    - Single network key, single uncompromised CA, no expiry or
      blocklist, and one address per certificate. Keys certified by the
      CA for the attacker are restricted to dh(g, x) for attacker-chosen

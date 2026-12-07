@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use clawbula_core::node::{BookStatus, NodeStatus, PublishReport};
+use clawbula_core::node::{BookStatus, ImportReport, NodeStatus};
 use clawbula_core::time::Now;
 use serde::Serialize;
 
@@ -59,17 +59,17 @@ impl StatusSource {
     }
 
     /// Admits `ders` (certificates or key-less revocations, all or none) into
-    /// the active node's book and pushes them to peers from the calling
-    /// thread; see [`clawbula_core::node::Node::book_publish`] (`force`
+    /// the active node's book from the calling thread, announcing the change
+    /// to peers; see [`clawbula_core::node::Node::book_import`] (`force`
     /// admits certificates whose `notBefore` lies in the future).
-    pub fn book_publish(&self, ders: Vec<Vec<u8>>, force: bool) -> Result<PublishReport, String> {
+    pub fn book_import(&self, ders: Vec<Vec<u8>>, force: bool) -> Result<ImportReport, String> {
         let sh = &*self.sh;
         let view = View::new(sh);
         let mut tx = AuxTx::new(sh);
         let r = view
             .plane
             .node
-            .book_publish(Now::system(), &ders, force, &mut tx.tx(sh, &view));
+            .book_import(Now::system(), &ders, force, &mut tx.tx(sh, &view));
         tx.flush(&view);
         r
     }

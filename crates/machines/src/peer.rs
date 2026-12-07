@@ -29,7 +29,7 @@ use crate::path::kernel::{
 };
 use crate::path::{self, Addr, Heur, PeerPath, Random};
 #[cfg(verus_keep_ghost)]
-use crate::tunnel::spec::{B6, Kind, count, downs, held, inv, lex_le, lex_lt, primary, wf};
+use crate::tunnel::spec::{B5, Kind, count, downs, held, inv, lex_le, lex_lt, primary, wf};
 #[cfg(verus_keep_ghost)]
 use crate::tunnel::theorems::{
     bounded, budget, calm_env, calm_env_quiet, calm_tick, contract, enc, lemma_budget_bounded,
@@ -629,7 +629,7 @@ pub(crate) open spec fn path_budget(p: Peer, view: Set<Addr>) -> Budget {
 pub(crate) open spec fn peer_budget<A, C>(p: Peer, v: tunnel::Snapshot<A, C>, view: Set<Addr>) -> (
     int,
     Budget,
-    B6,
+    B5,
 ) {
     (
         if p.held {
@@ -642,11 +642,11 @@ pub(crate) open spec fn peer_budget<A, C>(p: Peer, v: tunnel::Snapshot<A, C>, vi
     )
 }
 
-pub open spec fn peer_lt(a: (int, Budget, B6), b: (int, Budget, B6)) -> bool {
+pub open spec fn peer_lt(a: (int, Budget, B5), b: (int, Budget, B5)) -> bool {
     a.0 < b.0 || (a.0 == b.0 && (lt(a.1, b.1) || (a.1 == b.1 && lex_lt(a.2, b.2))))
 }
 
-pub open spec fn peer_le(a: (int, Budget, B6), b: (int, Budget, B6)) -> bool {
+pub open spec fn peer_le(a: (int, Budget, B5), b: (int, Budget, B5)) -> bool {
     peer_lt(a, b) || a == b
 }
 
@@ -717,17 +717,17 @@ pub open spec fn dig(h: int, x: int, r: int) -> int {
 
 /// The peer's budget as one natural number, its components mixed-radix
 /// digits (`m` bounds the moves).
-pub(crate) open spec fn peer_rank(b: (int, Budget, B6), m: int) -> int {
+pub(crate) open spec fn peer_rank(b: (int, Budget, B5), m: int) -> int {
     let p = b.1;
     dig(
         dig(dig(dig(dig(dig(b.0, p.0, 4), p.1, m + 1), p.2, 5), p.3, 4), p.4, 97),
         enc(b.2),
-        49344,
+        24672,
     )
 }
 
 /// The peer budget's digits fit their radices.
-pub(crate) open spec fn ranked(b: (int, Budget, B6), m: int) -> bool {
+pub(crate) open spec fn ranked(b: (int, Budget, B5), m: int) -> bool {
     &&& 0 <= b.0 <= 1
     &&& 0 <= b.1.0 <= 3
     &&& 0 <= b.1.1 <= m
@@ -1791,7 +1791,7 @@ proof fn lemma_dig(h1: int, x1: int, h2: int, x2: int, r: int)
 }
 
 /// The rank orders ranked budgets as `peer_lt` does.
-pub(crate) proof fn lemma_rank_peer(a: (int, Budget, B6), b: (int, Budget, B6), m: int)
+pub(crate) proof fn lemma_rank_peer(a: (int, Budget, B5), b: (int, Budget, B5), m: int)
     requires
         ranked(a, m),
         ranked(b, m),
@@ -1814,7 +1814,7 @@ pub(crate) proof fn lemma_rank_peer(a: (int, Budget, B6), b: (int, Budget, B6), 
     lemma_dig(a3, p.3, b3, q.3, 4);
     let (a5, b5) = (dig(a4, p.4, 97), dig(b4, q.4, 97));
     lemma_dig(a4, p.4, b4, q.4, 97);
-    lemma_dig(a5, enc(a.2), b5, enc(b.2), 49344);
+    lemma_dig(a5, enc(a.2), b5, enc(b.2), 24672);
 }
 
 /// A peer's budget is ranked under any bound on its moves.
@@ -2648,7 +2648,7 @@ pub(crate) proof fn lemma_rank_nonneg<A, C>(
     ;
     assert(peer_rank(b, m) >= 0) by (nonlinear_arith)
         requires
-            peer_rank(b, m) == h5 * 49344 + enc(b.2),
+            peer_rank(b, m) == h5 * 24672 + enc(b.2),
             h5 >= 0,
             enc(b.2) >= 0,
     ;
@@ -2942,7 +2942,6 @@ mod tests {
                 expires: None,
                 spent: false,
                 invalid: None,
-                counter_rekey: false,
             };
             Snapshot {
                 tunnel: tunnel::Snapshot {

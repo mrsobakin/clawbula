@@ -241,7 +241,7 @@ fn outputs() -> BTreeMap<String, String> {
         ..Default::default()
     };
     let x = n("msg2_x");
-    let (mut p1, mut p2, rk) = msg1
+    let (p1, p2, rk) = msg1
         .respond_with(
             &rc,
             (idx("r_index"), RolePreference::Lead),
@@ -254,12 +254,14 @@ fn outputs() -> BTreeMap<String, String> {
         )
         .unwrap();
     assert_eq!(p1.len(), wire::P1_BASE + x);
-    // The initiator reads unmasked and masked parts; the vectors pin the
-    // masked ones (each part masks its own index).
-    init.read_msg2(&p1, &p2).unwrap();
-    let ik_key = wire::index_key(ic.keys.public());
-    assert!(wire::mask_index(&ik_key, &mut p1));
-    assert!(wire::mask_index(&ik_key, &mut p2));
+    // Each part masks its own index; unmasked, neither is ours.
+    let unmask = |p: &[u8]| {
+        let mut p = p.to_vec();
+        assert!(wire::mask_index(&wire::index_key(ic.keys.public()), &mut p));
+        p
+    };
+    assert_eq!(init.part(&unmask(&p1)), None);
+    assert_eq!(init.part(&unmask(&p2)), None);
     assert_eq!(init.part(&p1), Some(Part::P1));
     assert_eq!(init.part(&p2), Some(Part::P2));
     let ik = init.read_msg2(&p1, &p2).unwrap();

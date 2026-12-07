@@ -7,8 +7,8 @@
 //! reply:   id (4) | salt (16) | AES-256-GCM(cert_len (2) | cert | zero padding) | tag (16)
 //! ```
 //!
-//! - Requests use the same length range (`[HS_FLOOR, HS_MAX]` from our
-//!   initiators) and uniform randomness as message 1 heads and tails; a
+//! - Requests use the same length range (`[HS_FLOOR, HS_MAX]`, the message 1
+//!   range) and uniform randomness as message 1 heads and tails; a
 //!   PSK-derived MAC distinguishes them so outsiders receive no response.
 //! - The MAC covers the random body, the target node's VPN address, and the
 //!   requester's clock bucket (`unix_secs / PERIOD`), none of which appear on
@@ -23,9 +23,8 @@
 //!   staying silent on unauthenticated direct requests keeps the network PSK
 //!   alone from harvesting certificates.
 //! - Replies are never longer than the triggering request to prevent
-//!   amplification. A request of at least `HS_FLOOR` bytes always fits the
-//!   largest certificate ([`REPLY_OVERHEAD`] + `MAX_CERT_DER`); if a shorter
-//!   (foreign) request cannot, the responder stays silent.
+//!   amplification. Every request (at least `HS_FLOOR` bytes) fits the
+//!   largest certificate ([`REPLY_OVERHEAD`] + `MAX_CERT_DER`).
 //! - Using a separate PSK-derived key, `id` is derived from the request and
 //!   the AEAD key from the reply's random `salt`. The requester knows `id`
 //!   ahead of time, observers cannot correlate request and reply bytes, and
@@ -128,7 +127,8 @@ pub fn is_request<'a>(
 }
 
 /// Builds an encrypted reply carrying DER `cert` for `request`, or `None` if
-/// the reply would exceed `request.len()`.
+/// the reply would exceed `request.len()` (only for a `cert` over
+/// `MAX_CERT_DER`).
 pub fn reply(psk: &Psk, request: &[u8], cert: &[u8]) -> Option<Vec<u8>> {
     let min = REPLY_OVERHEAD + cert.len();
     if min > request.len() {
@@ -189,8 +189,11 @@ mod tests {
         let psk = Psk::new([2; 32]);
         let cert = vec![0x30; 200];
         let own = [ip("10.0.0.1"), ip("fd00::1")];
-        let (pending, req) = request(&psk, own[1], NOW, 500);
-        assert_eq!(req.len(), 500);
+        // A shorter length asked for is raised to the floor.
+        let (_, short) = request(&psk, own[1], NOW, 500);
+        assert_eq!(short.len(), wire::MSG1_MIN);
+        let (pending, req) = request(&psk, own[1], NOW, 1000);
+        assert_eq!(req.len(), 1000);
         let k = is_request(&psks, &req, &own, NOW).expect("a request");
         assert_eq!(k.id(), psk.id());
         let rep = reply(k, &req, &cert).unwrap();
@@ -214,23 +217,23 @@ mod tests {
         let mut bad = rep.clone();
         bad[10] ^= 1;
         assert_eq!(pending.read(&bad), None);
-        let (other, _) = request(&psk, own[1], NOW, 500);
+        let (other, _) = request(&psk, own[1], NOW, 1000);
         assert_eq!(other.read(&rep), None);
         // Too large a certificate for the request: no reply.
-        assert!(reply(k, &req, &[0x30; 500]).is_none());
+        assert!(reply(k, &req, &[0x30; 1000 - REPLY_OVERHEAD + 1]).is_none());
     }
 
     #[test]
     fn requests_need_the_network_key() {
         let own = [ip("10.0.0.1")];
-        let (_, req) = request(&Psk::new([3; 32]), own[0], NOW, 600);
+        let (_, req) = request(&Psk::new([3; 32]), own[0], NOW, 1000);
         assert!(is_request(&set(&[1, 2]), &req, &own, NOW).is_none());
-        let mut junk = vec![0u8; 600];
+        let mut junk = vec![0u8; 1000];
         crate::random::bytes(&mut junk);
         assert!(is_request(&set(&[3]), &junk, &own, NOW).is_none());
         assert!(is_request(&set(&[3]), &req[..wire::MSG1_MIN - 1], &own, NOW).is_none());
         // Every request differs.
-        let (_, a) = request(&Psk::new([3; 32]), own[0], NOW, 600);
+        let (_, a) = request(&Psk::new([3; 32]), own[0], NOW, 1000);
         assert_ne!(a[..32], req[..32]);
     }
 
@@ -238,20 +241,20 @@ mod tests {
     fn a_request_is_for_one_node_and_time() {
         let psks = set(&[3]);
         let (asked, other) = (ip("10.0.0.1"), ip("10.0.0.2"));
-        let (_, req) = request(&Psk::new([3; 32]), asked, NOW, 600);
+        let (_, req) = request(&Psk::new([3; 32]), asked, NOW, 1000);
         assert!(is_request(&psks, &req, &[asked], NOW).is_some());
         assert!(is_request(&psks, &req, &[other, asked], NOW).is_some());
         assert!(is_request(&psks, &req, &[other], NOW).is_none());
         assert!(is_request(&psks, &req, &[], NOW).is_none());
         // The mapped form of an address is that address.
-        let (_, mapped) = request(&Psk::new([3; 32]), ip("::ffff:10.0.0.1"), NOW, 600);
+        let (_, mapped) = request(&Psk::new([3; 32]), ip("::ffff:10.0.0.1"), NOW, 1000);
         assert!(is_request(&psks, &mapped, &[asked], NOW).is_some());
 
         // Clocks up to a period apart, either way, always agree.
         let period = PERIOD.as_secs();
         for skew in [0, 1, period / 2, period] {
             for made in [NOW - period / 2, NOW, NOW + period / 2 - 1] {
-                let (_, r) = request(&Psk::new([3; 32]), asked, made, 600);
+                let (_, r) = request(&Psk::new([3; 32]), asked, made, 1000);
                 assert!(is_request(&psks, &r, &[asked], made + skew).is_some());
                 assert!(is_request(&psks, &r, &[asked], made - skew).is_some());
             }

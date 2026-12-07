@@ -48,7 +48,7 @@ fn handshake_payload() {
     p.encode(&mut b, 7).unwrap();
     assert_eq!(
         hex::encode(&b),
-        "a0b0c0d002000102030405060708".to_string()
+        "a0b0c0d0020102030405060708".to_string()
             + "0005300301020300"
             + "0068"
             + &"ee".repeat(EK1_MIN)
@@ -78,15 +78,11 @@ fn handshake_payload() {
         Err(PayloadError::BadRole)
     );
     let mut v = b.clone();
-    v[14..16].copy_from_slice(&[0, 0]);
+    v[13..15].copy_from_slice(&[0, 0]);
     assert_eq!(
         HandshakePayload::decode(&v, true),
         Err(PayloadError::NoCertificate)
     );
-    // Unknown flag bits are ignored.
-    let mut v = b.clone();
-    v[5] = 0xff;
-    assert_eq!(HandshakePayload::decode(&v, true).unwrap(), p);
     // `ek1` out of bounds, either way.
     for n in [EK1_MIN - 1, EK1_MAX + 1] {
         let mut q = p.clone();
@@ -116,7 +112,7 @@ fn handshake_payload() {
     p.encode(&mut b, 2).unwrap();
     assert_eq!(
         hex::encode(&b),
-        "a0b0c0d000000005300301020300".to_string() + "0000"
+        "a0b0c0d0000005300301020300".to_string() + "0000"
     );
     assert_eq!(HandshakePayload::decode(&b, false).unwrap(), p);
 }

@@ -233,7 +233,9 @@ impl Lighthouse {
                 "lighthouse.interval, jittered, may exceed the dead peer timeout (15 s): after a network change a tunnel may rehandshake before the lighthouse tells us where we are now"
             );
         }
-        if !am_lighthouse && !lh.lighthouses.is_empty() && !lh.interval.is_zero() {
+        // Lighthouses listing each other keep tunnels to them too, so their
+        // books sync directly.
+        if !lh.lighthouses.is_empty() && !lh.interval.is_zero() {
             lh.next_keepalive = Some(now.mono);
         }
         Ok(lh)
@@ -288,9 +290,6 @@ impl Lighthouse {
 
     fn parse_lighthouses(&self, c: &Config) -> Result<Vec<IpAddr>, LighthouseError> {
         let out = c.lighthouse.hosts.clone();
-        if self.am_lighthouse && !out.is_empty() {
-            tracing::warn!("lighthouse.am_lighthouse is set but lighthouse.hosts is not empty");
-        }
         for &addr in &out {
             if !self.filter.in_vpn_networks(addr) {
                 tracing::warn!(

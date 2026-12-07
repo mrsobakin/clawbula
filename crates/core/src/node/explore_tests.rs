@@ -645,7 +645,7 @@ impl Run {
                 writeln!(self.log.lines, "{t:?} obs {n} {o:?}").unwrap();
             }
             if Some(i) == self.relay_node {
-                let pps = self.sim.node(i).settings.load().relay_pps as u32;
+                let pps = self.sim.node(i).relay_pps() as u32;
                 match o {
                     RelayObs::Forwarded {
                         sender,

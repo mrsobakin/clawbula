@@ -603,9 +603,7 @@ fn a_raced_copy_moves_the_remote_until_the_peers_next_packet() {
     let attacker = sa("198.51.100.66:31337");
     let a = net.a;
     for (x, leads) in [(net.a, false), (net.b, true)] {
-        let mut s = (**net.sim.node(x).settings.load()).clone();
-        s.leads = Some(leads);
-        net.sim.node(x).settings.store(std::sync::Arc::new(s));
+        net.sim.node(x).tweaks.set_leads(leads);
     }
 
     let d = b_datagram(&mut net, b"fresh");
@@ -989,12 +987,8 @@ fn leaving_the_lan_of_our_lighthouse() {
 fn a_one_way_receiver_promotes() {
     let mut net = lan_net("", "");
     net.up();
-    let mut s = (**net.sim.node(net.b).settings.load()).clone();
-    s.no_rounds = true;
-    net.sim.node(net.b).settings.store(std::sync::Arc::new(s));
-    let mut s = (**net.sim.node(net.a).settings.load()).clone();
-    s.leads = Some(true);
-    net.sim.node(net.a).settings.store(std::sync::Arc::new(s));
+    net.sim.node(net.b).tweaks.set_no_rounds(true);
+    net.sim.node(net.a).tweaks.set_leads(true);
     net.set_policy(|_| Fate::Deliver);
     let end = net.sim.now.mono + Duration::from_secs(20);
     let mut n = 0u16;

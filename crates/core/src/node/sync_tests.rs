@@ -1,6 +1,7 @@
 //! Address book sync over the simulator: advertising, walks, early stops,
-//! loss, preemption, multiple CAs, revocation gossip, admin pushes, a
-//! restarted lighthouse, and a misbehaving peer.
+//! loss, preemption, multiple CAs, revocation gossip, admin imports, a
+//! restarted lighthouse, lighthouses syncing each other, and a misbehaving
+//! peer.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -9,12 +10,10 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use super::sim::{Ca, Sim, Sink, merged, node_cfg, udp_packet};
-use super::sync::{
-    ADVERT_SENDS, BACKOFF_MIN, BOOK_RATE, MAX_RETRIES, NO_NEWS_TTL, RETRY_AFTER, VERIFY_RATE,
-};
+use super::sync::{BACKOFF_MIN, BOOK_RATE, MAX_RETRIES, NO_NEWS_TTL, RETRY_AFTER};
 use crate::book::{CaId, Cursor};
 use crate::cert::{Certificate, TbsCertificate};
-use crate::codec::book::{BookCerts, BookList, BookSummary, SummaryEntry, encode_certs};
+use crate::codec::book::{BookList, BookSummary, SummaryEntry, encode_certs};
 use crate::wire::Inner;
 use crate::wiretap::{Sent, kind};
 
@@ -168,20 +167,20 @@ impl Net {
         (a, p)
     }
 
-    /// Merges `cert` into node `i`'s book as an offer (no push).
+    /// Merges `cert` into node `i`'s book as an offer.
     fn offer(&mut self, i: usize, cert: &Certificate) {
-        let pki = self.sim.node(i).pki.load_full();
+        let pki = self.sim.node(i).pki.clone();
         let v = crate::book::verify_for_book(pki.state.ca_pool(), cert.clone()).unwrap();
         self.sim.with_node(i, |n, now, out| {
             n.with_control(|c| n.merge_offered(c, now, v, out))
         });
     }
 
-    /// Publishes `ders` on node `i`.
-    fn publish(&mut self, i: usize, ders: &[Vec<u8>]) -> super::PublishReport {
+    /// Imports `ders` on node `i`.
+    fn import(&mut self, i: usize, ders: &[Vec<u8>]) -> super::ImportReport {
         self.sim
-            .with_node(i, |n, now, out| n.book_publish(now, ders, false, out))
-            .expect("published")
+            .with_node(i, |n, now, out| n.book_import(now, ders, false, out))
+            .expect("imported")
     }
 }
 
@@ -229,7 +228,7 @@ fn a_large_book_syncs_in_paced_pages() {
     let mut net = Net::new();
     let ders = hosts(&net.ca, 1100, net.ca.not_before);
     let l = net.l;
-    let r = net.publish(l, &ders);
+    let r = net.import(l, &ders);
     assert!(r.entries.iter().all(|e| e.outcome == "added"));
     let tap = Tap::default();
     tap.install(&mut net.sim, |_, _| false);
@@ -264,7 +263,7 @@ fn a_matching_rest_stops_the_walk_after_one_page() {
     let mut net = Net::new();
     let l = net.l;
     let old = hosts(&net.ca, 200, net.ca.not_before);
-    net.publish(l, &old);
+    net.import(l, &old);
     let a = net.add("a", "10.0.0.1", "");
     net.sim.tick();
     assert_eq!(digest(&net.sim, a, &net.ca), digest(&net.sim, l, &net.ca));
@@ -294,7 +293,7 @@ fn a_matching_rest_stops_the_walk_after_one_page() {
 fn a_lost_request_is_retried_from_the_same_cursor() {
     let mut net = Net::new();
     let l = net.l;
-    net.publish(l, &hosts(&net.ca, 150, net.ca.not_before));
+    net.import(l, &hosts(&net.ca, 150, net.ca.not_before));
     let tap = Tap::default();
     let addr_l = net.addr_l;
     // The lighthouse's second listing page is lost once.
@@ -325,7 +324,7 @@ fn a_lost_request_is_retried_from_the_same_cursor() {
 fn an_unanswered_walk_gives_up_and_backs_off() {
     let mut net = Net::new();
     let l = net.l;
-    net.publish(l, &hosts(&net.ca, 3, net.ca.not_before));
+    net.import(l, &hosts(&net.ca, 3, net.ca.not_before));
     let tap = Tap::default();
     let addr_l = net.addr_l;
     tap.install(&mut net.sim, move |src, _| src == addr_l);
@@ -452,7 +451,7 @@ fn several_cas_sync_partition_by_partition() {
     .sign(Some(&new.ca.cert), &new.ca.private_key)
     .unwrap();
     sim.with_node(l, |n, now, out| {
-        n.book_publish(now, &[rev.marshal()], false, out)
+        n.book_import(now, &[rev.marshal()], false, out)
     })
     .unwrap();
     assert!(!sim.tunnel(l, a), "evicted on the lighthouse");
@@ -470,14 +469,14 @@ fn several_cas_sync_partition_by_partition() {
 }
 
 #[test]
-fn a_published_revocation_evicts_live_sessions_everywhere() {
+fn an_imported_revocation_evicts_live_sessions_everywhere() {
     let mut net = Net::new();
     let a = net.add("a", "10.0.0.1", super::sim::FW_ALLOW_ALL);
     let b = net.add("b", "10.0.0.2", super::sim::FW_ALLOW_ALL);
     let c = net.add("c", "10.0.0.3", "");
     net.sim.tick();
     assert!(net.sim.ping_pong(a, b, 1, 2) && net.sim.ping_pong(b, a, 3, 4));
-    assert!(net.sim.node(b).firewall.load().conntrack_len() > 0);
+    assert!(net.sim.node(b).firewall.conntrack_len() > 0);
     let cert_a = net.sim.node(a).pki().certificate().clone();
     let rev = sign(
         &net.ca,
@@ -486,12 +485,11 @@ fn a_published_revocation_evicts_live_sessions_everywhere() {
         cert_a.not_before() + 5,
         Vec::new(),
     );
-    // `c` publishes it: pushed to the lighthouse, which evicts `a`; `b`
-    // pulls it from the lighthouse's changed digest.
-    let r = net.publish(c, &[rev.marshal()]);
+    // `c` imports it: its keepalive tells the lighthouse, which walks `c`
+    // and evicts `a`; `b` pulls it from the lighthouse's changed digest.
+    let r = net.import(c, &[rev.marshal()]);
     assert_eq!(r.entries[0].outcome, "revoked");
     assert!(r.entries[0].revocation);
-    assert_eq!(r.pushed_to, vec![net.lh]);
     assert!(!net.sim.tunnel(net.l, a));
     for _ in 0..60 {
         if !net.sim.tunnel(b, a) {
@@ -500,11 +498,7 @@ fn a_published_revocation_evicts_live_sessions_everywhere() {
         net.sim.advance(secs(1), ms(500));
     }
     assert!(!net.sim.tunnel(b, a), "b evicted a");
-    assert_eq!(
-        net.sim.node(b).firewall.load().conntrack_len(),
-        0,
-        "flushed"
-    );
+    assert_eq!(net.sim.node(b).firewall.conntrack_len(), 0, "flushed");
     assert!(stat(&net.sim, b, |s| &s.book_evictions) >= 1);
     // `a`, on its revoked certificate, cannot come back.
     for i in 0..4 {
@@ -519,7 +513,7 @@ fn a_published_revocation_evicts_live_sessions_everywhere() {
 }
 
 #[test]
-fn publish_rejects_untrusted_and_reaches_peers_without_lighthouses() {
+fn import_rejects_untrusted_and_reaches_peers_without_lighthouses() {
     let mut sim = Sim::new();
     let ca = Ca::new(sim.now);
     let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
@@ -551,27 +545,25 @@ fn publish_rejects_untrusted_and_reaches_peers_without_lighthouses() {
     let foreign = sign(&other, "x", ip("10.0.0.9"), other.not_before, new_key());
     let err = sim
         .with_node(a, |n, now, out| {
-            n.book_publish(now, &[foreign.marshal()], false, out)
+            n.book_import(now, &[foreign.marshal()], false, out)
         })
         .unwrap_err();
     assert!(err.contains("certificate 1"), "{err}");
     let err = sim
         .with_node(a, |n, now, out| {
-            n.book_publish(now, &[b"junk".to_vec()], false, out)
+            n.book_import(now, &[b"junk".to_vec()], false, out)
         })
         .unwrap_err();
     assert!(err.contains("certificate 1"), "{err}");
-    // Without lighthouses, a publish reaches every peer with a session.
+    // Without lighthouses, an import's keepalive reaches every peer with a
+    // session, and each walks us at once.
     let id = ca.ca.cert.ca_id();
     let x = sign(&ca, "x", ip("10.0.0.9"), ca.not_before, new_key());
     let r = sim
         .with_node(a, |n, now, out| {
-            n.book_publish(now, &[x.marshal()], false, out)
+            n.book_import(now, &[x.marshal()], false, out)
         })
         .unwrap();
-    let mut to = r.pushed_to.clone();
-    to.sort();
-    assert_eq!(to, vec![vb, vc]);
     assert_eq!(r.entries[0].outcome, "added");
     for i in [a, b, c] {
         assert!(
@@ -581,14 +573,13 @@ fn publish_rejects_untrusted_and_reaches_peers_without_lighthouses() {
                 .is_some()
         );
     }
-    // A revocation evicts at once, and is pushed to the peers left.
+    // A revocation evicts at once, and reaches the peers left.
     let rev = sign(&ca, "c", vc, cert_c.not_before() + 5, Vec::new());
     let r = sim
         .with_node(a, |n, now, out| {
-            n.book_publish(now, &[rev.marshal()], false, out)
+            n.book_import(now, &[rev.marshal()], false, out)
         })
         .unwrap();
-    assert_eq!(r.pushed_to, vec![vb]);
     assert_eq!(r.entries[0].outcome, "revoked");
     assert_eq!(r.evicted, 1);
     assert!(!sim.tunnel(a, c) && !sim.tunnel(b, c));
@@ -597,20 +588,20 @@ fn publish_rejects_untrusted_and_reaches_peers_without_lighthouses() {
 }
 
 /// The book is timeless, so a certificate dated ahead would outrank the
-/// address's current one everywhere at once: `book publish` refuses one more
+/// address's current one everywhere at once: `book import` refuses one more
 /// than `MAX_CLOCK_SKEW` ahead unless forced. A revocation dated ahead is
 /// accepted: it takes effect at once.
 #[test]
-fn publish_refuses_certificates_dated_ahead_unless_forced() {
+fn import_refuses_certificates_dated_ahead_unless_forced() {
     let mut net = Net::new();
     let l = net.l;
     let now = net.sim.now.unix_secs();
     let skew = crate::book::MAX_CLOCK_SKEW as u64;
     let current = sign(&net.ca, "x", ip("10.0.0.9"), now, new_key());
-    net.publish(l, &[current.marshal()]);
-    let publish = |net: &mut Net, c: &Certificate, force: bool| {
+    net.import(l, &[current.marshal()]);
+    let import = |net: &mut Net, c: &Certificate, force: bool| {
         net.sim.with_node(l, |n, now, out| {
-            n.book_publish(now, &[c.marshal()], force, out)
+            n.book_import(now, &[c.marshal()], force, out)
         })
     };
     let usable = |net: &Net| {
@@ -620,7 +611,7 @@ fn publish_refuses_certificates_dated_ahead_unless_forced() {
             .map(|e| e.fingerprint().to_string())
     };
     let ahead = sign(&net.ca, "x", ip("10.0.0.9"), now + skew + 1, new_key());
-    let err = publish(&mut net, &ahead, false).unwrap_err();
+    let err = import(&mut net, &ahead, false).unwrap_err();
     assert!(
         err.contains("certificate 1") && err.contains("--force"),
         "{err}"
@@ -629,17 +620,17 @@ fn publish_refuses_certificates_dated_ahead_unless_forced() {
     // At the bound, and a revocation however far ahead, need no force.
     let near = sign(&net.ca, "y", ip("10.0.0.10"), now + skew, new_key());
     assert_eq!(
-        publish(&mut net, &near, false).unwrap().entries[0].outcome,
+        import(&mut net, &near, false).unwrap().entries[0].outcome,
         "added"
     );
     let rev = sign(&net.ca, "z", ip("10.0.0.11"), now + 10 * skew, Vec::new());
     assert_eq!(
-        publish(&mut net, &rev, false).unwrap().entries[0].outcome,
+        import(&mut net, &rev, false).unwrap().entries[0].outcome,
         "revoked"
     );
     // Forced: it outranks the current certificate, which is unusable until
     // then (the poison pill the guard prevents by default).
-    let r = publish(&mut net, &ahead, true).unwrap();
+    let r = import(&mut net, &ahead, true).unwrap();
     assert_eq!(r.entries[0].outcome, "rekeyed");
     assert_eq!(usable(&net), None);
 }
@@ -681,7 +672,7 @@ fn an_expired_cas_revocation_syncs_and_keeps_shadowing() {
     let x = sign(&new, "x", ip("10.0.0.9"), s - 30, new_key());
     let rev = sign(&old, "x", ip("10.0.0.9"), s, Vec::new());
     sim.with_node(l, |n, now, out| {
-        n.book_publish(now, &[x.marshal(), rev.marshal()], false, out)
+        n.book_import(now, &[x.marshal(), rev.marshal()], false, out)
     })
     .unwrap();
     // The old CA expires; a node joins afterwards.
@@ -727,7 +718,7 @@ fn an_expired_cas_revocation_syncs_and_keeps_shadowing() {
 fn a_restarted_lighthouse_relearns_its_book_from_peers() {
     let mut net = Net::new();
     let l = net.l;
-    net.publish(l, &hosts(&net.ca, 20, net.ca.not_before));
+    net.import(l, &hosts(&net.ca, 20, net.ca.not_before));
     let a = net.add("a", "10.0.0.1", "");
     net.sim.tick();
     assert_eq!(net.sim.node(a).book_snapshot().len(), 22);
@@ -868,7 +859,7 @@ fn walk_to_get(net: &mut Net, a: usize, vp: IpAddr, addr: &str, nb: i64) -> (u32
 
 fn certs(req: u32, id: CaId, ders: &[&[u8]]) -> Vec<u8> {
     let mut b = Vec::new();
-    encode_certs(&mut b, false, req, id, ders.iter().copied());
+    encode_certs(&mut b, req, id, ders.iter().copied());
     b
 }
 
@@ -1001,7 +992,7 @@ fn no_news_suppresses_the_same_digest_until_it_expires_or_the_session_ends() {
 }
 
 #[test]
-fn requests_and_verification_are_rate_limited_per_peer() {
+fn requests_are_rate_limited_and_certificates_taken_only_as_answers() {
     let (net, a, _, vp) = rogue();
     let id = net.ca.ca.cert.ca_id();
     let mut body = Vec::new();
@@ -1039,53 +1030,84 @@ fn requests_and_verification_are_rate_limited_per_peer() {
     assert!(sink.udp.is_empty());
     node.answer_book_list(later, &hp, &body, &mut buf, &mut sink);
     assert!(!sink.udp.is_empty(), "witness: a known CA is answered");
-    // Pushes are verified at most at VERIFY_RATE certificates.
+    // `BookCerts` is taken only as the answer to the walk's in-flight
+    // `BookGet`: unsolicited, it is dropped before any signature check
+    // (a forged one counts nothing invalid) and merges nothing.
     let nb = net.ca.not_before;
-    let mut push = Vec::new();
-    let c = sign(&net.ca, "z", ip("10.1.0.9"), nb + 1, new_key()).marshal();
-    encode_certs(&mut push, true, 0, id, [&c[..]]);
-    assert!(BookCerts::decode(&push).unwrap().push);
-    let limited = || node.stats.get(&node.stats.replies_limited);
-    let before = limited();
-    let burst = VERIFY_RATE.burst as usize;
-    for _ in 0..burst + 100 {
-        node.on_book_certs(now, &hp, &push, &mut sink);
-    }
-    assert_eq!(limited() - before, 100);
-    assert!(node.book_snapshot().get(id, ip("10.1.0.9")).is_some());
-    // Each certificate costs a token: a push of three takes three, so a
-    // full bucket admits a third as many (charged before any signature
-    // check, all or none).
-    let later = later.advance(secs(10));
-    let three: Vec<Vec<u8>> = (0..3)
-        .map(|i| sign(&net.ca, "t", ip("10.1.1.1"), nb + 2 + i, new_key()).marshal())
-        .collect();
-    let mut push3 = Vec::new();
-    assert_eq!(
-        encode_certs(&mut push3, true, 0, id, three.iter().map(|d| &d[..])),
-        3
-    );
-    let before = limited();
-    for _ in 0..200 {
-        node.on_book_certs(later, &hp, &push3, &mut sink);
-    }
-    assert_eq!(limited() - before, (200 - burst / 3) as u64);
-    // A push naming an absent address (an empty entry) is malformed: it
-    // costs nothing and merges nothing, not even its valid entry.
     let invalid = || node.stats.get(&node.stats.rx_invalid);
-    let (inv, lim) = (invalid(), limited());
-    let fresh = sign(&net.ca, "e", ip("10.1.2.1"), nb + 1, new_key()).marshal();
-    let mut empty = Vec::new();
-    encode_certs(&mut empty, true, 0, id, [&fresh[..], &[][..]]);
-    node.on_book_certs(later, &hp, &empty, &mut sink);
-    assert_eq!((invalid() - inv, limited() - lim), (1, 0));
-    assert!(node.book_snapshot().get(id, ip("10.1.2.1")).is_none());
-    // Witness: the same certificate alone is merged.
-    let later = later.advance(secs(10));
-    let mut alone = Vec::new();
-    encode_certs(&mut alone, true, 0, id, [&fresh[..]]);
-    node.on_book_certs(later, &hp, &alone, &mut sink);
-    assert!(node.book_snapshot().get(id, ip("10.1.2.1")).is_some());
+    let good = sign(&net.ca, "z", ip("10.1.0.9"), nb + 1, new_key()).marshal();
+    let mut forged = good.clone();
+    let n = forged.len();
+    forged[n - 1] ^= 1;
+    let inv = invalid();
+    for der in [&good, &forged] {
+        for req in [0, 1, 0xFFFF_FFFF] {
+            let mut push = Vec::new();
+            encode_certs(&mut push, req, id, [&der[..]]);
+            node.on_book_certs(later, &hp, &push, &mut sink);
+        }
+    }
+    assert_eq!(invalid(), inv);
+    assert!(node.book_snapshot().get(id, ip("10.1.0.9")).is_none());
+}
+
+#[test]
+fn a_certificate_answer_is_taken_once() {
+    let (mut net, a, _, vp) = rogue();
+    let nb = net.ca.not_before as i64 + 50;
+    // A listing of nine new entries: two `BookGet`s (eight, then one).
+    let (req, id) = start_walk(&mut net, a, vp);
+    // Listed descending, as a listing runs.
+    let addrs: Vec<String> = (1..=9).rev().map(|i| format!("10.1.0.{i}")).collect();
+    let entries = addrs.iter().map(|x| entry(x, nb)).collect();
+    from_peer(
+        &mut net,
+        a,
+        vp,
+        Inner::BookSummary,
+        &summary(req, id, entries, false),
+    );
+    let first = net.sim.node(a).with_sync(|s| {
+        let w = s.active.as_ref().expect("fetching");
+        assert_eq!(w.in_flight.len(), 8);
+        w.req_id
+    });
+    let ders: Vec<Vec<u8>> = addrs[..8]
+        .iter()
+        .map(|x| sign(&net.ca, "x", ip(x), nb as u64, new_key()).marshal())
+        .collect();
+    let refs: Vec<&[u8]> = ders.iter().map(|d| &d[..]).collect();
+    let mut answer = Vec::new();
+    let n = encode_certs(&mut answer, first, id, refs.iter().copied());
+    assert!(n >= 1);
+    from_peer(&mut net, a, vp, Inner::BookCerts, &answer);
+    let (second, done) = net.sim.node(a).with_sync(|s| {
+        let w = s.active.as_ref().expect("still fetching");
+        (w.req_id, w.want.len())
+    });
+    assert_ne!(second, first, "the walk moved on to a fresh request");
+    // A copy of the answer already taken (and a forged one) is dropped
+    // before any signature check: nothing invalid, the walk unchanged.
+    let invalid = |net: &Net| net.sim.node(a).stats.get(&net.sim.node(a).stats.rx_invalid);
+    let inv = invalid(&net);
+    from_peer(&mut net, a, vp, Inner::BookCerts, &answer);
+    let mut forged = answer.clone();
+    let l = forged.len();
+    forged[l - 1] ^= 1;
+    from_peer(&mut net, a, vp, Inner::BookCerts, &forged);
+    assert_eq!(invalid(&net), inv);
+    net.sim.node(a).with_sync(|s| {
+        let w = s.active.as_ref().expect("still fetching");
+        assert_eq!((w.req_id, w.want.len(), s.walks_failed), (second, done, 0));
+    });
+    // Witness: the answered entries merged.
+    assert!(
+        net.sim
+            .node(a)
+            .book_snapshot()
+            .get(id, ip("10.1.0.9"))
+            .is_some()
+    );
 }
 
 #[test]
@@ -1196,8 +1218,7 @@ fn a_superseded_lighthouse_cannot_mark_a_ca_synced() {
     // key) supersedes the one its session runs on.
     let cert_l = net.sim.node(net.l).pki().certificate().clone();
     let newer = sign(&net.ca, "lh", lh, cert_l.not_before() + 5, new_key());
-    let v =
-        crate::book::verify_for_book(net.sim.node(a).pki.load().state.ca_pool(), newer).unwrap();
+    let v = crate::book::verify_for_book(net.sim.node(a).pki.state.ca_pool(), newer).unwrap();
     net.sim.with_node(a, |n, _, _| {
         n.with_control(|ctl| {
             assert!(ctl.book.merge(v).changed());
@@ -1235,27 +1256,22 @@ fn a_changed_advert_survives_a_lost_keepalive_without_lighthouses() {
     assert!(sim.ping_pong(a, b, 1, 2));
     sim.advance(secs(5), secs(1));
     let id = ca.ca.cert.ca_id();
-    // `a` alone learns `x` (merged, not pushed): its advert changes.
+    // `a` alone learns `x` (merged, not imported): its advert changes.
     let x = sign(&ca, "x", ip("10.0.0.9"), ca.not_before + 1, new_key());
-    let v = crate::book::verify_for_book(sim.node(a).pki.load().state.ca_pool(), x).unwrap();
+    let v = crate::book::verify_for_book(sim.node(a).pki.state.ca_pool(), x).unwrap();
     sim.with_node(a, |n, now, out| {
         n.with_control(|c| n.merge_offered(c, now, v, out))
     });
     let node = sim.node(a).clone();
     let hb = node.hostmap.by_vpn_addr(vb).unwrap();
-    let generation = node.advert.load().generation;
-    assert!(hb.advert_due(generation));
-    // `a`'s first passive keepalive to `b`, carrying `0x00 | book_block`,
-    // is lost.
-    let (body, g) = node.keepalive_body(&hb);
-    assert_eq!((body.first(), g), (Some(&0), Some(generation)));
+    // `a`'s first passive keepalive to `b` (`0x00 | book_block`, the new
+    // digest) is lost.
     let mut lost = Sink::default();
     let mut buf = vec![0u8; 2048];
     node.send_keepalive(sim.now, &hb, &hb.path.load(), true, &mut buf, &mut lost);
     assert_eq!(lost.udp.len(), 1);
-    assert!(hb.advert_due(generation), "sent once of {ADVERT_SENDS}");
-    // Traffic from `b` only: `a` answers with passive keepalives, the next
-    // of which carries the advert; `b` walks `a` and learns `x`.
+    // Traffic from `b` only: `a` answers with passive keepalives, each of
+    // which carries the advert; `b` walks `a` and learns `x`.
     for i in 0..20 {
         sim.send_tun(b, &udp_packet(vb, va, 9, 9 + i, b"b->a"));
         sim.advance(secs(1), ms(500));
@@ -1275,15 +1291,6 @@ fn a_changed_advert_survives_a_lost_keepalive_without_lighthouses() {
             .is_some()
     );
     assert_eq!(digest(&sim, a, &ca), digest(&sim, b, &ca));
-    // `b` advertises the matching digests back: `a` stops carrying it.
-    for i in 0..20 {
-        if !hb.advert_due(generation) {
-            break;
-        }
-        sim.send_tun(a, &udp_packet(va, vb, 9, 9 + i, b"a->b"));
-        sim.advance(secs(1), ms(500));
-    }
-    assert!(!hb.advert_due(generation));
 }
 
 #[test]
@@ -1299,9 +1306,9 @@ fn a_busy_two_way_tunnel_without_lighthouses_syncs_on_rekey() {
     assert!(sim.ping_pong(a, b, 1, 2));
     sim.advance(secs(5), secs(1));
     let id = ca.ca.cert.ca_id();
-    // `a` alone learns `x` (merged, not pushed).
+    // `a` alone learns `x` (merged, not imported).
     let x = sign(&ca, "x", ip("10.0.0.9"), ca.not_before + 1, new_key());
-    let v = crate::book::verify_for_book(sim.node(a).pki.load().state.ca_pool(), x).unwrap();
+    let v = crate::book::verify_for_book(sim.node(a).pki.state.ca_pool(), x).unwrap();
     sim.with_node(a, |n, now, out| {
         n.with_control(|c| n.merge_offered(c, now, v, out))
     });
@@ -1338,4 +1345,103 @@ fn a_busy_two_way_tunnel_without_lighthouses_syncs_on_rekey() {
         "rekey TestRequest should sync the book on a busy two-way tunnel within 180 s"
     );
     assert_eq!(digest(&sim, a, &ca), digest(&sim, b, &ca));
+}
+
+/// Two lighthouses listing each other keep a tunnel from their keepalives
+/// alone and sync their books directly, with no member bridging them: a
+/// certificate imported on one and a revocation imported on the other both
+/// cross. Each takes the other's reflexive report of where it is seen like
+/// any member's, and neither uses the other as a relay.
+#[test]
+fn lighthouses_listing_each_other_sync_directly() {
+    let mut sim = Sim::new();
+    let ca = Ca::new(sim.now);
+    let (m1, _) = ca.host("lh1", &["10.0.0.100/24"], &[], &[]);
+    let (m2, _) = ca.host("lh2", &["10.0.0.101/24"], &[], &[]);
+    let (addr1, addr2) = (sim.alloc_addr(), sim.alloc_addr());
+    let (v1, v2) = (ip("10.0.0.100"), ip("10.0.0.101"));
+    let lh = "[lighthouse]\nam_lighthouse = true\n";
+    let l1 = sim.add_node_at("lh1", &node_cfg(&[(v2, addr2)], &[v2], lh), m1, addr1);
+    let l2 = sim.add_node_at("lh2", &node_cfg(&[(v1, addr1)], &[v1], lh), m2, addr2);
+    for _ in 0..30 {
+        if sim.tunnel(l1, l2) && sim.tunnel(l2, l1) {
+            break;
+        }
+        sim.advance(secs(1), ms(200));
+    }
+    assert!(
+        sim.tunnel(l1, l2) && sim.tunnel(l2, l1),
+        "up from keepalives"
+    );
+    for i in [l1, l2] {
+        assert!(
+            sim.node(i).settings.relays.is_empty(),
+            "no relays on a lighthouse"
+        );
+    }
+    // Each saw the other's reflexive report (its own underlay address).
+    let reflexive =
+        |sim: &Sim, i: usize| sim.node(i).with_control(|c| c.lighthouse.own_candidates());
+    assert!(
+        reflexive(&sim, l1).contains(&addr1),
+        "{:?}",
+        reflexive(&sim, l1)
+    );
+    assert!(
+        reflexive(&sim, l2).contains(&addr2),
+        "{:?}",
+        reflexive(&sim, l2)
+    );
+    let id = ca.ca.cert.ca_id();
+    let has = |sim: &Sim, i: usize, f: &dyn Fn(&crate::book::BookEntry) -> bool| {
+        sim.node(i)
+            .book_snapshot()
+            .get(id, ip("10.0.0.9"))
+            .is_some_and(f)
+    };
+    // A certificate imported on `l1` reaches `l2`.
+    let x = sign(&ca, "x", ip("10.0.0.9"), ca.not_before + 1, new_key());
+    let r = sim
+        .with_node(l1, |n, now, out| {
+            n.book_import(now, &[x.marshal()], false, out)
+        })
+        .unwrap();
+    assert_eq!(r.entries[0].outcome, "added");
+    for _ in 0..30 {
+        if has(&sim, l2, &|e| !e.is_revocation()) {
+            break;
+        }
+        sim.advance(secs(1), ms(200));
+    }
+    assert!(
+        has(&sim, l2, &|e| !e.is_revocation()),
+        "the certificate crossed"
+    );
+    // Its revocation imported on `l2` reaches `l1`.
+    let rev = sign(&ca, "x", ip("10.0.0.9"), ca.not_before + 2, Vec::new());
+    let r = sim
+        .with_node(l2, |n, now, out| {
+            n.book_import(now, &[rev.marshal()], false, out)
+        })
+        .unwrap();
+    assert_eq!(r.entries[0].outcome, "revoked");
+    for _ in 0..30 {
+        if has(&sim, l1, &|e| e.is_revocation()) {
+            break;
+        }
+        sim.advance(secs(1), ms(200));
+    }
+    assert!(
+        has(&sim, l1, &|e| e.is_revocation()),
+        "the revocation crossed"
+    );
+    assert_eq!(digest(&sim, l1, &ca), digest(&sim, l2, &ca));
+    // The tunnel stays up on keepalives, without handshake churn.
+    let hs =
+        stat(&sim, l1, |s| &s.handshakes_completed) + stat(&sim, l2, |s| &s.handshakes_completed);
+    sim.advance(secs(60), ms(500));
+    assert!(sim.tunnel(l1, l2) && sim.tunnel(l2, l1));
+    let after =
+        stat(&sim, l1, |s| &s.handshakes_completed) + stat(&sim, l2, |s| &s.handshakes_completed);
+    assert!(after <= hs + 2, "{hs} -> {after}");
 }

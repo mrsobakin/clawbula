@@ -12,6 +12,9 @@ pub const HP_SAMPLE_LEN: usize = 16;
 /// Bytes masked: the header after the index.
 pub const HP_MASK_LEN: usize = 12;
 
+/// One AES block: a sample in, its mask out ([`HpKey::mask_blocks`]).
+pub type Block = aes::Block;
+
 /// One direction's header protection key.
 #[derive(Clone)]
 pub struct HpKey(Aes128);
@@ -35,6 +38,14 @@ impl HpKey {
         m.copy_from_slice(&block[..HP_MASK_LEN]);
         m
     }
+
+    /// Encrypts every sample in `blocks` in place (each becomes its full
+    /// 16-byte mask). One call over many independent blocks pipelines them
+    /// (eight at a time with AES-NI), where [`HpKey::mask`] runs one.
+    #[inline]
+    pub fn mask_blocks(&self, blocks: &mut [Block]) {
+        self.0.encrypt_blocks(blocks);
+    }
 }
 
 #[cfg(test)]
@@ -54,5 +65,20 @@ mod tests {
             .unwrap();
         let m = HpKey::new(&key).mask(&pt);
         assert_eq!(hex::encode(m), "69c4e0d86a7b0430d8cdb780");
+    }
+
+    /// The batched form agrees with one block at a time, for batch sizes
+    /// around the eight-block pipeline width.
+    #[test]
+    fn mask_blocks_matches_mask() {
+        let hp = HpKey::new(&[7; 16]);
+        for n in [0, 1, 7, 8, 9, 17] {
+            let samples: Vec<[u8; 16]> = (0..n).map(|i| [i as u8 ^ 0x5a; 16]).collect();
+            let mut blocks: Vec<Block> = samples.iter().map(|s| Block::from(*s)).collect();
+            hp.mask_blocks(&mut blocks);
+            for (s, b) in samples.iter().zip(&blocks) {
+                assert_eq!(hp.mask(s)[..], b[..HP_MASK_LEN]);
+            }
+        }
     }
 }

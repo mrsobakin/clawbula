@@ -3,17 +3,13 @@
 //!
 //! # Advertising
 //!
-//! Every `TestRequest` we send carries a `book_block`: for each CA in the
-//! pool, expired or not (at most [`MAX_BLOCK_CAS`], which is the pool's
-//! [`MAX_CAS`]), its id and digest ([`Advert`], recomputed on every publish
-//! of the book). Sync reads no clock: an expired CA's partition (its
-//! revocations above all) is advertised and served like any other. A `TestReply` answering a request carries the block
-//! after the observed candidates; a passive keepalive (`TestReply`) carries
-//! `0x00 | book_block` on the first [`ADVERT_SENDS`] keepalives sent after
-//! the advert changed ([`Session::advert_due`]; fewer once the peer
-//! advertises matching digests), so a lost keepalive does not lose a change
-//! in a mesh without lighthouses, and idle sessions go back to bare
-//! keepalives. A session counts a send only once the packet went out.
+//! Every `TestRequest` and `TestReply` we send (passive keepalives
+//! included) carries a `book_block`: for each CA in the pool, expired or
+//! not (at most [`MAX_BLOCK_CAS`], which is the pool's [`MAX_CAS`]), its id
+//! and digest ([`Advert`], recomputed on every publish of the book). Sync
+//! reads no clock: an expired CA's partition (its revocations above all) is
+//! advertised and served like any other. A changed book therefore rides the
+//! next keepalive of every session, and a lost one is made up by the next.
 //!
 //! # Responder
 //!
@@ -45,11 +41,12 @@
 //! backed-off peers cannot hold the queue. The pacing bucket is kept per
 //! peer across walks.
 //!
-//! Certificates (replies and unsolicited pushes alike) are verified
-//! (Ed25519 and [`verify_for_book`]) outside `control`, gated by the
-//! per-peer [`VERIFY_RATE`] bucket (one token per non-empty certificate,
-//! charged after decoding the framing and before any signature check); a
-//! batch merges under `control` and publishes the book once.
+//! `BookCerts` is accepted only as the answer to the walk's in-flight
+//! `BookGet` (same peer, `req_id`, and CA; anything else is dropped before
+//! any signature check), and taking it clears the in-flight flag, so at
+//! most one batch per request is verified (Ed25519 and
+//! [`verify_for_book`]) outside `control`, at the walk's [`BOOK_RATE`]
+//! pace; a batch merges under `control` and publishes the book once.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
@@ -78,13 +75,6 @@ use crate::wire::Inner;
 /// Per-peer rate of `BookList` and `BookGet` requests answered (shared), and
 /// the rate a requester paces its own requests at.
 pub const BOOK_RATE: Rate = Rate::new(64, 128);
-/// Per-peer rate of certificates verified (in `BookCerts` replies and
-/// pushes; one token per non-empty certificate). Above what a walk paced at
-/// [`BOOK_RATE`] fetches (a `BookCerts` carries about three certificates).
-pub const VERIFY_RATE: Rate = Rate::new(256, 512);
-/// Passive keepalives that carry a changed advert (fewer once the peer
-/// advertises digests matching ours).
-pub const ADVERT_SENDS: u64 = 3;
 /// The in-flight request is sent again after this long without an answer.
 pub const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// Resends of one request before the walk is abandoned.
@@ -164,9 +154,9 @@ impl<K: Hash + Eq + Copy, V> BoundedMap<K, V> {
     }
 }
 
-/// A published certificate's address, name, fingerprint, revocation
-/// flag, CA and DER, captured before the merge consumes it.
-type PublishedParts = (IpAddr, String, String, bool, CaId, Arc<[u8]>);
+/// An imported certificate's address, name, fingerprint and revocation
+/// flag, captured before the merge consumes it.
+type ImportedParts = (IpAddr, String, String, bool);
 
 /// One CA of the pool (expired or not) as advertised.
 #[derive(Debug, Clone)]
@@ -183,14 +173,11 @@ pub(crate) struct AdvertCa {
 /// lock-free.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Advert {
-    /// Bumped on every publish; a session sends a changed advert in its
-    /// next passive keepalive.
-    pub generation: u64,
     pub cas: Vec<AdvertCa>,
 }
 
 impl Advert {
-    fn of(generation: u64, pool: &CaPool, snap: &BookSnapshot) -> Advert {
+    fn of(pool: &CaPool, snap: &BookSnapshot) -> Advert {
         let mut cas: Vec<AdvertCa> = pool
             .cas()
             .values()
@@ -206,7 +193,7 @@ impl Advert {
             })
             .collect();
         cas.sort_unstable_by_key(|c| c.id);
-        Advert { generation, cas }
+        Advert { cas }
     }
 
     /// The CA `id` of the pool, expired or not.
@@ -401,9 +388,9 @@ pub struct BookWalkStatus {
     pub pending: usize,
 }
 
-/// What `clawbula book publish` did with one certificate.
+/// What `clawbula book import` did with one certificate.
 #[derive(Debug, Clone, Serialize)]
-pub struct PublishedEntry {
+pub struct ImportedEntry {
     pub addr: IpAddr,
     pub name: String,
     pub fingerprint: String,
@@ -413,15 +400,13 @@ pub struct PublishedEntry {
     pub outcome: &'static str,
 }
 
-/// The result of [`Node::book_publish`].
+/// The result of [`Node::book_import`].
 #[derive(Debug, Clone, Serialize)]
-pub struct PublishReport {
-    pub entries: Vec<PublishedEntry>,
+pub struct ImportReport {
+    pub entries: Vec<ImportedEntry>,
     /// Entries of this batch whose merge evicts the sessions with their
     /// address (`rekeyed` or `revoked`).
     pub evicted: u64,
-    /// Peers the certificates were pushed to.
-    pub pushed_to: Vec<IpAddr>,
 }
 
 fn outcome_name(o: MergeOutcome) -> &'static str {
@@ -439,39 +424,15 @@ impl Node {
     /// Recomputes the advert from the published snapshot (under `control`,
     /// after every publish).
     pub(crate) fn refresh_advert(&self) {
-        let generation = self.advert.load().generation.wrapping_add(1);
-        let pki = self.pki.load();
         let snap = self.book.load();
         self.advert
-            .store(Arc::new(Advert::of(generation, pki.state.ca_pool(), &snap)));
+            .store(Arc::new(Advert::of(self.pki.state.ca_pool(), &snap)));
     }
 
-    /// Our `book_block` at `now` and the advert generation it is of (one
-    /// load of the advert, so the two agree).
-    pub(crate) fn book_block(&self) -> (Vec<u8>, u64) {
-        let adv = self.advert.load();
-        (adv.block(), adv.generation)
-    }
-
-    /// The body of a passive keepalive `TestReply` on `hi`: `0x00 |
-    /// book_block` while the advert is due on `hi`
-    /// ([`Session::advert_due`]), with its generation, else empty. The
-    /// caller records a send ([`Session::advert_sent`]) only once the
-    /// packet went out.
-    pub(crate) fn keepalive_body(&self, hi: &Session) -> (Vec<u8>, Option<u64>) {
-        let adv = self.advert.load();
-        if !hi.advert_due(adv.generation) {
-            return (Vec::new(), None);
-        }
-        let mut b = vec![0u8];
-        b.extend(adv.block());
-        (b, Some(adv.generation))
-    }
-
-    /// The body of a `TestRequest`: our `book_block`, with its generation
-    /// (record it with [`Session::advert_sent`] once sent).
-    pub(crate) fn test_request_body(&self) -> (Vec<u8>, u64) {
-        self.book_block()
+    /// Our `book_block`: the body of a `TestRequest`, and the tail of every
+    /// `TestReply`.
+    pub(crate) fn book_block(&self) -> Vec<u8> {
+        self.advert.load().block()
     }
 
     /// Whether every trusted CA counts as synced (lock-free).
@@ -481,7 +442,7 @@ impl Node {
 
     /// Mirrors `ctl.book_sync` into the lock-free flag.
     pub(crate) fn refresh_synced_flag(&self, ctl: &Control) {
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let all = ctl.book_sync.all_synced(pki.state.ca_pool());
         self.synced_all
             .store(all, std::sync::atomic::Ordering::Release);
@@ -491,10 +452,10 @@ impl Node {
     /// certificate is not superseded or revoked in our book.
     fn standing_lighthouse(&self, hi: &Session) -> bool {
         let peer = hi.vpn_addrs[0];
-        if !self.settings.load().relays.contains(&peer) {
+        if !self.settings.relays.contains(&peer) {
             return false;
         }
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let snap = self.book.load();
         super::book_io::superseded(snap.resolve(pki.state.ca_pool(), peer), hi).is_none()
     }
@@ -523,11 +484,6 @@ impl Node {
                 }
             }
         }
-        if differ.is_empty() && !matched.is_empty() {
-            // The peer holds what we advertise: no keepalive needs to
-            // carry this advert again.
-            hi.advert_heard(adv.generation);
-        }
         let lh = self.standing_lighthouse(hi);
         if differ.is_empty() && (!lh || self.book_synced()) {
             return;
@@ -551,7 +507,7 @@ impl Node {
     /// Marks synced every trusted CA that every configured lighthouse
     /// advertised a `book_block` without (none of them trusts it).
     fn untrusted_by_lighthouses(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        let lhs = self.settings.load().relays.clone();
+        let lhs = self.settings.relays.clone();
         if lhs.is_empty() || !lhs.iter().all(|l| ctl.sync.lh_cas.contains_key(l)) {
             return;
         }
@@ -818,7 +774,7 @@ impl Node {
     /// its backoff to end).
     fn drain_pending(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
         let adv = self.advert.load_full();
-        let relays = self.settings.load().relays.clone();
+        let relays = self.settings.relays.clone();
         let mut i = 0;
         while ctl.sync.active.is_none() && i < ctl.sync.pending.len() {
             let (peer, ca_id, target) = ctl.sync.pending[i];
@@ -998,8 +954,8 @@ impl Node {
         }
     }
 
-    /// Handles `BookCerts`: a push, or the answer to the walk's `BookGet`.
-    /// Verification runs outside `control`.
+    /// Handles `BookCerts`, accepted only as the answer to the walk's
+    /// in-flight `BookGet`. Verification runs outside `control`.
     pub(crate) fn on_book_certs(
         &self,
         now: Now,
@@ -1011,45 +967,13 @@ impl Node {
             inc(&self.stats.rx_invalid);
             return;
         };
-        // One token per certificate to verify, before any signature check.
-        let n = m.certs.iter().filter(|d| !d.is_empty()).count();
-        if !hi.verify_allowed(now.mono, n) {
-            inc(&self.stats.replies_limited);
-            return;
-        }
         let peer = hi.vpn_addrs[0];
-        let pki = self.pki.load_full();
+        let pki = self.pki.clone();
         let pool = pki.state.ca_pool();
-        if m.push {
-            let mut ok = Vec::new();
-            for der in m.certs.iter().filter(|d| !d.is_empty()) {
-                match Certificate::unmarshal(der).and_then(|c| verify_for_book(pool, c)) {
-                    Ok(v) if v.ca_id() == m.ca_id => ok.push(v),
-                    Ok(_) => {
-                        inc(&self.stats.rx_invalid);
-                        tracing::debug!(%peer, "a pushed book entry names another CA");
-                    }
-                    Err(e) => {
-                        inc(&self.stats.rx_invalid);
-                        tracing::debug!(%peer, error = %e, "a pushed book entry is not admitted");
-                    }
-                }
-            }
-            if ok.is_empty() {
-                return;
-            }
-            self.note_now(now);
-            let mut ctl = self.control.lock();
-            let n = ok.len();
-            let outcomes = self.merge_batch(&mut ctl, now, ok, out);
-            let changed = outcomes.iter().filter(|(_, o)| o.changed()).count();
-            tracing::debug!(%peer, entries = n, changed, "merged pushed book entries");
-            return;
-        }
         let (batch, ca_fp) = {
             self.note_now(now);
             let mut ctl = self.control.lock();
-            let Some(a) = ctl.sync.active.as_ref() else {
+            let Some(a) = ctl.sync.active.as_mut() else {
                 return;
             };
             if a.peer != peer
@@ -1063,6 +987,13 @@ impl Node {
             if m.certs.len() > a.in_flight.len() {
                 return self.abort_walk(&mut ctl, now, true, "too many certificates", out);
             }
+            // Taken: a duplicate or replayed answer finds `awaiting` clear
+            // and is dropped before any signature check, and no resend goes
+            // out while this one is verified. Below, the walk either aborts
+            // or advances with a fresh request.
+            a.awaiting = false;
+            a.retry_at = None;
+            a.send_at = None;
             (a.in_flight.clone(), a.ca.fingerprint_bytes())
         };
         let mut verified = Vec::new();
@@ -1184,38 +1115,39 @@ impl Node {
             snap.get(req.ca_id, *a).map_or(&[][..], |e| e.der())
         });
         let mut b = Vec::with_capacity(MAX_BOOK_BODY);
-        encode_certs(&mut b, false, req.req_id, req.ca_id, ders);
+        encode_certs(&mut b, req.req_id, req.ca_id, ders);
         let msg = Msg::new(Inner::BookCerts, &b);
         self.send_to(now, hi, &hi.path.load(), None, msg, buf, out);
     }
 
     // ---- admin -------------------------------------------------------------
 
-    /// `clawbula book publish`: admits each certificate or revocation in
-    /// `ders` (all or none: an error names the first that fails), merges
-    /// them (one publish, evicting what they supersede), and pushes them to
-    /// the connected configured lighthouses, or to every peer with a session
-    /// if none is connected.
+    /// `clawbula book import`: admits each certificate or revocation in
+    /// `ders` (all or none: an error names the first that fails) and merges
+    /// them (one publish, evicting what they supersede). Peers learn of the
+    /// change by sync: a passive keepalive carrying the new advert goes out
+    /// at once to the connected configured lighthouses, or to every peer
+    /// with a session if none is connected, and they walk us.
     ///
     /// A certificate (not a revocation) whose `notBefore` is more than
-    /// [`MAX_CLOCK_SKEW`] past now is refused unless `force`: once published
+    /// [`MAX_CLOCK_SKEW`] past now is refused unless `force`: once imported
     /// it outranks the address's current certificate everywhere at once (the
     /// book is timeless), so the host would be unreachable until then. A
     /// revocation dated ahead is accepted: it takes effect at once.
-    pub fn book_publish(
+    pub fn book_import(
         &self,
         now: Now,
         ders: &[Vec<u8>],
         force: bool,
         out: &mut impl Transmit,
-    ) -> Result<PublishReport, String> {
+    ) -> Result<ImportReport, String> {
         if self.is_retired() {
             return Err("the node is shutting down".into());
         }
         if ders.is_empty() {
-            return Err("no certificate to publish".into());
+            return Err("no certificate to import".into());
         }
-        let pki = self.pki.load_full();
+        let pki = self.pki.clone();
         let pool = pki.state.ca_pool();
         let mut verified = Vec::new();
         for (i, der) in ders.iter().enumerate() {
@@ -1226,7 +1158,7 @@ impl Node {
             if e.signed_ahead(now.unix_secs()) {
                 if !e.is_revocation() && !force {
                     return Err(format!(
-                        "certificate {}: notBefore {} is more than {MAX_CLOCK_SKEW}s past now ({}): published, it would outrank the current certificate of {} everywhere and leave the host unreachable until then; check the signing clock, or pass --force",
+                        "certificate {}: notBefore {} is more than {MAX_CLOCK_SKEW}s past now ({}): imported, it would outrank the current certificate of {} everywhere and leave the host unreachable until then; check the signing clock, or pass --force",
                         i + 1,
                         e.meta().nb,
                         now.unix_secs(),
@@ -1234,12 +1166,12 @@ impl Node {
                     ));
                 }
                 if e.is_revocation() {
-                    tracing::warn!(addr = %e.addr(), name = %e.cert().name(), not_before = e.meta().nb, now = now.unix_secs(), "publishing a revocation whose notBefore is more than 300s in the future: it takes effect at once and will block re-issuance for this address until then");
+                    tracing::warn!(addr = %e.addr(), name = %e.cert().name(), not_before = e.meta().nb, now = now.unix_secs(), "importing a revocation whose notBefore is more than 300s in the future: it takes effect at once and will block re-issuance for this address until then");
                 }
             }
             verified.push(v);
         }
-        let entries: Vec<PublishedParts> = verified
+        let entries: Vec<ImportedParts> = verified
             .iter()
             .map(|v| {
                 let e = v.entry();
@@ -1248,8 +1180,6 @@ impl Node {
                     e.cert().name().to_string(),
                     e.fingerprint().to_string(),
                     e.is_revocation(),
-                    v.ca_id(),
-                    e.der().into(),
                 )
             })
             .collect();
@@ -1259,10 +1189,39 @@ impl Node {
             self.merge_batch(&mut ctl, now, verified, out)
         };
         let evicted = outcomes.iter().filter(|(_, o)| o.evicts()).count() as u64;
-        // Push, grouped by CA.
+        let notified = if outcomes.iter().any(|(_, o)| o.changed()) {
+            self.announce_advert(now, out)
+        } else {
+            0
+        };
+        let report = ImportReport {
+            entries: entries
+                .into_iter()
+                .zip(outcomes)
+                .map(|(e, (_, o))| ImportedEntry {
+                    addr: e.0,
+                    name: e.1,
+                    fingerprint: e.2,
+                    revocation: e.3,
+                    outcome: outcome_name(o),
+                })
+                .collect(),
+            evicted,
+        };
+        tracing::info!(
+            entries = report.entries.len(),
+            notified,
+            "imported address book entries"
+        );
+        Ok(report)
+    }
+
+    /// Sends a passive keepalive (`TestReply`: no candidates, our current
+    /// `book_block`) to the connected configured lighthouses, or to every
+    /// peer with a session if none is connected; returns how many went out.
+    fn announce_advert(&self, now: Now, out: &mut dyn Transmit) -> usize {
         let lhs: Vec<Arc<Session>> = self
             .settings
-            .load()
             .relays
             .iter()
             .filter_map(|l| self.hostmap.by_vpn_addr(*l))
@@ -1277,55 +1236,17 @@ impl Node {
         } else {
             lhs
         };
-        let mut groups: Vec<(CaId, Vec<Arc<[u8]>>)> = Vec::new();
-        for e in &entries {
-            match groups.iter_mut().find(|g| g.0 == e.4) {
-                Some(g) => g.1.push(e.5.clone()),
-                None => groups.push((e.4, vec![e.5.clone()])),
-            }
-        }
-        let mut pushed_to = Vec::new();
+        let mut body = Vec::new();
+        crate::codec::book::encode_test_reply(&mut body, &[], &self.book_block());
+        let mut sent = 0;
         for hi in &targets {
-            let snap = hi.path.load();
-            let mut sent_any = false;
-            for (ca_id, ders) in &groups {
-                let mut rest: &[Arc<[u8]>] = ders;
-                while !rest.is_empty() {
-                    let mut b = Vec::with_capacity(MAX_BOOK_BODY);
-                    let n = encode_certs(&mut b, true, 0, *ca_id, rest.iter().map(|d| &d[..]));
-                    let msg = Msg::new(Inner::BookCerts, &b);
-                    let mut buf = vec![0u8; msg.buf_len()];
-                    if self.send_to(now, hi, &snap, None, msg, &mut buf, out) {
-                        sent_any = true;
-                    }
-                    rest = &rest[n.max(1)..];
-                }
-            }
-            if sent_any {
-                pushed_to.push(hi.vpn_addrs[0]);
+            let msg = Msg::new(Inner::TestReply, &body);
+            let mut buf = vec![0u8; msg.buf_len()];
+            if self.send_to(now, hi, &hi.path.load(), None, msg, &mut buf, out) {
+                sent += 1;
             }
         }
-        let report = PublishReport {
-            entries: entries
-                .into_iter()
-                .zip(outcomes)
-                .map(|(e, (_, o))| PublishedEntry {
-                    addr: e.0,
-                    name: e.1,
-                    fingerprint: e.2,
-                    revocation: e.3,
-                    outcome: outcome_name(o),
-                })
-                .collect(),
-            evicted,
-            pushed_to,
-        };
-        tracing::info!(
-            entries = report.entries.len(),
-            pushed = report.pushed_to.len(),
-            "published address book entries"
-        );
-        Ok(report)
+        sent
     }
 
     /// `clawbula book status`.
@@ -1348,7 +1269,7 @@ impl Node {
             });
             (synced, ctl.book_sync.require(), walk)
         };
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let pool = pki.state.ca_pool();
         let snap = self.book.load();
         let adv = self.advert.load();

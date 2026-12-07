@@ -66,7 +66,7 @@ key_files = ["/etc/clawbula/net.psk"]
 
 # Lighthouses provide peer rendezvous and encrypted packet relaying.
 [lighthouse]
-# Enable lighthouse mode (requires a fixed listen.port; `hosts` should be empty).
+# Enable lighthouse mode (requires a fixed listen.port).
 am_lighthouse = false
 
 # Keepalive interval to each lighthouse (+/- 20% jitter). Keep below NAT timeouts
@@ -74,7 +74,7 @@ am_lighthouse = false
 interval = "10s"
 
 # Overlay IPs of lighthouses to connect to (each must appear in static_host_map).
-# Leave empty on lighthouse nodes (a non-empty list logs a warning).
+# Lighthouses may list each other to keep their address books in sync directly.
 hosts = ["192.168.100.1"]
 
 # Extra static underlay addresses to advertise ("ip:port"; port 0 uses actual listen port).
@@ -254,8 +254,6 @@ format = "text"
 # Useful on networks that block UDP flows starting with a large random datagram.
 #junk_count = 0
 #junk_size = [40, 300]
-# Mask the 4-byte session index with an extra AES block so flow packets share no bytes.
-#mask_index = true
 # Random inner padding [min, max] bytes on data packets (up to 1024, clamped to MTU).
 #pad_data = [0, 0]
 

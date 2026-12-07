@@ -1319,11 +1319,10 @@ fn revocations_and_blocklists_remove_names_at_once() {
     .unwrap();
     let report = sim
         .with_node(b, |n, now, out| {
-            n.book_publish(now, &[rev.marshal()], false, out)
+            n.book_import(now, &[rev.marshal()], false, out)
         })
         .unwrap();
     assert_eq!(report.entries[0].outcome, "revoked");
-    assert_eq!(report.pushed_to, vec![lh]);
     let r = ask_now(&dns_b, sim.now, "a.mynet.internal", TYPE_A);
     assert_eq!(r.rcode(), RCODE_NXDOMAIN);
     let r = ask_now(&dns_l, sim.now, "a.mynet.internal", TYPE_A);

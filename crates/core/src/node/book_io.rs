@@ -223,7 +223,7 @@ impl InheritedBook {
             book,
             sync,
             no_news,
-            trusted: ca_ids(old.pki.load().state.ca_pool()).collect(),
+            trusted: ca_ids(old.pki.state.ca_pool()).collect(),
             store: old.book_store.load_full(),
         }
     }
@@ -302,7 +302,7 @@ impl Node {
     /// Admits our own certificate (startup, reload), warning if it was
     /// signed for the future (beyond [`crate::book::MAX_CLOCK_SKEW`]).
     fn admit_own(&self, ctl: &mut Control, now: Now) -> MergeOutcome {
-        let pki = self.pki.load();
+        let pki = &self.pki;
         match verify_for_book(pki.state.ca_pool(), pki.cert.clone()) {
             Ok(v) => {
                 let e = v.entry();
@@ -331,7 +331,7 @@ impl Node {
     /// from the file it adopts (or, adopting none, from the book before).
     pub fn attach_book(&self, opened: store::Opened, now: Now) {
         let mut ctl = self.control.lock();
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let reference = if opened.path.is_some() {
             opened.on_disk
         } else {
@@ -385,7 +385,7 @@ impl Node {
         if outcome.changed() {
             self.publish_book(ctl);
         }
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let wins = ctl
             .book
             .resolve(pki.state.ca_pool(), ip)
@@ -402,7 +402,7 @@ impl Node {
     /// Whether the book outranks `v` for its address already (a check on a
     /// head alone, which changes nothing; the merge comes with the tail).
     pub(crate) fn book_outranks(&self, ctl: &Control, v: &VerifiedBookCert) -> bool {
-        let pki = self.pki.load();
+        let pki = &self.pki;
         ctl.book
             .resolve(pki.state.ca_pool(), v.addr())
             .is_some_and(|w| {
@@ -439,7 +439,7 @@ impl Node {
                 }
             }
             MergeOutcome::Renewed => {
-                let pki = self.pki.load();
+                let pki = &self.pki;
                 let Some(w) = ctl.book.resolve(pki.state.ca_pool(), ip).cloned() else {
                     return;
                 };
@@ -533,7 +533,7 @@ impl Node {
                 out,
             );
         }
-        let fw = self.firewall.load();
+        let fw = &self.firewall;
         for id in ids {
             fw.flush_peer(id);
         }
@@ -543,7 +543,7 @@ impl Node {
     /// node, may carry over to this one (reload): still verified by the new
     /// pool and not displaced in the reconciled book.
     pub(crate) fn carries_over(&self, ctl: &Control, peer: &Peer, now: Now) -> bool {
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let pool = pki.state.ca_pool();
         let Some(addr) = peer.certificate.networks().first().map(|n| n.addr()) else {
             return false;
@@ -579,7 +579,7 @@ impl Node {
             trusted: old_trusted,
             store,
         } = old;
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let pool = pki.state.ca_pool();
         let own = std::mem::replace(&mut ctl.book, book);
         let r = ctl.book.reconcile_pool(pool);
@@ -596,7 +596,7 @@ impl Node {
         self.admit_own(ctl, now);
         let changed = !r.dropped_cas.is_empty() || !ctl.book.same_entries(&before);
         let trusted: HashSet<CaId> = ca_ids(pool).collect();
-        if self.settings.load().relays.is_empty() {
+        if self.settings.relays.is_empty() {
             ctl.book_sync.synced = trusted.clone();
         } else {
             let added = trusted.iter().any(|id| !old_trusted.contains(id));
@@ -617,7 +617,7 @@ impl Node {
     /// the book keeps its partition, and the periodic session check,
     /// [`Node::is_invalid_certificate`], evicts the sessions it issued.)
     pub(crate) fn book_tick(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        let pki = self.pki.load_full();
+        let pki = self.pki.clone();
         let pool = pki.state.ca_pool();
         if !ctl.book_sync.all_synced(pool) && now.mono >= ctl.book_sync.deadline() {
             tracing::debug!("book sync grace period over: every trusted CA counts as synced");
@@ -629,7 +629,7 @@ impl Node {
 
     /// The next instant [`Node::book_tick`] has work.
     pub(crate) fn book_deadline(&self, ctl: &Control) -> Option<Instant> {
-        let pki = self.pki.load();
+        let pki = &self.pki;
         (!ctl.book_sync.all_synced(pki.state.ca_pool())).then(|| ctl.book_sync.deadline())
     }
 
@@ -653,7 +653,7 @@ impl Node {
         now: Now,
         out: &mut dyn Transmit,
     ) {
-        let pki = self.pki.load_full();
+        let pki = self.pki.clone();
         if !ca_ids(pki.state.ca_pool()).any(|id| id == ca) || !ctl.book_sync.synced.insert(ca) {
             return;
         }
@@ -686,7 +686,7 @@ impl Node {
         if !ctl.book_sync.require {
             return false;
         }
-        let pki = self.pki.load();
+        let pki = &self.pki;
         let pool = pki.state.ca_pool();
         !ctl.lighthouse
             .is_lighthouse_addr(pool.aliases().canonical(vpn))
@@ -738,7 +738,7 @@ impl Node {
     #[cfg(test)]
     pub(crate) fn book_key(&self, vpn: IpAddr, now_secs: u64) -> Option<PublicKey> {
         let ctl = self.control.lock();
-        let pki = self.pki.load();
+        let pki = &self.pki;
         ctl.book
             .resolve_usable(pki.state.ca_pool(), vpn, now_secs)
             .and_then(|e| crate::crypto::dh::key_from_slice(e.public_key()))

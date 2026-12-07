@@ -49,7 +49,6 @@ pub open spec fn project<A, C>(f: Facts<A, C>) -> Seen {
         expires: ns(f.expires),
         spent: f.spent,
         invalid: f.invalid,
-        counter_rekey: f.counter_rekey,
     }
 }
 
@@ -63,7 +62,6 @@ pub open spec fn gone() -> Seen {
         expires: Some(0),
         spent: true,
         invalid: None,
-        counter_rekey: false,
     }
 }
 
@@ -557,7 +555,6 @@ pub open(crate) spec fn shrinks(
     &&& t1.attempt == t0.attempt
     &&& confirm_kept(t0, t1)
     &&& (holds(t1) ==> holds(t0))
-    &&& (t1.looked_at == t0.looked_at || !holds(t1))
     &&& (t1.check_at == t0.check_at || !holds(t1))
     &&& t1.published == t0.published
     &&& t1.published_top == t0.published_top
@@ -573,24 +570,15 @@ pub open spec fn wf<A, C>(v: Snapshot<A, C>, now: u64) -> bool {
     &&& (v.last_peer_rx is Some ==> v.last_peer_rx.unwrap().nanos() <= now)
 }
 
-pub open spec fn fresher(a: Option<Instant>, than: Option<Instant>) -> bool {
-    a is Some && (than is None || a.unwrap().nanos() > than.unwrap().nanos())
-}
-
-/// Traffic passed in either direction since `than`.
-pub open spec fn newer<A, C>(v: Snapshot<A, C>, than: Option<Instant>) -> bool {
-    fresher(v.last_tx, than) || fresher(v.last_peer_rx, than)
-}
-
-pub type B6 = (int, int, int, int, int, int);
+pub type B5 = (int, int, int, int, int);
 
 /// The calm budget after the actions `s` of the current step, most
 /// significant first: `(owed_keepalive, confirm_left, flushable,
-/// unanswered, unchecked_traffic, 2 * tries_left + awaiting)`.
+/// unanswered, 2 * tries_left + awaiting)`.
 ///
 /// `flushable` is an attempt that a proven `current` other than the one it
 /// rekeys could still supersede (handing it queued packets).
-pub open(crate) spec fn b6<A, C>(t: Tunnel, v: Snapshot<A, C>, s: Seq<Action>) -> B6 {
+pub open(crate) spec fn b5<A, C>(t: Tunnel, v: Snapshot<A, C>, s: Seq<Action>) -> B5 {
     (
         if v.keepalive_since is Some && count(s, Kind::Keepalive) == 0 {
             1
@@ -611,11 +599,6 @@ pub open(crate) spec fn b6<A, C>(t: Tunnel, v: Snapshot<A, C>, s: Seq<Action>) -
         } else {
             0
         },
-        if holds(t) && newer(v, t.looked_at) {
-            1
-        } else {
-            0
-        },
         match t.attempt {
             Some(a) => 2 * (t.timing.retries as int + 1 - a.tries as int) + if a.awaiting {
                 1int
@@ -627,21 +610,21 @@ pub open(crate) spec fn b6<A, C>(t: Tunnel, v: Snapshot<A, C>, s: Seq<Action>) -
     )
 }
 
-pub open spec fn lex_lt(a: B6, b: B6) -> bool {
+pub open spec fn lex_lt(a: B5, b: B5) -> bool {
     a.0 < b.0 || (a.0 == b.0 && (a.1 < b.1 || (a.1 == b.1 && (a.2 < b.2 || (a.2 == b.2 && (a.3
-        < b.3 || (a.3 == b.3 && (a.4 < b.4 || (a.4 == b.4 && a.5 < b.5)))))))))
+        < b.3 || (a.3 == b.3 && a.4 < b.4)))))))
 }
 
-pub open spec fn lex_le(a: B6, b: B6) -> bool {
+pub open spec fn lex_le(a: B5, b: B5) -> bool {
     lex_lt(a, b) || a == b
 }
 
 /// The three most significant components, which packets on a session spend.
-pub open spec fn hi_lt(a: B6, b: B6) -> bool {
+pub open spec fn hi_lt(a: B5, b: B5) -> bool {
     a.0 < b.0 || (a.0 == b.0 && (a.1 < b.1 || (a.1 == b.1 && a.2 < b.2)))
 }
 
-pub open spec fn hi_le(a: B6, b: B6) -> bool {
+pub open spec fn hi_le(a: B5, b: B5) -> bool {
     hi_lt(a, b) || (a.0 == b.0 && a.1 == b.1 && a.2 == b.2)
 }
 
@@ -658,10 +641,10 @@ pub open(crate) spec fn calm<A, C>(
 ) -> bool {
     &&& count(s1, Kind::Send) >= count(s0, Kind::Send)
     &&& count(s1, Kind::Touch) >= count(s0, Kind::Touch)
-    &&& lex_le(b6(t1, v, s1), b6(t0, v, s0))
-    &&& (count(s1, Kind::Send) > count(s0, Kind::Send) ==> lex_lt(b6(t1, v, s1), b6(t0, v, s0)))
-    &&& hi_le(b6(t1, v, s1), b6(t0, v, s0))
-    &&& (count(s1, Kind::Touch) > count(s0, Kind::Touch) ==> hi_lt(b6(t1, v, s1), b6(t0, v, s0)))
+    &&& lex_le(b5(t1, v, s1), b5(t0, v, s0))
+    &&& (count(s1, Kind::Send) > count(s0, Kind::Send) ==> lex_lt(b5(t1, v, s1), b5(t0, v, s0)))
+    &&& hi_le(b5(t1, v, s1), b5(t0, v, s0))
+    &&& (count(s1, Kind::Touch) > count(s0, Kind::Touch) ==> hi_lt(b5(t1, v, s1), b5(t0, v, s0)))
 }
 
 /// No keepalive or dead-peer disarm has happened yet in this step.
@@ -867,7 +850,7 @@ pub open(crate) spec fn lived<A, C>(
         &&& t1.attempt.unwrap().rekey
         &&& !t1.attempt.unwrap().awaiting
         &&& t1.attempt.unwrap().round is None
-        &&& b.2 == a.2 + 1 || newer(v, t0.looked_at)
+        &&& b.2 == a.2 + 1
     }
     // Data, judged removals, builds: none.
     &&& b.3 == a.3 && b.5 == a.5 && b.6 == a.6
@@ -1549,8 +1532,7 @@ pub(super) proof fn lemma_check_calm<A, C>(
         wf(v, now),
         holds(t0),
         (exists|p: u32| lived(t0, s0, t1, s1, v, p)) || (t1 == t0 && s1 == s0),
-        t2 == (Tunnel { looked_at: t2.looked_at, check_at: t2.check_at, ..t1 }),
-        t2.looked_at is Some && t2.looked_at.unwrap().nanos() == now,
+        t2 == (Tunnel { check_at: t2.check_at, ..t1 }),
     ensures
         calm(t0, s0, t2, s1, v),
 {
