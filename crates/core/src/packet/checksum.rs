@@ -31,6 +31,7 @@ pub(crate) fn fold(mut csum: u32) -> u16 {
 /// overflow below 16 GiB. On x86-64 an AVX2 build is picked at run time.
 pub fn checksum(buf: &[u8], initial: u16) -> u16 {
     #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)] // runtime-checked AVX2 target_feature call
     let acc = if buf.len() >= 128 && std::is_x86_feature_detected!("avx2") {
         // SAFETY: the CPU supports AVX2.
         unsafe { sum_native_avx2(buf) }

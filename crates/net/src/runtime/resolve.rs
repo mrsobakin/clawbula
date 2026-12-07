@@ -12,6 +12,10 @@ use clawbula_core::lighthouse::ResolveNetwork;
 use parking_lot::Mutex;
 
 /// Resolves `name` via `getaddrinfo`. IP literals are returned directly.
+///
+/// Uses `getaddrinfo` rather than `ToSocketAddrs` because std forces `AF_UNSPEC`,
+/// which would send AAAA queries on IPv4-only lookups (risking the 250 ms budget)
+/// and turn a missing A record into an empty `Ok` that clears cached addresses.
 pub fn lookup(name: &str, network: ResolveNetwork) -> io::Result<Vec<IpAddr>> {
     if let Ok(ip) = name.parse::<IpAddr>() {
         return Ok(vec![ip]);

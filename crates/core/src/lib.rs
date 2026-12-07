@@ -5,6 +5,7 @@
 //! read from the underlay (UDP) and the overlay (TUN), the current time and
 //! parsed configuration, and the core answers by writing packets into a
 //! caller-supplied sink.
+#![deny(unsafe_code)]
 
 pub mod config;
 pub mod logging;

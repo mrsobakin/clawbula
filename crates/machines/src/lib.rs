@@ -10,6 +10,7 @@
 //! sockets, or logging directly. Time enters via [`Instant`] or [`types::Clock`],
 //! randomness via [`path::Random`], and external state via each machine's `View`.
 #![no_std]
+#![deny(unsafe_code)]
 
 extern crate alloc;
 #[cfg(any(feature = "std", test))]

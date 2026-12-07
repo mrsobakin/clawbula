@@ -65,6 +65,7 @@ mod clock {
             tv_nsec: 0,
         };
         // SAFETY: `t` is a valid, writable `timespec`.
+        #[allow(unsafe_code)] // std has no `CLOCK_BOOTTIME`
         let r = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut t) };
         assert_eq!(r, 0, "clock_gettime(CLOCK_BOOTTIME)");
         Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
