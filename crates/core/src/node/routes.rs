@@ -184,10 +184,15 @@ pub fn parse_unsafe_routes(
             install: r.install,
         });
     }
-    let all = |a: &str| routes.iter().any(|r| r.cidr == a.parse::<IpNet>().unwrap());
-    if all("0.0.0.0/0") && !all("::/0") {
+    let installed = |a: &str| {
+        routes
+            .iter()
+            .any(|r| r.install && r.cidr == a.parse::<IpNet>().unwrap())
+    };
+    if installed("0.0.0.0/0") && !installed("::/0") {
         tracing::warn!(
-            "tun.unsafe_routes has 0.0.0.0/0 but not ::/0: IPv6 traffic stays outside the tunnel"
+            "tun.unsafe_routes has 0.0.0.0/0 without ::/0: internet IPv6 is not tunneled \
+             (blocked where IPv6 policy routing is available)"
         );
     }
     Ok(routes)

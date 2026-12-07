@@ -1,12 +1,15 @@
-//! The overlay address range: the union of all trusted CAs' `networks`.
-//! Overlay addresses belong exclusively to certificates that claim them, so
-//! this range is subtracted from every unsafe route and unsafe network (e.g.,
-//! an unsafe `0.0.0.0/0` means everything outside the overlay).
+//! The overlay address range: the union of all trusted CAs' `networks` and
+//! `derivedV6` prefixes. Overlay addresses belong exclusively to
+//! certificates that claim them, so this range is subtracted from every
+//! unsafe route and unsafe network (e.g., an unsafe `0.0.0.0/0` means
+//! everything outside the overlay). A derived IPv6 alias is the same host as
+//! its IPv4 address ([`Aliases`]).
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
+use crate::cert::{DERIVED_V6_LEN, underive_v6};
 use crate::firewall::prefix::Prefix;
 
 /// How an unsafe route or unsafe network relates to the overlay range.
@@ -24,12 +27,79 @@ pub enum Relation {
     Everything,
 }
 
+/// The pool's `derivedV6` prefixes, each with its CAs' IPv4 networks. The
+/// pool admits no two CAs with overlapping IPv4 networks and different
+/// prefixes, so an IPv4 address has at most one alias.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Aliases(Vec<([u8; DERIVED_V6_LEN], Vec<Ipv4Net>)>);
+
+impl Aliases {
+    pub const EMPTY: Aliases = Aliases(Vec::new());
+
+    pub(crate) fn new(v: Vec<([u8; DERIVED_V6_LEN], Vec<Ipv4Net>)>) -> Aliases {
+        Aliases(v)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The IPv6 alias of the IPv4 host address `v4`, if a CA with
+    /// `derivedV6` covers it.
+    pub fn alias(&self, v4: Ipv4Addr) -> Option<Ipv6Addr> {
+        let (p, _) = self
+            .0
+            .iter()
+            .find(|(_, nets)| nets.iter().any(|n| n.contains(&v4)))?;
+        let mut a = [0u8; 16];
+        a[..DERIVED_V6_LEN].copy_from_slice(p);
+        a[DERIVED_V6_LEN..].copy_from_slice(&v4.octets());
+        Some(Ipv6Addr::from(a))
+    }
+
+    /// The alias network of the IPv4 host network `v4`, host bits kept:
+    /// `(prefix | v4) / (96 + len)`.
+    pub fn alias_net(&self, v4: &IpNet) -> Option<Ipv6Net> {
+        let IpNet::V4(n) = v4 else { return None };
+        let a = self.alias(n.addr())?;
+        Some(Ipv6Net::new(a, 96 + n.prefix_len()).expect("at most 128"))
+    }
+
+    /// Maps an alias back to its IPv4 address; other addresses are returned
+    /// unchanged.
+    #[inline]
+    pub fn canonical(&self, addr: IpAddr) -> IpAddr {
+        if let IpAddr::V6(a) = addr {
+            for (p, nets) in &self.0 {
+                if let Some(v4) = underive_v6(p, a)
+                    && nets.iter().any(|n| n.contains(&v4))
+                {
+                    return IpAddr::V4(v4);
+                }
+            }
+        }
+        addr
+    }
+
+    /// The alias of every IPv4 address in `addrs`.
+    pub fn aliases_of<'a>(
+        &'a self,
+        addrs: impl IntoIterator<Item = &'a IpAddr> + 'a,
+    ) -> impl Iterator<Item = IpAddr> + 'a {
+        addrs.into_iter().filter_map(|a| match a {
+            IpAddr::V4(v4) => self.alias(*v4).map(IpAddr::V6),
+            IpAddr::V6(_) => None,
+        })
+    }
+}
+
 /// The overlay range, compiled for the per-packet checks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overlay {
     /// Truncated, sorted, without networks inside another one.
     networks: Vec<IpNet>,
     prefixes: Vec<Prefix>,
+    aliases: Aliases,
 }
 
 impl Overlay {
@@ -37,6 +107,7 @@ impl Overlay {
     pub const EMPTY: Overlay = Overlay {
         networks: Vec::new(),
         prefixes: Vec::new(),
+        aliases: Aliases::EMPTY,
     };
 
     /// The union of `networks` (host bits are dropped).
@@ -50,11 +121,23 @@ impl Overlay {
             .copied()
             .collect();
         let prefixes = networks.iter().map(Prefix::new).collect();
-        Overlay { networks, prefixes }
+        Overlay {
+            networks,
+            prefixes,
+            aliases: Aliases::EMPTY,
+        }
+    }
+
+    pub fn with_aliases(self, aliases: Aliases) -> Overlay {
+        Overlay { aliases, ..self }
     }
 
     pub fn networks(&self) -> &[IpNet] {
         &self.networks
+    }
+
+    pub fn aliases(&self) -> &Aliases {
+        &self.aliases
     }
 
     pub fn is_empty(&self) -> bool {

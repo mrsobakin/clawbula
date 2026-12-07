@@ -262,3 +262,43 @@ lookup_timeout = "1s"
     .unwrap_err();
     assert!(matches!(e, LighthouseError::StaticHostAddr { .. }), "{e}");
 }
+
+/// A derived alias of our network routes into the TUN like the IPv4
+/// network itself: never an underlay address, whoever offers it.
+#[test]
+fn alias_of_our_network_is_not_an_underlay_address() {
+    let mut prefix = [0u8; 12];
+    prefix[..4].copy_from_slice(&[0xfd, 0x42, 0, 1]);
+    let v4: ipnet::Ipv4Net = "10.128.0.0/16".parse().unwrap();
+    let aliases = Aliases::new(vec![(prefix, vec![v4])]);
+    let toml = format!(
+        "{BASE}advertise_addrs = [\"[fd42:1::a80:9]:0\", \"198.51.100.9:0\"]\n[listen]\nport = 4242\n"
+    );
+    let mut lh =
+        Lighthouse::from_parts(&cfg(&toml), &[net("10.128.0.1/16")], &aliases, start()).unwrap();
+    let victim = sa("[fd42:1::a80:5]:4242");
+    // Peers' candidates (via the remote list filter) and reload inheritance.
+    let peer = [ip("10.128.0.3")];
+    lh.inherit_remote(&peer, victim);
+    assert!(lh.query_cache(&peer).is_empty());
+    assert!(!lh.filter.should_add(&peer, victim.ip()));
+    // Witness: an ordinary IPv6 underlay address passes, and the alias of
+    // an address outside our network is as good as that address.
+    assert!(lh.filter.should_add(&peer, ip("2001:db8::5")));
+    assert!(lh.filter.should_add(&peer, ip("fd42:1::a81:5")));
+    lh.inherit_remote(&peer, sa("[2001:db8::5]:4242"));
+    assert_eq!(
+        lh.query_cache(&peer).copy_addrs(),
+        [sa("[2001:db8::5]:4242")]
+    );
+    // Our own candidates: advertised, reflexive, and local addresses.
+    assert!(!lh.seen(ip("10.128.0.2"), victim));
+    lh.set_local_addrs(vec![ip("fd42:1::a80:1"), ip("192.168.1.5")]);
+    assert_eq!(
+        lh.own_candidates(),
+        [sa("198.51.100.9:4242"), sa("192.168.1.5:4242")]
+    );
+    // Without aliases the same address is just IPv6.
+    let plain = new_lh(&toml, "10.128.0.1/16").unwrap();
+    assert!(plain.filter.should_add(&peer, victim.ip()));
+}

@@ -67,7 +67,14 @@ impl Node {
             inc(&self.stats.rx_junk);
             return;
         };
-        if !via.is_relayed() && self.pki.load().state.in_vpn_networks(via.addr.ip()) {
+        // A derived alias of our network is just as much an overlay address.
+        if !via.is_relayed()
+            && self
+                .pki
+                .load()
+                .state
+                .in_vpn_networks_canonical(via.addr.ip())
+        {
             inc(&self.stats.rx_invalid);
             crate::rate_limited!(DEBUG, now.mono, via.addr.ip(), "dropping packets from an overlay address on the underlay", from = %via);
             return;

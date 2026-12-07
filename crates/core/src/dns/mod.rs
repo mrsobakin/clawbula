@@ -1,5 +1,7 @@
 //! Sans-io authoritative overlay DNS server mapping certificate names to
-//! overlay addresses and reverse PTR records. Never recurses.
+//! overlay addresses and reverse PTR records. Never recurses. An IPv4 host
+//! whose CA sets `derivedV6` also gets an `AAAA` record for its alias, as
+//! long as our own alias is on the TUN (see [`Node::local_alias`]).
 //!
 //! The index is built strictly from certificates verified by this node:
 //! active tunnels (from the hostmap) and cached lookup certificates
@@ -181,18 +183,31 @@ impl NodeDns {
         }
         // Newest first; the local index only makes ties deterministic.
         peers.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
-        let me = HostEntry {
+        // Without our own alias on the TUN, alias AAAA answers (ours or a
+        // peer's) would send IPv6 out the underlay instead of the tunnel.
+        let local_alias = self.node.local_alias();
+        let aliases = pki.overlay().aliases();
+        let with_aliases = |mut h: HostEntry| {
+            if local_alias.is_some() {
+                let extra: Vec<IpAddr> = aliases.aliases_of(&h.addrs).collect();
+                h.addrs.extend(extra);
+            }
+            h
+        };
+        let me = with_aliases(HostEntry {
             name: pki.certificate().name().to_string(),
             addrs: pki.vpn_addrs().to_vec(),
             stale: false,
-        };
+        });
+        let mut networks = pki.vpn_networks().to_vec();
+        networks.extend(local_alias.map(ipnet::IpNet::V6));
         b.serial = b.serial.wrapping_add(1).max(1);
         // Tunnels before kept certificates.
         let (found, kept) = self.node.found_names(now);
         let ix = Index::build(
             Some(me),
-            pki.vpn_networks(),
-            peers.into_iter().map(|p| p.3).chain(kept),
+            &networks,
+            peers.into_iter().map(|p| p.3).chain(kept).map(with_aliases),
             b.serial,
         );
         tracing::debug!(names = ix.len(), serial = b.serial, "DNS index rebuilt");

@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # dns: the lighthouse serves the overlay zone mynet.internal on its overlay
-# address. a (cert "laptop.roam", dual-stack) and b (cert "Phone.Roam",
-# v4 only) register with it. Checks A/AAAA/PTR/NXDOMAIN/NODATA/REFUSED,
+# address. a (cert "laptop.roam") and b (cert "Phone.Roam") register with
+# it; the CA derives their IPv6 aliases, answered as AAAA. Checks A/AAAA/PTR/NXDOMAIN/NODATA/REFUSED,
 # case-insensitivity, TCP and EDNS locally on the lighthouse and over the
 # overlay from a; b runs a DNS server without a suffix (bare names, from
 # the certificates it verified: its tunnels' and the lighthouse's answers
@@ -9,7 +9,6 @@
 source "$E2E_DIR/lib/topo.sh"
 ROLES=(lighthouse a b)
 
-OV6=fd00:100
 DNSQ="$E2E_DIR/lib/dnsq.py"
 
 # named_cert ROLE CERT_NAME NETWORKS: like node_cert, with a cert name that
@@ -45,10 +44,12 @@ lh_dns() {
 
 scenario_main() {
 	lan_topology lighthouse a b
+	CA_DERIVED_V6=fd00:200::/96
 	pki_ca
-	local L=$OVL_NET.1 A=$OVL_NET.2 B=$OVL_NET.3
-	named_cert lighthouse lighthouse "$L/24,$OV6::1/64"
-	named_cert a laptop.roam "$A/24,$OV6::2/64"
+	local L=$OVL_NET.1 A=$OVL_NET.2 B=$OVL_NET.3 A6
+	A6=$(derived_ip "$A")
+	named_cert lighthouse lighthouse "$L/24"
+	named_cert a laptop.roam "$A/24"
 	named_cert b Phone.Roam "$B/24"
 	lighthouse_node extra="$(lh_dns mynet.internal)"
 	std_node a port=0
@@ -61,8 +62,8 @@ scenario_main() {
 	must "lighthouse answers on $L:53 for its own name" \
 		wait_until 10 dns_has lighthouse "$L" "lighthouse.$Z" A "^answer A lighthouse\.$Z\. $L\$"
 	check "A laptop.roam.$Z" dns_has lighthouse "$L" "laptop.roam.$Z" A "^answer A laptop\.roam\.$Z\. $A\$"
-	check "AAAA laptop.roam.$Z (v6 overlay)" \
-		dns_has lighthouse "$L" "laptop.roam.$Z" AAAA "^answer AAAA laptop\.roam\.$Z\. $OV6::2\$"
+	check "AAAA laptop.roam.$Z (derived alias)" \
+		dns_has lighthouse "$L" "laptop.roam.$Z" AAAA "^answer AAAA laptop\.roam\.$Z\. $A6\$"
 	check "ANY laptop.roam.$Z has the A record" \
 		dns_has lighthouse "$L" "laptop.roam.$Z" ANY "^answer A laptop\.roam\.$Z\. $A\$"
 	check "A phone.roam.$Z (cert name Phone.Roam)" \
@@ -70,14 +71,14 @@ scenario_main() {
 	check "case-insensitive: LAPTOP.Roam.MyNet.INTERNAL" \
 		dns_has lighthouse "$L" LAPTOP.Roam.MyNet.INTERNAL A "^answer A laptop\.roam\.$Z\. $A\$"
 	check "PTR $A" dns_has lighthouse "$L" "$A" PTR "^answer PTR 2\.0\.100\.10\.in-addr\.arpa\. laptop\.roam\.$Z\.\$"
-	check "PTR $OV6::2" dns_has lighthouse "$L" "$OV6::2" PTR "^answer PTR [0-9a-f.]+ip6\.arpa\. laptop\.roam\.$Z\.\$"
+	check "PTR $A6" dns_has lighthouse "$L" "$A6" PTR "^answer PTR [0-9a-f.]+ip6\.arpa\. laptop\.roam\.$Z\.\$"
 	check "PTR $B" dns_has lighthouse "$L" "$B" PTR "^answer PTR .* phone\.roam\.$Z\.\$"
 	check "unknown name: NXDOMAIN" dns_has lighthouse "$L" "tablet.roam.$Z" A "^status NXDOMAIN aa\$"
 	check "NXDOMAIN carries the zone SOA" dns_has lighthouse "$L" "tablet.roam.$Z" A \
 		"^authority SOA $Z\. lighthouse\.$Z\. hostmaster\.$Z\. [0-9]+ 3600 600 86400 30\$"
 	check "unknown overlay address: PTR NXDOMAIN" dns_has lighthouse "$L" "$OVL_NET.77" PTR "^status NXDOMAIN aa\$"
-	check "known name without AAAA: NODATA" dns_has lighthouse "$L" "phone.roam.$Z" AAAA "^status NOERROR aa\$"
-	check "NODATA has no answer" not dns_has lighthouse "$L" "phone.roam.$Z" AAAA "^answer"
+	check "known name without TXT: NODATA" dns_has lighthouse "$L" "phone.roam.$Z" TXT "^status NOERROR aa\$"
+	check "NODATA has no answer" not dns_has lighthouse "$L" "phone.roam.$Z" TXT "^answer"
 	check "empty non-terminal roam.$Z: NODATA" dns_has lighthouse "$L" "roam.$Z" A "^status NOERROR aa\$"
 	check "zone apex SOA" dns_has lighthouse "$L" "$Z" SOA "^answer SOA $Z\. lighthouse\.$Z\. "
 	check "zone apex NS with glue" dns_has lighthouse "$L" "$Z" NS "^additional A lighthouse\.$Z\. $L\$"
@@ -90,7 +91,7 @@ scenario_main() {
 	check "a -> lighthouse DNS over the overlay (UDP)" \
 		dns_has a "$L" "phone.roam.$Z" A "^answer A phone\.roam\.$Z\. $B\$"
 	check "a -> lighthouse DNS over the overlay (TCP)" \
-		dns_has a "$L" "laptop.roam.$Z" AAAA "^answer AAAA laptop\.roam\.$Z\. $OV6::2\$" --tcp
+		dns_has a "$L" "laptop.roam.$Z" AAAA "^answer AAAA laptop\.roam\.$Z\. $A6\$" --tcp
 	if command -v dig >/dev/null; then
 		local out
 		out=$(timeout 10 ip netns exec a dig +time=2 +tries=2 +short @"$L" "laptop.roam.$Z" A)

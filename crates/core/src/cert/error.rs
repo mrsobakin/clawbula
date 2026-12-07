@@ -11,6 +11,8 @@ pub enum CertError {
     Expired,
     #[error("certificate is not a CA")]
     NotCa,
+    #[error("certificate is a CA, not a host certificate")]
+    NotHost,
     #[error("certificate is not self-signed")]
     NotSelfSigned,
     #[error("CA certificate has no networks (required to define the overlay range)")]
@@ -37,6 +39,22 @@ pub enum CertError {
     CertPubkeyPresent,
     #[error("certificate has restrictions this version does not know; upgrade clawbula")]
     UnknownCritical,
+    /// A key-less certificate (a revocation) where a usable one is needed.
+    #[error("certificate has no public key (a revocation)")]
+    EmptyPublicKey,
+    /// A CA key of another algorithm; skipped when loading a CA bundle.
+    #[error("unsupported CA public key length {0} (expected 32)")]
+    UnsupportedCaKey(usize),
+    #[error("certificate is {0} bytes in DER, over the {max} byte limit", max = super::MAX_CERT_DER)]
+    TooLarge(usize),
+    #[error("no usable CA certificates")]
+    NoCa,
+    #[error("more than {max} CA certificates", max = super::MAX_CAS)]
+    TooManyCas,
+    #[error("CA id {0} is shared by two different CAs")]
+    CaIdCollision(String),
+    #[error("{0}")]
+    DerivedV6Conflict(String),
 
     #[error("no valid PEM block found")]
     InvalidPemBlock,
@@ -54,8 +72,6 @@ pub enum CertError {
     #[error("invalid {what}: expected {expected} bytes")]
     InvalidKeyLength { expected: usize, what: String },
 
-    #[error("no peer static key was present")]
-    NoPeerStaticKey,
     #[error("provided payload was empty")]
     NoPayload,
     #[error("certificate did not contain details")]

@@ -36,6 +36,11 @@ data class TunConfig(
      * The native node resolves overlay names and forwards other queries via [Clawbula.dnsQuery].
      */
     val dnsIntercept: List<String> = emptyList(),
+    /**
+     * Let IPv6 bypass the VPN (`allowFamily(AF_INET6)`): no IPv6 address on the TUN and no
+     * full IPv4 tunnel, where the builder's default of blocking IPv6 only gets in the way.
+     */
+    val allowIpv6: Boolean = false,
 ) {
     companion object {
         fun fromJson(json: String): TunConfig {
@@ -51,6 +56,7 @@ data class TunConfig(
                 dns = o.optJSONArray("dns")?.strings() ?: emptyList(),
                 searchDomains = o.optJSONArray("search_domains")?.strings() ?: emptyList(),
                 dnsIntercept = o.optJSONArray("dns_intercept")?.strings() ?: emptyList(),
+                allowIpv6 = o.optBoolean("allow_ipv6"),
             )
         }
     }

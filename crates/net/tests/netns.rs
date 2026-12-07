@@ -169,7 +169,8 @@ fn wait_for(rx: &mpsc::Receiver<Vec<u8>>, what: &str, f: impl Fn(&[u8]) -> bool)
 }
 
 fn tun_config() -> TunConfig {
-    let mut cfg = TunConfig::new(vec![net("10.99.0.1/24"), net("fd99::1/64")]);
+    let mut cfg = TunConfig::new(vec![net("10.99.0.1/24")]);
+    cfg.alias = Some(net("fd99::a63:1/120"));
     cfg.name = Some("clawbula1".into());
     cfg.tx_queue_len = 700;
     cfg.multi_queue = true;
@@ -230,7 +231,7 @@ fn tun_configure_and_io() {
             .iter()
             .map(|a| format!("{}/{}", a["local"].as_str().unwrap(), a["prefixlen"]))
             .collect();
-        assert_eq!(addrs, vec!["10.99.0.1/24", "fd99::1/64"]);
+        assert_eq!(addrs, vec!["10.99.0.1/24", "fd99::a63:1/120"]);
 
         assert_eq!(sh("ip route show dev clawbula1"), "");
         assert_eq!(sh("ip -6 route show dev clawbula1"), "");
@@ -259,7 +260,7 @@ fn tun_configure_and_io() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|r| r["dst"] == "fd99::/64")
+            .filter(|r| r["dst"] == "fd99::a63:0/120")
             .collect();
         assert_eq!(conn6.len(), 1, "{r6}");
         assert_eq!(metric(conn6[0], "mtu"), Some(1300));
@@ -318,7 +319,7 @@ fn tun_configure_and_io() {
         assert_eq!(&p[28..], b"hello tun");
 
         let s6 = std::net::UdpSocket::bind("[::]:0").unwrap();
-        s6.send_to(b"hello v6", "[fd99::2]:9999").unwrap();
+        s6.send_to(b"hello v6", "[fd99::a63:2]:9999").unwrap();
         let p = wait_for(&rx, "udp v6 packet", |p| p[0] >> 4 == 6 && p[6] == 17);
         assert_eq!(&p[48..], b"hello v6");
 
@@ -391,7 +392,8 @@ fn defaults(family: &str) -> Vec<(String, u64, Option<u64>)> {
 fn tun_full_tunnel_reload_and_repair() {
     in_netns("tun_full_tunnel_reload_and_repair", || {
         const BACKUP: u64 = 4294967294;
-        let mut cfg = TunConfig::new(vec![net("10.99.0.1/24"), net("fd99::1/64")]);
+        let mut cfg = TunConfig::new(vec![net("10.99.0.1/24")]);
+        cfg.alias = Some(net("fd99::a63:1/120"));
         cfg.name = Some("clawbula1".into());
         cfg.routes = vec![Route::new(net("0.0.0.0/0"), 0), Route::new(net("::/0"), 0)];
         sh("ip link add d0 type veth peer name d1 && ip link set d1 up && ip link set d0 up");
@@ -530,12 +532,17 @@ fn tun_full_tunnel_reload_and_repair() {
         assert_eq!(defaults("-6"), vec![d(50, 1280), d(BACKUP, 1280)]);
         assert!(!tun.routes_pending());
 
-        // With IPv6 disabled, reload fails and stays pending while IPv4 still reconciles.
+        // With IPv6 disabled, reload fails on the IPv6 routes (the alias itself only
+        // warns) and stays pending while IPv4 still reconciles.
         sh("sysctl -qw net.ipv6.conf.clawbula1.disable_ipv6=1");
         let mut v4b = v4.clone();
         v4b.metric = 60;
         let err = tun.reload(1300, vec![v4b.clone(), v6.clone()]).unwrap_err();
-        assert!(err.to_string().contains("add tun address"), "{err}");
+        assert!(
+            err.to_string().contains("failed to add route ::/0"),
+            "{err}"
+        );
+        assert!(!sh("ip -6 addr show dev clawbula1").contains("fd99::a63:1"));
         assert!(tun.routes_pending());
         assert_eq!(defaults("-4"), vec![d(60, 1280), d(BACKUP, 1280)]);
         assert!(defaults("-6").is_empty());
@@ -547,7 +554,7 @@ fn tun_full_tunnel_reload_and_repair() {
         tun.reconcile().unwrap();
         assert!(!tun.routes_pending());
         assert!(
-            sh("ip -6 addr show dev clawbula1").contains("fd99::1/64"),
+            sh("ip -6 addr show dev clawbula1").contains("fd99::a63:1/120"),
             "{}",
             sh("ip -6 addr show dev clawbula1")
         );
@@ -562,6 +569,105 @@ fn tun_full_tunnel_reload_and_repair() {
 
         tun.remove_routes();
         assert_eq!(sh("ip route show table 42420"), "");
+        tun.shutdown();
+        drop(tun);
+    });
+}
+
+#[test]
+fn tun_v4_full_tunnel_closes_ipv6() {
+    in_netns("tun_v4_full_tunnel_closes_ipv6", || {
+        let v6_get = || {
+            Command::new("ip")
+                .args(["-6", "route", "get", "2001:db8::1"])
+                .output()
+                .unwrap()
+        };
+        sh("ip link add d0 type veth peer name d1 && ip link set d1 up && ip link set d0 up");
+        sh("ip -6 addr add 2001:db8:1::2/64 dev d0 nodad");
+        sh("ip -6 route add default via 2001:db8:1::1 dev d0");
+        assert!(v6_get().status.success());
+
+        let mut cfg = TunConfig::new(vec![net("10.99.0.1/24")]);
+        cfg.name = Some("clawbula1".into());
+        cfg.routes = vec![Route::new(net("0.0.0.0/0"), 0)];
+        let tun = Tun::open(&cfg).unwrap();
+        tun.activate().unwrap();
+        tun.install_routes().unwrap();
+        let t6 = sh("ip -6 route show table 42420");
+        assert!(t6.contains("unreachable default"), "{t6}");
+        let out = v6_get();
+        assert!(!out.status.success(), "IPv6 leaks past a v4 full tunnel");
+        assert!(sh("ip route get 1.1.1.1").contains("dev clawbula1"));
+        // Stable across reconciles, and gone with the full tunnel.
+        tun.reconcile().unwrap();
+        assert_eq!(sh("ip -6 route show table 42420"), t6);
+        tun.reload(1300, vec![]).unwrap();
+        assert_eq!(sh("ip -6 route show table 42420"), "");
+        assert!(v6_get().status.success());
+        tun.remove_routes();
+        tun.shutdown();
+        drop(tun);
+
+        // A derived alias only adds overlay IPv6: internet IPv6 is still
+        // closed, while the alias's connected route stays more specific.
+        let alias_get = || sh("ip -6 route get fd99::a63:5");
+        cfg.alias = Some(net("fd99::a63:1/120"));
+        let tun = Tun::open(&cfg).unwrap();
+        tun.activate().unwrap();
+        tun.install_routes().unwrap();
+        let t6 = sh("ip -6 route show table 42420");
+        assert!(t6.contains("unreachable default"), "{t6}");
+        assert!(t6.contains("fd99::a63:0/120 dev clawbula1"), "{t6}");
+        assert!(
+            !v6_get().status.success(),
+            "IPv6 leaks past a v4 full tunnel with an alias"
+        );
+        assert!(alias_get().contains("dev clawbula1"), "{}", alias_get());
+
+        // IPv6 disabled on the device: the alias is left out without an
+        // error, and internet IPv6 stays closed.
+        sh("sysctl -qw net.ipv6.conf.clawbula1.disable_ipv6=1");
+        tun.reconcile().unwrap();
+        assert!(!sh("ip -6 addr show dev clawbula1").contains("fd99::a63:1"));
+        let t6 = sh("ip -6 route show table 42420");
+        assert!(t6.contains("unreachable default"), "{t6}");
+        assert!(
+            !v6_get().status.success(),
+            "IPv6 leaks past a v4 full tunnel with IPv6 off on the device"
+        );
+        sh("sysctl -qw net.ipv6.conf.clawbula1.disable_ipv6=0");
+        tun.reconcile().unwrap();
+        assert!(sh("ip -6 addr show dev clawbula1").contains("fd99::a63:1/120"));
+        assert!(alias_get().contains("dev clawbula1"), "{}", alias_get());
+        assert!(!v6_get().status.success());
+        tun.remove_routes();
+        assert_eq!(sh("ip -6 route show table 42420"), "");
+        assert!(v6_get().status.success());
+        tun.shutdown();
+        drop(tun);
+
+        // A device created with IPv6 off (default.disable_ipv6) while the
+        // underlay keeps it: still closed.
+        sh("sysctl -qw net.ipv6.conf.default.disable_ipv6=1");
+        let tun = Tun::open(&cfg).unwrap();
+        tun.activate().unwrap();
+        tun.install_routes().unwrap();
+        sh("sysctl -qw net.ipv6.conf.default.disable_ipv6=0");
+        assert_eq!(
+            sh("sysctl -n net.ipv6.conf.clawbula1.disable_ipv6").trim(),
+            "1",
+            "the device must start with IPv6 off"
+        );
+        assert!(!sh("ip -6 addr show dev clawbula1").contains("fd99::a63:1"));
+        let t6 = sh("ip -6 route show table 42420");
+        assert!(t6.contains("unreachable default"), "{t6}");
+        assert!(
+            !v6_get().status.success(),
+            "IPv6 leaks past a v4 full tunnel on a device created without IPv6"
+        );
+        tun.remove_routes();
+        assert!(v6_get().status.success());
         tun.shutdown();
         drop(tun);
     });

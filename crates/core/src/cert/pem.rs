@@ -61,7 +61,8 @@ fn next_line(data: &[u8]) -> (&[u8], &[u8], usize) {
     (line, &data[j..], j)
 }
 
-pub(crate) fn is_blank(b: &[u8]) -> bool {
+/// Only whitespace: nothing left in a PEM bundle.
+pub fn is_blank(b: &[u8]) -> bool {
     String::from_utf8_lossy(b).chars().all(char::is_whitespace)
 }
 
@@ -174,6 +175,15 @@ pub fn pem_encode(kind: &str, bytes: &[u8]) -> Vec<u8> {
 pub(crate) fn certificate_from_block(block: &PemBlock) -> Result<Certificate, CertError> {
     match block.kind.as_str() {
         CERTIFICATE_BANNER => Certificate::unmarshal(&block.bytes),
+        _ => Err(CertError::InvalidPemCertificateBanner),
+    }
+}
+
+/// [`certificate_from_block`] for a CA bundle entry (see
+/// [`Certificate::unmarshal_ca`]).
+pub(crate) fn ca_certificate_from_block(block: &PemBlock) -> Result<Certificate, CertError> {
+    match block.kind.as_str() {
+        CERTIFICATE_BANNER => Certificate::unmarshal_ca(&block.bytes),
         _ => Err(CertError::InvalidPemCertificateBanner),
     }
 }

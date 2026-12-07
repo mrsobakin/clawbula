@@ -14,10 +14,14 @@ rm -f -- *.crt *.key *.pub
 
 "$CC" ca --no-psk --name "ca 25519" --duration 100y \
     --groups ops,web,db --networks 10.0.0.0/8,fd00::/16 --unsafe-networks 192.168.0.0/16,fd99::/16 \
-    --out-crt ca-25519.crt --out-key ca-25519.key
+    --derived-v6 fd42:25::/96 --out-crt ca-25519.crt --out-key ca-25519.key
+# An IPv4 host whose CA's derivedV6 gives it an IPv6 alias and IPv6 unsafe networks.
 "$CC" sign --ca-crt ca-25519.crt --ca-key ca-25519.key --name host1 \
-    --networks 10.1.0.5/16,fd00::1:5/64 --unsafe-networks 192.168.10.0/24,fd99:1::/64 --groups ops,web \
+    --networks 10.1.0.5/16 --unsafe-networks 192.168.10.0/24,fd99:1::/64 --groups ops,web \
     --out-crt host-25519.crt --out-key host-25519.key
+# A key-less revocation of host1's address.
+"$CC" revoke --ca-crt ca-25519.crt --ca-key ca-25519.key --cert host-25519.crt \
+    --out-crt revoked-25519.crt
 
 # A CA without group limits, with an IPv6-only host and a host signed from a
 # public key.

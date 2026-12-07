@@ -4,21 +4,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use clawbula_core::cert::{
-    CaPool, CertError, Certificate, ENCRYPTED_ED25519_PRIVATE_KEY_BANNER, MAX_NAME_LENGTH,
-    TbsCertificate, ed25519_keypair, marshal_private_key_to_pem, marshal_public_key_to_pem,
-    marshal_signing_private_key_to_pem, pem_decode, unmarshal_certificate_from_pem,
-    unmarshal_certificates_from_pem, unmarshal_public_key_from_pem,
+    CERTIFICATE_BANNER, CaPool, CertError, Certificate, ENCRYPTED_ED25519_PRIVATE_KEY_BANNER,
+    MAX_NAME_LENGTH, TbsCertificate, ed25519_keypair, is_blank, marshal_private_key_to_pem,
+    marshal_public_key_to_pem, marshal_signing_private_key_to_pem, pem_decode, reserved_v6,
+    unmarshal_certificate_from_pem, unmarshal_certificates_from_pem, unmarshal_public_key_from_pem,
     unmarshal_signing_private_key_from_pem, x25519_keypair,
 };
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv6Net};
 use zeroize::Zeroizing;
 
 use clawbula_core::overlay::{Overlay, Relation};
 
 use crate::duration::{Duration, format_unix};
 use crate::files::{self, Output, check_outputs, read_input, write_outputs};
-use crate::{CaArgs, KeygenArgs, PrintArgs, PskArgs, SignArgs, VerifyArgs};
+use crate::{CaArgs, CheckArgs, KeygenArgs, PrintArgs, PskArgs, RevokeArgs, SignArgs, VerifyArgs};
 use crate::{encrypted_key, passphrase};
+
+/// How far `sign` backdates `not_before`, so peers whose clocks lag the
+/// CA's a little accept a fresh certificate.
+const SIGN_BACKDATE: u64 = 60;
 
 fn now() -> u64 {
     SystemTime::now()
@@ -50,6 +54,39 @@ fn parse_networks(flag: &str, items: &[String]) -> Result<Vec<IpNet>> {
         .collect()
 }
 
+/// Parses `--derived-v6`: a /96 without host bits, outside the CA's
+/// networks, for a CA with an IPv4 network.
+fn parse_derived_v6(s: &str, networks: &[IpNet]) -> Result<Ipv6Net> {
+    let n: Ipv6Net = s
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid --derived-v6 {s:?} (expected e.g. fd42:1234::/96)"))?;
+    ensure!(
+        n.prefix_len() == 96,
+        "--derived-v6 {n} must be a /96 (the low 32 bits hold the IPv4 address)"
+    );
+    ensure!(n == n.trunc(), "--derived-v6 {n} has host bits set");
+    if let Some(r) = reserved_v6(&n) {
+        bail!(
+            "--derived-v6 {n} lies in the {r} range; use a unique local prefix such as fd42:1234::/96"
+        );
+    }
+    let p = IpNet::V6(n);
+    if let Some(o) = networks
+        .iter()
+        .find(|o| o.trunc().contains(&p) || p.contains(&o.trunc()))
+    {
+        bail!(
+            "--derived-v6 {n} overlaps --networks {o}; aliases must lie outside the CA's networks"
+        );
+    }
+    ensure!(
+        networks.iter().any(|n| n.addr().is_ipv4()),
+        "--derived-v6 needs an IPv4 network in --networks"
+    );
+    Ok(n)
+}
+
 fn parse_groups(items: &[String]) -> Vec<String> {
     items
         .iter()
@@ -68,6 +105,11 @@ pub fn ca(a: CaArgs) -> Result<()> {
     );
     let unsafe_networks = parse_networks("unsafe-networks", &a.unsafe_networks)?;
     let groups = parse_groups(&a.groups);
+    let derived_v6 = a
+        .derived_v6
+        .as_deref()
+        .map(|s| parse_derived_v6(s, &networks))
+        .transpose()?;
     // Keep any existing PSK file even under --force so rotating a CA does not replace the network key.
     let psk_path = (!a.no_psk).then(|| {
         a.out_psk
@@ -109,6 +151,7 @@ pub fn ca(a: CaArgs) -> Result<()> {
         not_before: now,
         not_after,
         public_key,
+        derived_v6,
     };
     let cert = tbs
         .sign(None, &private_key)
@@ -152,6 +195,9 @@ pub fn ca(a: CaArgs) -> Result<()> {
         if a.encrypt { " (encrypted)" } else { "" }
     );
     println!("  fingerprint: {}", cert.fingerprint());
+    if let Some(n) = cert.derived_v6_net() {
+        println!("  derived v6:  {n}");
+    }
     if let (Some(path), Some(key)) = (new_psk, &psk) {
         println!("  network key: {} (id {})", path.display(), key.id());
     }
@@ -237,8 +283,9 @@ pub fn sign(a: SignArgs) -> Result<()> {
     check_name(&a.name)?;
     let networks = parse_networks("networks", &a.networks)?;
     ensure!(
-        !networks.is_empty(),
-        "--networks must contain at least one network"
+        networks.len() == 1,
+        "--networks must be exactly one network (a host has one overlay address; \
+         a CA made with --derived-v6 gives IPv4 hosts an IPv6 alias)"
     );
     let unsafe_networks = parse_networks("unsafe-networks", &a.unsafe_networks)?;
     let groups = parse_groups(&a.groups);
@@ -275,9 +322,13 @@ pub fn sign(a: SignArgs) -> Result<()> {
         }
     };
 
+    let backdate = if a.no_backdate { 0 } else { SIGN_BACKDATE };
+    let not_before = now.saturating_sub(backdate).max(ca.not_before());
+    // Validity is half-open, [not_before, not_after), so ending with the CA
+    // is the full lifetime (as for revocations).
     let not_after = match a.duration {
         Some(d) => now.checked_add(d.0).context("--duration is too large")?,
-        None => ca.not_after().saturating_sub(1),
+        None => ca.not_after(),
     };
     ensure!(
         not_after <= ca.not_after(),
@@ -294,27 +345,14 @@ pub fn sign(a: SignArgs) -> Result<()> {
         unsafe_networks,
         groups,
         is_ca: false,
-        not_before: now,
+        not_before,
         not_after,
         public_key,
+        derived_v6: None,
     };
-    let cert = tbs.sign(Some(&ca), &ca_key).map_err(|e| match e {
-        CertError::UnsafeNetworkOutsideSigner(_) if ca.unsafe_networks().is_empty() => {
-            anyhow::Error::new(e).context(format!(
-                "not allowed by CA {:?}, which allows no unsafe networks (a CA made with \
-                 --unsafe-networks 0.0.0.0/0,::/0 allows any)",
-                ca.name()
-            ))
-        }
-        CertError::GroupNotInSigner(_)
-        | CertError::NetworkOutsideSigner(_)
-        | CertError::UnsafeNetworkOutsideSigner(_)
-        | CertError::ExpiresAfterSigner
-        | CertError::ValidBeforeSigner => {
-            anyhow::Error::new(e).context(format!("not allowed by CA {:?}", ca.name()))
-        }
-        e => anyhow::Error::new(e).context("signing the certificate"),
-    })?;
+    let cert = tbs
+        .sign(Some(&ca), &ca_key)
+        .map_err(|e| sign_error(&ca, e))?;
 
     let mut outputs = Vec::new();
     if let (Some(path), Some(private)) = (&out_key, &private_key) {
@@ -347,13 +385,181 @@ pub fn sign(a: SignArgs) -> Result<()> {
     Ok(())
 }
 
-/// Validates `unsafe_networks` against the CA's overlay range.
+/// Explains a signing failure in terms of the CA's limits.
+fn sign_error(ca: &Certificate, e: CertError) -> anyhow::Error {
+    match e {
+        CertError::UnsafeNetworkOutsideSigner(_) if ca.unsafe_networks().is_empty() => {
+            anyhow::Error::new(e).context(format!(
+                "not allowed by CA {:?}, which allows no unsafe networks (a CA made with \
+                 --unsafe-networks 0.0.0.0/0,::/0 allows any)",
+                ca.name()
+            ))
+        }
+        CertError::GroupNotInSigner(_)
+        | CertError::NetworkOutsideSigner(_)
+        | CertError::UnsafeNetworkOutsideSigner(_)
+        | CertError::ExpiresAfterSigner
+        | CertError::ValidBeforeSigner => {
+            anyhow::Error::new(e).context(format!("not allowed by CA {:?}", ca.name()))
+        }
+        CertError::TooLarge(_) => anyhow::Error::new(e)
+            .context("use a shorter name, fewer groups or fewer unsafe networks"),
+        e => anyhow::Error::new(e).context("signing the certificate"),
+    }
+}
+
+pub fn revoke(a: RevokeArgs) -> Result<()> {
+    let now = now();
+    let target = match &a.cert {
+        Some(path) => {
+            let pem = read_input("certificate", path)?;
+            let (t, _) = unmarshal_certificate_from_pem(&pem)
+                .with_context(|| format!("parsing certificate {}", path.display()))?;
+            ensure!(!t.is_ca(), "{} is a CA certificate", path.display());
+            Some((path, t))
+        }
+        None => None,
+    };
+    let (network, target_name, not_before) = match (&target, &a.ip) {
+        // Never before the target, so the revocation outranks it.
+        (Some((_, t)), None) => (
+            t.networks()[0],
+            t.name().to_string(),
+            now.max(t.not_before()),
+        ),
+        (None, Some(ip)) => {
+            let n = parse_networks("ip", std::slice::from_ref(ip))?;
+            let [n] = n[..] else {
+                bail!("--ip must be one network, e.g. 10.1.0.5/16");
+            };
+            (n, n.addr().to_string(), now)
+        }
+        _ => bail!("give one of --cert or --ip"),
+    };
+    let name = a.name.clone().unwrap_or(target_name);
+    check_name(&name)?;
+    check_outputs([("certificate", a.out_crt.as_path())], a.force)?;
+
+    let (ca, ca_key) = load_ca(&a.ca_crt, &a.ca_key, a.passphrase_file.as_deref(), now)?;
+    if let Some((path, t)) = &target
+        && t.issuer() != ca.fingerprint()
+    {
+        ensure!(
+            a.allow_other_issuer,
+            "{} was not signed by CA {:?} ({}), but by {}; revoke it under its own CA, \
+             or use --allow-other-issuer",
+            path.display(),
+            ca.name(),
+            a.ca_crt.display(),
+            t.issuer()
+        );
+        eprintln!(
+            "warning: {} was not signed by CA {:?}, revoking anyway",
+            path.display(),
+            ca.name()
+        );
+    }
+    let not_after = ca.not_after();
+    ensure!(
+        not_before < not_after,
+        "the revocation would start at {}, when CA {:?} has expired",
+        format_unix(not_before as i64),
+        ca.name()
+    );
+    let tbs = TbsCertificate {
+        name,
+        networks: vec![network],
+        is_ca: false,
+        not_before,
+        not_after,
+        ..TbsCertificate::default()
+    };
+    let cert = tbs
+        .sign(Some(&ca), &ca_key)
+        .map_err(|e| sign_error(&ca, e))?;
+    write_outputs(
+        &[Output {
+            what: "certificate",
+            path: &a.out_crt,
+            data: cert.marshal_pem(),
+            mode: files::PUBLIC,
+        }],
+        a.force,
+    )?;
+    println!(
+        "Revoked {network} with CA {:?}, until {}",
+        ca.name(),
+        format_unix(cert.not_after_raw())
+    );
+    println!("  revocation:  {}", a.out_crt.display());
+    println!("  fingerprint: {}", cert.fingerprint());
+    println!(
+        "hint: to give {network} a new certificate within {SIGN_BACKDATE} s, wait at least 1 s \
+         and sign with --no-backdate (revocations outrank host certificates at equal or earlier \
+         notBefore)"
+    );
+    Ok(())
+}
+
+pub fn check(a: CheckArgs) -> Result<ExitCode> {
+    let mut failed = 0;
+    for path in &a.files {
+        let data = read_input("certificate", path)?;
+        let mut rest = data.as_slice();
+        let mut i = 0;
+        while !is_blank(rest) {
+            i += 1;
+            let at = format!("{}#{i}", path.display());
+            let (block, next) = pem_decode(rest);
+            let Some(block) = block else {
+                failed += 1;
+                println!("FAILED: {at}: {}", CertError::InvalidPemBlock);
+                break;
+            };
+            rest = next;
+            if block.kind != CERTIFICATE_BANNER {
+                failed += 1;
+                println!("FAILED: {at}: {}", CertError::InvalidPemCertificateBanner);
+                continue;
+            }
+            match check_der(&block.bytes) {
+                Ok(c) => println!(
+                    "ok: {at} {:?} ({}{} bytes)",
+                    c.name(),
+                    if c.is_keyless() { "revocation, " } else { "" },
+                    c.der_len()
+                ),
+                Err(e) => {
+                    failed += 1;
+                    println!("FAILED: {at}: {e}");
+                }
+            }
+        }
+    }
+    Ok(if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+/// Parses with every current rule (host size limit, one network, times),
+/// and requires the input to be the one canonical encoding.
+fn check_der(der: &[u8]) -> Result<Certificate> {
+    let c = Certificate::unmarshal(der)?;
+    ensure!(c.marshal() == der, "not in canonical DER");
+    Ok(c)
+}
+
+/// Validates `unsafe_networks` against the CA's overlay range: its networks
+/// and its `derivedV6` prefix.
 ///
 /// The overlay range is always excluded from unsafe routes: an unsafe network
 /// inside the overlay is rejected, and one that strictly contains it (other than
 /// `0.0.0.0/0` or `::/0`) emits a warning.
 fn check_unsafe_vs_overlay(ca: &Certificate, unsafe_networks: &[IpNet]) -> Result<()> {
-    let overlay = Overlay::new(ca.networks().iter().copied());
+    let derived = ca.derived_v6_net().map(IpNet::V6);
+    let overlay = Overlay::new(ca.networks().iter().copied().chain(derived));
     let range = || list(overlay.networks().iter().map(ToString::to_string));
     for n in unsafe_networks {
         match overlay.relation(n) {
@@ -395,11 +601,19 @@ fn describe(c: &Certificate, now: u64) -> String {
     let mut s = String::new();
     let mut line = |k: &str, v: &str| s.push_str(&format!("  {k:<16} {v}\n"));
     line("Name:", c.name());
-    line("Type:", if c.is_ca() { "CA" } else { "host" });
+    let kind = match (c.is_ca(), c.is_keyless()) {
+        (true, _) => "CA",
+        (false, false) => "host",
+        (false, true) => "revocation (host without a public key)",
+    };
+    line("Type:", kind);
     line(
         "Networks:",
         &list(c.networks().iter().map(ToString::to_string)),
     );
+    if let Some(n) = c.derived_v6_net() {
+        line("Derived IPv6:", &n.to_string());
+    }
     line(
         "Unsafe networks:",
         &list(c.unsafe_networks().iter().map(ToString::to_string)),
@@ -409,7 +623,14 @@ fn describe(c: &Certificate, now: u64) -> String {
     line("Not after:", &format_unix(c.not_after_raw()));
     line("Status:", status);
     line("Issuer:", if c.is_ca() { "-" } else { c.issuer() });
-    line("Public key:", &hex::encode(c.public_key()));
+    line(
+        "Public key:",
+        &if c.is_keyless() {
+            "-".to_string()
+        } else {
+            hex::encode(c.public_key())
+        },
+    );
     line("Fingerprint:", &c.fingerprint());
     line("Signature:", &hex::encode(c.signature()));
     s
@@ -451,6 +672,14 @@ pub fn verify(a: VerifyArgs) -> Result<ExitCode> {
             "warning: CA {:?} ({}) is expired",
             cc.certificate.name(),
             cc.fingerprint
+        );
+    }
+    for s in &load.skipped {
+        eprintln!(
+            "warning: skipped CA certificate {} of {}: {}",
+            s.index + 1,
+            a.ca.display(),
+            s.error
         );
     }
     if load.pool.cas().is_empty() {

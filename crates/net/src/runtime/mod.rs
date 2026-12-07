@@ -334,6 +334,7 @@ fn tun_config(t: &TunSettings, cfg: &Config) -> TunConfig {
         mtu: t.mtu,
         tx_queue_len: t.tx_queue_len,
         networks: t.networks.clone(),
+        alias: t.alias.map(IpNet::V6),
         routes: kernel_routes(t),
         policy: Policy {
             table: t.route_table,
@@ -373,7 +374,7 @@ fn restart_required(old: &Side<'_>, new: &Side<'_>, own_tun: bool) -> Vec<&'stat
             "tun.use_offloads",
         );
         check(
-            old.tun.networks != new.tun.networks,
+            old.tun.addresses() != new.tun.addresses(),
             "the certificate networks (tun addresses)",
         );
         check(
@@ -1599,8 +1600,8 @@ mod tests {
         let nets = ["10.1.0.5/16".parse().unwrap()];
         let (ca, cb) = (cfg(a), cfg(b));
         let (ta, tb) = (
-            TunSettings::from_config(&ca, &nets, &Overlay::EMPTY).unwrap(),
-            TunSettings::from_config(&cb, &nets, &Overlay::EMPTY).unwrap(),
+            TunSettings::from_config(&ca, &nets, None, &Overlay::EMPTY).unwrap(),
+            TunSettings::from_config(&cb, &nets, None, &Overlay::EMPTY).unwrap(),
         );
         let (la, lb) = (
             ListenSettings::from_config(&ca),

@@ -1,10 +1,10 @@
 //! Certificate signing and key generation helpers for tests and tools.
 
 use ed25519_dalek::Signer as _;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv6Net};
 
 use super::ca_pool::check_constraints;
-use super::{CertError, Certificate, Details, validate};
+use super::{CertError, Certificate, DERIVED_V6_LEN, Details, RawDetails, validate};
 
 /// A certificate to be signed. Times are unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -16,8 +16,22 @@ pub struct TbsCertificate {
     pub is_ca: bool,
     pub not_before: u64,
     pub not_after: u64,
-    /// For a CA the Ed25519 signing key, for a host the X25519 key.
+    /// For a CA the Ed25519 signing key, for a host the X25519 key; empty
+    /// for a revocation.
     pub public_key: Vec<u8>,
+    /// CA only: a /96 whose aliases the CA's IPv4 hosts get.
+    pub derived_v6: Option<Ipv6Net>,
+}
+
+/// The prefix octets of a /96 network without host bits.
+fn derived_prefix(n: Ipv6Net) -> Result<[u8; DERIVED_V6_LEN], CertError> {
+    let o = n.addr().octets();
+    if n.prefix_len() != 96 || o[DERIVED_V6_LEN..] != [0; 4] {
+        return Err(CertError::InvalidProperties(format!(
+            "derivedV6 must be a /96 prefix without host bits: {n}"
+        )));
+    }
+    Ok(o[..DERIVED_V6_LEN].try_into().expect("12 bytes"))
 }
 
 fn time(v: u64) -> Result<i64, CertError> {
@@ -42,6 +56,35 @@ impl TbsCertificate {
         signer: Option<&Certificate>,
         sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, CertError>,
     ) -> Result<Certificate, CertError> {
+        self.sign_inner(signer, sign, true)
+    }
+
+    /// Signs without checking `signer`'s constraints: a certificate a CA
+    /// key could sign but a verifier must reject.
+    #[cfg(test)]
+    pub(crate) fn sign_unconstrained(
+        &self,
+        signer: &Certificate,
+        key: &[u8],
+    ) -> Result<Certificate, CertError> {
+        self.sign_inner(
+            Some(signer),
+            |msg| {
+                let kp: &[u8; 64] = key.try_into().map_err(|_| CertError::InvalidPrivateKey)?;
+                let sk = ed25519_dalek::SigningKey::from_keypair_bytes(kp)
+                    .map_err(|_| CertError::InvalidPrivateKey)?;
+                Ok(sk.sign(msg).to_bytes().to_vec())
+            },
+            false,
+        )
+    }
+
+    fn sign_inner(
+        &self,
+        signer: Option<&Certificate>,
+        sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, CertError>,
+        constrain: bool,
+    ) -> Result<Certificate, CertError> {
         let not_before = time(self.not_before)?;
         let not_after = time(self.not_after)?;
 
@@ -50,14 +93,16 @@ impl TbsCertificate {
                 if self.is_ca {
                     return Err(CertError::SignCaWithSigner);
                 }
-                check_constraints(
-                    signer,
-                    not_before,
-                    not_after,
-                    &self.groups,
-                    &self.networks,
-                    &self.unsafe_networks,
-                )?;
+                if constrain {
+                    check_constraints(
+                        signer,
+                        not_before,
+                        not_after,
+                        &self.groups,
+                        &self.networks,
+                        &self.unsafe_networks,
+                    )?;
+                }
                 signer.fingerprint()
             }
             None => {
@@ -68,20 +113,30 @@ impl TbsCertificate {
             }
         };
 
-        let nets: Vec<_> = self.networks.iter().copied().map(Some).collect();
-        let unsafe_nets: Vec<_> = self.unsafe_networks.iter().copied().map(Some).collect();
-        let (networks, unsafe_networks) =
-            validate(self.is_ca, &self.public_key, &nets, &unsafe_nets)?;
-
-        let details = Details {
+        let raw = RawDetails {
             name: self.name.clone(),
-            networks,
-            unsafe_networks,
+            networks: self.networks.iter().copied().map(Some).collect(),
+            unsafe_networks: self.unsafe_networks.iter().copied().map(Some).collect(),
             groups: self.groups.clone(),
             is_ca: self.is_ca,
             not_before,
             not_after,
             issuer,
+            derived_v6: self.derived_v6.map(derived_prefix).transpose()?,
+            critical: false,
+        };
+        let (networks, unsafe_networks) = validate(&raw, &self.public_key, None, false)?;
+
+        let details = Details {
+            name: raw.name,
+            networks,
+            unsafe_networks,
+            groups: raw.groups,
+            is_ca: raw.is_ca,
+            not_before,
+            not_after,
+            issuer: raw.issuer,
+            derived_v6: raw.derived_v6,
         };
         let raw_details = details.marshal()?;
         let mut c = Certificate {
@@ -95,7 +150,15 @@ impl TbsCertificate {
         if sig.is_empty() {
             return Err(CertError::EmptySignature);
         }
+        if sig.len() != super::SIGNATURE_LEN {
+            return Err(CertError::Signer(format!(
+                "signature is {} bytes, expected {}",
+                sig.len(),
+                super::SIGNATURE_LEN
+            )));
+        }
         c.signature = sig;
+        c.check_size()?;
         Ok(c)
     }
 }

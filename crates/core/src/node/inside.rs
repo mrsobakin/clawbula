@@ -32,6 +32,16 @@ struct Cx<'a> {
     settings: &'a RuntimeSettings,
 }
 
+/// Where an outbound packet goes.
+#[derive(Clone, Copy)]
+struct Dest {
+    /// The destination with a derived IPv6 alias mapped to its IPv4 host,
+    /// which is how the hostmap knows it.
+    addr: IpAddr,
+    /// In our vpn networks.
+    in_vpn: bool,
+}
+
 /// Output of a TUN read: either a single packet or a GSO superpacket to segment.
 #[derive(Clone, Copy)]
 pub(crate) enum Payload<'a> {
@@ -70,14 +80,13 @@ impl Payload<'_> {
 
 impl Node {
     /// Parses an outbound TUN packet and drops local broadcast, self-addressed,
-    /// and multicast traffic. Returns the parsed headers and whether the
-    /// destination belongs to our VPN networks.
+    /// and multicast traffic. Returns the parsed headers and the destination.
     #[inline]
     fn inside_prelude(
         &self,
         settings: &RuntimeSettings,
         packet: &[u8],
-    ) -> Option<(ParsedPacket, bool)> {
+    ) -> Option<(ParsedPacket, Dest)> {
         let fw = match ParsedPacket::parse(packet, false) {
             Ok(p) => p,
             Err(e) => {
@@ -87,17 +96,20 @@ impl Node {
             }
         };
         let pki = self.pki.load();
-        if settings.drop_local_broadcast && pki.state.is_vpn_broadcast_addr(fw.remote_addr) {
+        // Canonical first, so the alias of our broadcast address counts too.
+        let addr = pki.state.canonical(fw.remote_addr);
+        if settings.drop_local_broadcast && pki.state.is_vpn_broadcast_addr(addr) {
             return None;
         }
-        if pki.state.is_vpn_addr(fw.remote_addr) {
+        if pki.state.is_vpn_addr(addr) {
             // Self-addressed traffic is expected to go over loopback; drop if seen here.
             return None;
         }
         if settings.drop_multicast && fw.remote_addr.is_multicast() {
             return None;
         }
-        Some((fw, pki.state.in_vpn_networks(fw.remote_addr)))
+        let in_vpn = pki.state.in_vpn_networks(addr);
+        Some((fw, Dest { addr, in_vpn }))
     }
 
     /// Routes, filters, encrypts, and sends one TUN packet located at `buf[off..off + len]`.
@@ -117,7 +129,7 @@ impl Node {
             return;
         };
         let settings = self.settings.load();
-        let Some((fw, in_vpn)) = self.inside_prelude(&settings, packet) else {
+        let Some((fw, dest)) = self.inside_prelude(&settings, packet) else {
             return;
         };
         let cx = Cx {
@@ -132,7 +144,7 @@ impl Node {
         let ct = bufs.conntrack.as_mut();
         let payload = Payload::Packet(packet);
         let Some(snap) =
-            self.route_and_filter(cache, &mut bufs.reject, ct, &cx, in_vpn, &fw, payload, out)
+            self.route_and_filter(cache, &mut bufs.reject, ct, &cx, dest, &fw, payload, out)
         else {
             return;
         };
@@ -153,7 +165,7 @@ impl Node {
     ) {
         let out: &mut dyn Transmit = out;
         let settings = self.settings.load();
-        let Some((fw, in_vpn)) = self.inside_prelude(&settings, segs.packet()) else {
+        let Some((fw, dest)) = self.inside_prelude(&settings, segs.packet()) else {
             return;
         };
         let cx = Cx {
@@ -168,7 +180,7 @@ impl Node {
         let ct = bufs.conntrack.as_mut();
         let payload = Payload::Segments(segs);
         let Some(snap) =
-            self.route_and_filter(cache, &mut bufs.reject, ct, &cx, in_vpn, &fw, payload, out)
+            self.route_and_filter(cache, &mut bufs.reject, ct, &cx, dest, &fw, payload, out)
         else {
             return;
         };
@@ -188,12 +200,12 @@ impl Node {
         reject: &mut [u8],
         conntrack: Option<&mut ConntrackCache>,
         cx: &Cx<'_>,
-        in_vpn: bool,
+        dest: Dest,
         fw: &ParsedPacket,
         payload: Payload<'_>,
         out: &mut dyn Transmit,
     ) -> Option<Guard<Arc<Snapshot>>> {
-        let snap = match self.route_inside(cache, cx, in_vpn, fw, payload, out) {
+        let snap = match self.route_inside(cache, cx, dest, fw, payload, out) {
             Route::Ready(snap) => snap,
             Route::Pending => return None,
             Route::Unroutable => {
@@ -214,7 +226,7 @@ impl Node {
             Ok(()) => Some(snap),
             Err(reason) => {
                 inc(&self.stats.fw_drops_out);
-                if !in_vpn && reason == DropReason::InvalidRemoteIp {
+                if !dest.in_vpn && reason == DropReason::InvalidRemoteIp {
                     // Reject immediately when an unsafe-route gateway's cert does not
                     // cover the destination, so applications fail fast instead of timing out.
                     self.reject_unroutable(payload.bytes(), reject, out);
@@ -227,19 +239,19 @@ impl Node {
         }
     }
 
-    /// Resolves the tunnel for `fw.remote_addr`, routing through an unsafe-route
+    /// Resolves the tunnel for `dest`, routing through an unsafe-route
     /// gateway (with ECMP when multiple gateways exist) if outside the VPN networks.
     #[inline]
     fn route_inside(
         &self,
         cache: &mut HostCache,
         cx: &Cx<'_>,
-        in_vpn: bool,
+        dest: Dest,
         fw: &ParsedPacket,
         packet: Payload<'_>,
         out: &mut dyn Transmit,
     ) -> Route {
-        let dest = fw.remote_addr;
+        let Dest { addr: dest, in_vpn } = dest;
         if in_vpn {
             return self.get_or_handshake(cache, cx, dest, Some(packet), out);
         }

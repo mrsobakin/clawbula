@@ -15,14 +15,14 @@ use std::fmt;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv6Net};
 use sha2::{Digest, Sha256};
 
 pub use config::{RuleSink, add_rules};
 pub use conntrack::ConntrackCache;
 
 use crate::config::{FirewallAction, FirewallConfig};
-use crate::overlay::{Overlay, Relation};
+use crate::overlay::{Aliases, Overlay, Relation};
 use crate::packet::{
     IP_PROTOCOL_ICMP, IP_PROTOCOL_ICMPV6, IP_PROTOCOL_TCP, IP_PROTOCOL_UDP, ParsedPacket,
 };
@@ -80,8 +80,8 @@ pub struct PeerNetworks(PeerNets);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PeerNets {
-    /// The remote address must equal this one.
-    Single(IpAddr),
+    /// The remote address must equal this one or its derived IPv6 alias.
+    Single(IpAddr, Option<IpAddr>),
     /// Longest prefix match, sorted by descending prefix length.
     Table(Vec<(Prefix, NetworkType)>),
 }
@@ -89,6 +89,7 @@ enum PeerNets {
 impl PeerNetworks {
     /// Unsafe networks inside the overlay range are ignored, and the overlay
     /// range is cut out of the ones containing it (see [`crate::overlay`]).
+    /// A derived IPv6 alias counts as its IPv4 address.
     pub fn new(
         my_vpn_networks: &[IpNet],
         overlay: &Overlay,
@@ -101,11 +102,13 @@ impl PeerNetworks {
             .filter(|n| overlay.relation(n) != Relation::Inside)
             .copied()
             .collect();
+        let aliases = overlay.aliases();
+        let alias = |a: IpAddr| aliases.aliases_of([&a]).next();
         if let [only] = peer_networks
             && unsafe_nets.is_empty()
             && in_mine(only.addr())
         {
-            return PeerNetworks(PeerNets::Single(only.addr()));
+            return PeerNetworks(PeerNets::Single(only.addr(), alias(only.addr())));
         }
 
         let mut t: Vec<(Prefix, NetworkType)> = Vec::new();
@@ -122,14 +125,15 @@ impl PeerNetworks {
         }
         for n in peer_networks {
             let a = n.addr();
-            insert(
-                Prefix::host(a),
-                if in_mine(a) {
-                    NetworkType::Vpn
-                } else {
-                    NetworkType::VpnPeer
-                },
-            );
+            let ty = if in_mine(a) {
+                NetworkType::Vpn
+            } else {
+                NetworkType::VpnPeer
+            };
+            insert(Prefix::host(a), ty);
+            if let Some(v6) = alias(a) {
+                insert(Prefix::host(v6), ty);
+            }
         }
         t.sort_by_key(|e| std::cmp::Reverse(e.0.len()));
         PeerNetworks(PeerNets::Table(t))
@@ -137,21 +141,23 @@ impl PeerNetworks {
 
     pub fn lookup(&self, addr: IpAddr) -> Option<NetworkType> {
         match &self.0 {
-            PeerNets::Single(a) => (*a == addr).then_some(NetworkType::Vpn),
+            PeerNets::Single(a, alias) => {
+                (*a == addr || *alias == Some(addr)).then_some(NetworkType::Vpn)
+            }
             PeerNets::Table(t) => t.iter().find(|(n, _)| n.contains(addr)).map(|e| e.1),
         }
     }
 
     #[cfg(test)]
     pub fn is_single(&self) -> bool {
-        matches!(self.0, PeerNets::Single(_))
+        matches!(self.0, PeerNets::Single(..))
     }
 
     #[inline]
     fn check_remote(&self, addr: IpAddr) -> Result<(), DropReason> {
         match &self.0 {
-            PeerNets::Single(a) if *a == addr => Ok(()),
-            PeerNets::Single(_) => Err(DropReason::InvalidRemoteIp),
+            PeerNets::Single(a, alias) if *a == addr || *alias == Some(addr) => Ok(()),
+            PeerNets::Single(..) => Err(DropReason::InvalidRemoteIp),
             PeerNets::Table(_) => match self.lookup(addr) {
                 None | Some(NetworkType::Overlay) => Err(DropReason::InvalidRemoteIp),
                 Some(NetworkType::VpnPeer) => Err(DropReason::PeerRejected),
@@ -166,6 +172,13 @@ impl PeerNetworks {
 pub fn peer_id(public_key: &[u8]) -> u64 {
     let d = Sha256::digest(public_key);
     u64::from_be_bytes(d[..8].try_into().expect("8 bytes"))
+}
+
+/// A packet's addresses with derived aliases mapped to IPv4, for CIDR rules.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Canon {
+    pub remote: IpAddr,
+    pub local: IpAddr,
 }
 
 /// What [`Firewall::check`] needs to know about the peer, borrowed from the
@@ -213,8 +226,11 @@ pub struct Firewall {
     /// inside our unsafe networks are rejected: an exit never relays into
     /// the overlay.
     routable_networks: Vec<(Prefix, bool)>,
+    /// Our vpn networks and their derived aliases.
     assigned_networks: Vec<IpNet>,
     unsafe_networks: Vec<IpNet>,
+    /// CIDR rules for an IPv4 address also match its derived alias.
+    aliases: Aliases,
 
     /// Every rule as a string; the rule hashes are computed over it.
     rules: String,
@@ -232,12 +248,15 @@ impl fmt::Debug for Firewall {
 
 impl Firewall {
     /// An empty firewall: every packet is dropped until rules are added. The
-    /// overlay range is subtracted from `my_unsafe_networks`.
+    /// overlay range is subtracted from `my_unsafe_networks`. `my_alias` is
+    /// our derived alias as the TUN uses it (`None` with `tun.ipv6 = false`
+    /// or a `tun.mtu` too small for IPv6): only then is it a local address.
     pub fn new(
         tcp_timeout: Duration,
         udp_timeout: Duration,
         default_timeout: Duration,
         my_vpn_networks: &[IpNet],
+        my_alias: Option<Ipv6Net>,
         my_unsafe_networks: &[IpNet],
         overlay: &Overlay,
     ) -> Firewall {
@@ -251,11 +270,13 @@ impl Firewall {
             .map(|n| (Prefix::new(n), false))
             .collect();
         routable_networks.extend(unsafe_nets.iter().map(|n| (Prefix::new(n), true)));
-        routable_networks.extend(
-            my_vpn_networks
-                .iter()
-                .map(|n| (Prefix::host(n.addr()), true)),
-        );
+        let aliases = overlay.aliases();
+        let assigned: Vec<IpNet> = my_vpn_networks
+            .iter()
+            .copied()
+            .chain(my_alias.map(IpNet::V6))
+            .collect();
+        routable_networks.extend(assigned.iter().map(|n| (Prefix::host(n.addr()), true)));
         routable_networks.sort_by_key(|e| std::cmp::Reverse(e.0.len()));
         Firewall {
             conntrack: Conntrack::new(),
@@ -267,8 +288,9 @@ impl Firewall {
             udp_timeout,
             default_timeout,
             routable_networks,
-            assigned_networks: my_vpn_networks.to_vec(),
+            assigned_networks: assigned,
             unsafe_networks: my_unsafe_networks.to_vec(),
+            aliases: aliases.clone(),
             rules: String::new(),
         }
     }
@@ -276,6 +298,7 @@ impl Firewall {
     pub fn from_config(
         cfg: &FirewallConfig,
         my_vpn_networks: &[IpNet],
+        my_alias: Option<Ipv6Net>,
         my_unsafe_networks: &[IpNet],
         overlay: &Overlay,
     ) -> Result<Firewall, FirewallError> {
@@ -285,6 +308,7 @@ impl Firewall {
             ct.udp_timeout,
             ct.default_timeout,
             my_vpn_networks,
+            my_alias,
             my_unsafe_networks,
             overlay,
         );
@@ -387,7 +411,11 @@ impl Firewall {
         } else {
             &self.out_rules
         };
-        if !table.matches(packet, incoming, peer) {
+        let canon = Canon {
+            remote: self.aliases.canonical(packet.remote_addr),
+            local: self.aliases.canonical(packet.local_addr),
+        };
+        if !table.matches(packet, &canon, incoming, peer) {
             return Err(DropReason::NoMatchingRule);
         }
 

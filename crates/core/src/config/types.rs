@@ -379,6 +379,8 @@ pub struct TunConfig {
     pub drop_multicast: bool,
     /// TSO/USO and checksum offload on the device.
     pub use_offloads: bool,
+    /// Assign the derived IPv6 alias (our CA's `derivedV6`) to the device.
+    pub ipv6: bool,
     /// MTU overrides for ranges inside the vpn networks.
     pub routes: Vec<TunRouteConfig>,
     /// Routes to networks outside the overlay through overlay gateways.
@@ -411,6 +413,7 @@ impl Default for TunConfig {
             drop_local_broadcast: false,
             drop_multicast: false,
             use_offloads: false,
+            ipv6: true,
             routes: Vec::new(),
             unsafe_routes: Vec::new(),
             route_table: DEFAULT_ROUTE_TABLE,

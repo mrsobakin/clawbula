@@ -9,7 +9,7 @@ use ipnet::IpNet;
 
 use super::{HEADROOM, Node, TAILROOM, Transmit, Worker};
 use crate::cert::Certificate;
-use crate::cert::test_helpers::{TestCa, new_test_ca, new_test_cert};
+use crate::cert::test_helpers::{TestCa, new_test_ca_derived, try_new_test_cert};
 use crate::config::{self, Config};
 use crate::packet::set_transport_checksum;
 use crate::pki::PkiMaterial;
@@ -67,6 +67,11 @@ pub struct Ca {
 
 impl Ca {
     pub fn new(now: Now) -> Ca {
+        Ca::with_derived(now, None)
+    }
+
+    /// [`Ca::new`] with a `derivedV6` prefix (outside its `fd00::/8`).
+    pub fn with_derived(now: Now, derived_v6: Option<&str>) -> Ca {
         let s = now.unix_secs();
         let networks: Vec<IpNet> = ["10.0.0.0/8", "172.1.1.0/24", "fd00::/8"]
             .iter()
@@ -77,7 +82,14 @@ impl Ca {
             .map(|n| n.parse().unwrap())
             .collect();
         Ca {
-            ca: new_test_ca(s - 3600, s + 365 * 86400, &networks, &unsafe_networks, &[]),
+            ca: new_test_ca_derived(
+                s - 3600,
+                s + 365 * 86400,
+                &networks,
+                &unsafe_networks,
+                &[],
+                derived_v6.map(|p| p.parse().unwrap()),
+            ),
             not_before: s - 60,
             not_after: s + 30 * 86400,
         }
@@ -105,6 +117,7 @@ impl Ca {
             not_before: cert.not_before(),
             not_after,
             public_key: cert.public_key().to_vec(),
+            derived_v6: None,
         };
         let cert = tbs.sign(Some(&self.ca.cert), &self.ca.private_key).unwrap();
         PkiMaterial {
@@ -123,9 +136,32 @@ impl Ca {
         groups: &[&str],
         not_after: u64,
     ) -> (PkiMaterial, Certificate) {
+        self.try_host_valid(name, networks, unsafe_networks, groups, not_after)
+            .expect("signing test cert")
+    }
+
+    /// [`Ca::host`] that returns signing errors (e.g. an oversized cert).
+    pub fn try_host(
+        &self,
+        name: &str,
+        networks: &[&str],
+        unsafe_networks: &[&str],
+        groups: &[&str],
+    ) -> Result<(PkiMaterial, Certificate), crate::cert::CertError> {
+        self.try_host_valid(name, networks, unsafe_networks, groups, self.not_after)
+    }
+
+    fn try_host_valid(
+        &self,
+        name: &str,
+        networks: &[&str],
+        unsafe_networks: &[&str],
+        groups: &[&str],
+        not_after: u64,
+    ) -> Result<(PkiMaterial, Certificate), crate::cert::CertError> {
         let nets: Vec<IpNet> = networks.iter().map(|n| n.parse().unwrap()).collect();
         let unsafe_nets: Vec<IpNet> = unsafe_networks.iter().map(|n| n.parse().unwrap()).collect();
-        let h = new_test_cert(
+        let h = try_new_test_cert(
             &self.ca,
             name,
             self.not_before,
@@ -133,8 +169,8 @@ impl Ca {
             &nets,
             &unsafe_nets,
             groups,
-        );
-        (
+        )?;
+        Ok((
             PkiMaterial {
                 cert_pem: h.cert.marshal_pem(),
                 key_pem: h.private_key_pem,
@@ -142,7 +178,7 @@ impl Ca {
                 psk_files: Vec::new(),
             },
             h.cert,
-        )
+        ))
     }
 }
 

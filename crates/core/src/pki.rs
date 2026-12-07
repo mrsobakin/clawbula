@@ -6,7 +6,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv6Net};
 
 #[cfg(test)]
 use crate::cert::CachedCertificate;
@@ -33,6 +33,8 @@ pub enum PkiError {
     NoNetworks,
     #[error("host certificate is a CA certificate")]
     CertIsCa,
+    #[error("pki.cert does not satisfy its CA in pki.ca: {0}")]
+    CertNotValidUnderCa(CertError),
     #[error("pki.cert contains more than one certificate")]
     DuplicateCertificate,
     #[error("private key is not a pair with public key in certificate: {0}")]
@@ -61,7 +63,15 @@ and set `[psk] key_files = [\"/path/to/net.psk\"]` (or put the key inline in `ps
 /// Non-fatal diagnostic emitted while loading PKI state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PkiWarning {
-    ExpiredCa { name: String, fingerprint: String },
+    ExpiredCa {
+        name: String,
+        fingerprint: String,
+    },
+    /// A CA bundle entry this version cannot use, by position.
+    SkippedCa {
+        index: usize,
+        error: CertError,
+    },
 }
 
 impl fmt::Display for PkiWarning {
@@ -72,6 +82,9 @@ impl fmt::Display for PkiWarning {
                     f,
                     "expired certificate present in CA pool: {name} ({fingerprint})"
                 )
+            }
+            PkiWarning::SkippedCa { index, error } => {
+                write!(f, "skipped CA certificate {} of pki.ca: {error}", index + 1)
             }
         }
     }
@@ -263,6 +276,9 @@ pub struct PkiState {
     cert_state: Arc<CertState>,
     ca_pool: Arc<CaPool>,
     overlay: Overlay,
+    /// Our derived IPv6 alias network, if a CA's `derivedV6` covers our IPv4
+    /// address.
+    vpn_alias: Option<Ipv6Net>,
     disconnect_invalid: bool,
 }
 
@@ -273,9 +289,12 @@ pub struct PkiLoad {
 }
 
 /// Decodes the next certificate and checks that it can serve as our host
-/// certificate: not expired, has networks, not a CA.
+/// certificate: has a key, not expired, has networks, not a CA.
 fn load_certificate(b: &[u8], now: u64) -> Result<(Certificate, &[u8]), PkiError> {
     let (c, rest) = crate::cert::unmarshal_certificate_from_pem(b).map_err(PkiError::Cert)?;
+    if c.is_keyless() {
+        return Err(PkiError::Cert(CertError::EmptyPublicKey));
+    }
     if c.expired(now) {
         return Err(PkiError::CertExpired);
     }
@@ -319,7 +338,14 @@ fn ca_pool_from_config(
     now: u64,
 ) -> Result<(CaPool, Vec<PkiWarning>), PkiError> {
     let load = CaPool::from_pem(ca_pem, now).map_err(PkiError::Ca)?;
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<PkiWarning> = load
+        .skipped
+        .iter()
+        .map(|s| PkiWarning::SkippedCa {
+            index: s.index,
+            error: s.error.clone(),
+        })
+        .collect();
     if !load.expired.is_empty() {
         for cc in &load.expired {
             warnings.push(PkiWarning::ExpiredCa {
@@ -343,6 +369,30 @@ fn ca_pool_from_config(
     Ok((pool, warnings))
 }
 
+/// If our certificate's issuer is in the pool, checks its signature and
+/// constraints there, as peers will: otherwise a host could start with, say,
+/// an IPv6 unsafe network its CA cannot grant. An issuer outside the pool is
+/// left alone (peers will refuse us, which surfaces as handshake errors).
+fn check_own_cert(pool: &CaPool, cert: &Certificate) -> Result<(), PkiError> {
+    let Ok(issuer) = pool.issuer_of(cert) else {
+        return Ok(());
+    };
+    let issuer = &issuer.certificate;
+    if !cert.check_signature(issuer.public_key()) {
+        return Err(PkiError::CertNotValidUnderCa(CertError::SignatureMismatch));
+    }
+    crate::cert::check_ca_constraints(issuer, cert).map_err(PkiError::CertNotValidUnderCa)
+}
+
+/// The alias of an IPv4 host certificate. Like every peer's, it comes from
+/// the pool rather than the issuer, so all edges agree on it.
+fn vpn_alias(overlay: &Overlay, cert: &Certificate) -> Option<Ipv6Net> {
+    match cert.networks() {
+        [n] => overlay.aliases().alias_net(n),
+        _ => None,
+    }
+}
+
 impl PkiState {
     /// Initial load: `config` supplies `pki.blocklist` and
     /// `pki.disconnect_invalid`, `material` the certificate, key and CA bytes.
@@ -354,14 +404,20 @@ impl PkiState {
         let cert_state = cert_state_from_material(material, now_unix_secs)?;
         tracing::trace!(cert = %cert_state.cert, "host certificate");
         let (pool, warnings) = ca_pool_from_config(config, &material.ca_pem, now_unix_secs)?;
+        check_own_cert(&pool, &cert_state.cert)?;
         tracing::debug!(fingerprints = %crate::logging::List(&pool.fingerprints()), "trusted CAs");
         let overlay = pool.overlay();
         tracing::debug!(networks = %crate::logging::List(overlay.networks()), "overlay range");
+        let vpn_alias = vpn_alias(&overlay, &cert_state.cert);
+        if let Some(a) = vpn_alias {
+            tracing::debug!(alias = %a, "derived IPv6 alias");
+        }
         Ok(PkiLoad {
             state: Arc::new(PkiState {
                 cert_state: Arc::new(cert_state),
                 ca_pool: Arc::new(pool),
                 overlay,
+                vpn_alias,
                 disconnect_invalid: config.disconnect_invalid,
             }),
             warnings,
@@ -410,6 +466,17 @@ impl PkiState {
         &self.cert_state.vpn_addrs
     }
 
+    /// Our derived IPv6 alias network (host bits kept), if any.
+    pub fn vpn_alias(&self) -> Option<Ipv6Net> {
+        self.vpn_alias
+    }
+
+    /// Maps a derived IPv6 alias to its IPv4 address.
+    #[inline]
+    pub fn canonical(&self, addr: IpAddr) -> IpAddr {
+        self.overlay.aliases().canonical(addr)
+    }
+
     #[cfg(test)]
     pub fn vpn_broadcast_addrs(&self) -> &[Ipv4Addr] {
         &self.cert_state.vpn_broadcast_addrs
@@ -424,6 +491,12 @@ impl PkiState {
             .vpn_networks
             .iter()
             .any(|n| n.contains(&addr))
+    }
+
+    /// Whether `addr`, or the IPv4 address it is a derived alias of, lies
+    /// in our networks: an address that routes into the TUN.
+    pub fn in_vpn_networks_canonical(&self, addr: IpAddr) -> bool {
+        self.in_vpn_networks(self.canonical(addr.to_canonical()))
     }
 
     pub fn is_vpn_broadcast_addr(&self, addr: IpAddr) -> bool {
@@ -443,7 +516,7 @@ impl PkiState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cert::test_helpers::{TestCa, new_test_ca, new_test_cert};
+    use crate::cert::test_helpers::{TestCa, new_test_ca, new_test_ca_derived, new_test_cert};
     use crate::cert::{marshal_private_key_to_pem, x25519_keypair};
 
     fn now() -> u64 {
@@ -474,7 +547,24 @@ mod tests {
 
     fn setup(nets: &[&str]) -> Setup {
         let n = now();
-        let ca = new_test_ca(n - 60, n + 3600, &[], &[], &[]);
+        setup_with(new_test_ca(n - 60, n + 3600, &[], &[], &[]), nets)
+    }
+
+    /// A CA for 10.0.0.0/8 and fd00::/8 with derivedV6 fc00:1::/96.
+    fn derived_ca() -> TestCa {
+        let n = now();
+        new_test_ca_derived(
+            n - 60,
+            n + 3600,
+            &[],
+            &[],
+            &[],
+            Some("fc00:1::/96".parse().unwrap()),
+        )
+    }
+
+    fn setup_with(ca: TestCa, nets: &[&str]) -> Setup {
+        let n = now();
         let nets: Vec<IpNet> = nets.iter().map(|s| net(s)).collect();
         let h = new_test_cert(&ca, "host", n - 30, n + 1800, &nets, &[], &["g"]);
         let material = PkiMaterial {
@@ -514,7 +604,7 @@ mod tests {
 
     #[test]
     fn initial_load() {
-        let s = setup(&["10.1.2.3/16", "fd00::5/64"]);
+        let s = setup_with(derived_ca(), &["10.1.2.3/16"]);
         let ld = load(
             &cfg("[pki]\ndisconnect_invalid = false\n"),
             &s.material,
@@ -524,14 +614,23 @@ mod tests {
         let st = ld.state;
         assert!(ld.warnings.is_empty());
         assert!(!st.disconnect_invalid());
-        assert_eq!(st.vpn_networks(), &[net("10.1.2.3/16"), net("fd00::5/64")]);
-        assert_eq!(
-            st.vpn_addrs(),
-            &[
-                "10.1.2.3".parse::<IpAddr>().unwrap(),
-                "fd00::5".parse().unwrap()
-            ]
-        );
+        assert_eq!(st.vpn_networks(), &[net("10.1.2.3/16")]);
+        assert_eq!(st.vpn_addrs(), &["10.1.2.3".parse::<IpAddr>().unwrap()]);
+        // The derived alias, which maps back to our address, and is in the
+        // overlay so no unsafe route takes it.
+        assert_eq!(st.vpn_alias(), Some("fc00:1::a01:203/112".parse().unwrap()));
+        let alias: IpAddr = "fc00:1::a01:203".parse().unwrap();
+        assert_eq!(st.canonical(alias), "10.1.2.3".parse::<IpAddr>().unwrap());
+        assert!(st.overlay().contains(alias));
+        assert!(st.overlay().contains("fc00:1::102:304".parse().unwrap()));
+        // Outside the CA's IPv4 networks, or the prefix: no alias.
+        for a in ["fc00:1::b01:203", "fc00:2::a01:203", "fd00::a01:203"] {
+            let a: IpAddr = a.parse().unwrap();
+            assert_eq!(st.canonical(a), a);
+        }
+        // Without derivedV6 there is none.
+        let plain = load(&cfg(""), &setup(&["10.1.2.3/16"]).material, now()).unwrap();
+        assert_eq!(plain.state.vpn_alias(), None);
         assert_eq!(
             st.vpn_broadcast_addrs(),
             &["10.1.255.255".parse::<Ipv4Addr>().unwrap()]
@@ -595,6 +694,135 @@ mod tests {
         let mut m = s.material.clone();
         m.ca_pem = b"garbage".to_vec();
         assert_eq!(e(&m, &c), PkiError::Ca(CertError::InvalidPemBlock));
+        m.ca_pem = Vec::new();
+        assert_eq!(e(&m, &c), PkiError::Ca(CertError::NoCa));
+
+        // Our own certificate must not be a revocation.
+        let n = now();
+        let tbs = crate::cert::TbsCertificate {
+            name: "host".into(),
+            networks: vec![net("10.1.2.3/16")],
+            not_before: n - 30,
+            not_after: n + 1800,
+            ..Default::default()
+        };
+        let revoked = tbs.sign(Some(&s.ca.cert), &s.ca.private_key).unwrap();
+        let mut m = s.material.clone();
+        m.cert_pem = revoked.marshal_pem();
+        assert_eq!(e(&m, &c), PkiError::Cert(CertError::EmptyPublicKey));
+    }
+
+    /// Our certificate must satisfy its CA in the pool as peers check it:
+    /// an IPv4 host with an IPv6 unsafe network needs a `derivedV6` CA.
+    #[test]
+    fn own_cert_checked_against_issuer() {
+        let n = now();
+        let all = [net("0.0.0.0/0"), net("::/0")];
+        let plain = new_test_ca(n - 60, n + 3600, &[net("10.0.0.0/8")], &all, &[]);
+        let derived = new_test_ca_derived(
+            n - 60,
+            n + 3600,
+            &[net("10.0.0.0/8")],
+            &all,
+            &[],
+            Some("fc00:1::/96".parse().unwrap()),
+        );
+        let (public_key, private_key) = x25519_keypair();
+        let tbs = crate::cert::TbsCertificate {
+            name: "host".into(),
+            networks: vec![net("10.1.2.3/16")],
+            unsafe_networks: vec![net("::/0")],
+            not_before: n - 30,
+            not_after: n + 1800,
+            public_key,
+            ..Default::default()
+        };
+        let material = |ca: &TestCa, cert: &Certificate| PkiMaterial {
+            cert_pem: cert.marshal_pem(),
+            key_pem: marshal_private_key_to_pem(&private_key),
+            ca_pem: ca.cert.marshal_pem(),
+            psk_files: Vec::new(),
+        };
+        // Witness: the same host is fine under the derivedV6 CA.
+        let ok = tbs.sign(Some(&derived.cert), &derived.private_key).unwrap();
+        load(&cfg(""), &material(&derived, &ok), n).unwrap();
+        // Under the plain CA it only exists by skipping the constraints.
+        assert!(tbs.sign(Some(&plain.cert), &plain.private_key).is_err());
+        let bad = tbs
+            .sign_unconstrained(&plain.cert, &plain.private_key)
+            .unwrap();
+        assert!(matches!(
+            load(&cfg(""), &material(&plain, &bad), n).unwrap_err(),
+            PkiError::CertNotValidUnderCa(CertError::InvalidProperties(_))
+        ));
+        // A forged signature is caught too.
+        let forged = tbs
+            .sign_unconstrained(&derived.cert, &plain.private_key)
+            .unwrap();
+        assert_eq!(
+            load(&cfg(""), &material(&derived, &forged), n).unwrap_err(),
+            PkiError::CertNotValidUnderCa(CertError::SignatureMismatch)
+        );
+    }
+
+    #[test]
+    fn skipped_cas_warn() {
+        let s = setup(&["10.1.2.3/16"]);
+        // A CA with an unknown critical restriction: re-sign its details
+        // with a trailing [8].
+        let ca = &s.ca;
+        let mut raw = ca.cert.raw_details().to_vec();
+        // Short form lengths: append `a8 00` and grow the details length.
+        assert!(raw[1] < 0x7e);
+        raw[1] += 2;
+        raw.extend([0xa8, 0x00]);
+        let mut signed = raw.clone();
+        signed.extend(&ca.public_key);
+        let sk = ed25519_dalek::SigningKey::from_keypair_bytes(
+            ca.private_key.as_slice().try_into().unwrap(),
+        )
+        .unwrap();
+        let sig = ed25519_dalek::Signer::sign(&sk, &signed).to_bytes();
+        let mut der = Vec::new();
+        let body: Vec<u8> = [
+            raw.clone(),
+            vec![0x81, 32],
+            ca.public_key.clone(),
+            vec![0x82, 64],
+            sig.to_vec(),
+        ]
+        .concat();
+        assert!((128..256).contains(&body.len()));
+        der.push(0x30);
+        der.push(0x81);
+        der.push(body.len() as u8);
+        der.extend(body);
+        assert_eq!(
+            Certificate::unmarshal(&der).unwrap_err(),
+            CertError::UnknownCritical
+        );
+        let mut m = s.material.clone();
+        m.ca_pem = crate::cert::pem_encode(crate::cert::CERTIFICATE_BANNER, &der);
+        m.ca_pem.extend(&s.material.ca_pem);
+        let ld = load(&cfg(""), &m, now()).unwrap();
+        assert_eq!(
+            ld.warnings,
+            vec![PkiWarning::SkippedCa {
+                index: 0,
+                error: CertError::UnknownCritical
+            }]
+        );
+        assert_eq!(
+            ld.warnings[0].to_string(),
+            "skipped CA certificate 1 of pki.ca: certificate has restrictions this version does not know; upgrade clawbula"
+        );
+        assert_eq!(ld.state.ca_pool().cas().len(), 1);
+        // Only skipped CAs: none usable.
+        m.ca_pem = crate::cert::pem_encode(crate::cert::CERTIFICATE_BANNER, &der);
+        assert_eq!(
+            load(&cfg(""), &m, now()).unwrap_err(),
+            PkiError::Ca(CertError::NoCa)
+        );
     }
 
     #[test]
@@ -634,18 +862,17 @@ mod tests {
             psk_files: Vec::new(),
         };
         let st = load(&cfg(""), &m, now()).unwrap().state;
-        assert_eq!(
-            st.vpn_networks(),
-            &[net("10.1.0.5/16"), net("fd00::1:5/64")]
-        );
-        // The overlay range is the union of both CAs' networks.
+        assert_eq!(st.vpn_networks(), &[net("10.1.0.5/16")]);
+        assert_eq!(st.vpn_alias(), Some("fd42:25::a01:5/112".parse().unwrap()));
+        // The overlay range is the union of both CAs' networks and derivedV6.
         assert_eq!(
             st.overlay().networks(),
             &[
                 net("10.0.0.0/8"),
                 net("100.64.0.0/10"),
                 net("fd00::/16"),
-                net("fd12:3456::/32")
+                net("fd12:3456::/32"),
+                net("fd42:25::/96")
             ]
         );
         let peer = Certificate::unmarshal(

@@ -1090,6 +1090,87 @@ fn drop_local_broadcast_and_multicast() {
     assert!(sim.queue.is_empty());
 }
 
+/// [`pair_with`] under a CA with `derivedV6` `fc00:a::/96`: a is
+/// `fc00:a::a00:1`, b `fc00:a::a00:2`.
+fn derived_pair_with(extra_a: &str, extra_b: &str) -> Pair {
+    let mut sim = Sim::new();
+    let ca = Ca::with_derived(sim.now, Some("fc00:a::/96"));
+    let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &["g-a"]);
+    let (mb, _) = ca.host("b", &["10.0.0.2/24"], &[], &["g-b"]);
+    let addr_a = sim.alloc_addr();
+    let addr_b = sim.alloc_addr();
+    let ya = node_cfg(&[(ip("10.0.0.2"), addr_b)], &[], extra_a);
+    let yb = node_cfg(&[(ip("10.0.0.1"), addr_a)], &[], extra_b);
+    let a = sim.add_node_at("a", &ya, ma, addr_a);
+    let b = sim.add_node_at("b", &yb, mb, addr_b);
+    Pair { sim, a, b }
+}
+
+#[test]
+fn drop_local_broadcast_covers_the_alias() {
+    let bcast6 = super::sim::udp6_packet(ip("fc00:a::a00:1"), ip("fc00:a::a00:ff"), 1, 2, b"x");
+    // Witness: without the setting, it is just another overlay address.
+    let Pair { mut sim, a, .. } = derived_pair_with("", "");
+    sim.send_tun(a, &bcast6);
+    assert!(
+        !sim.node(a).pending_handshakes().is_empty(),
+        "the alias broadcast is routed when not dropped"
+    );
+    let extra = "[tun]\ndrop_local_broadcast = true\n";
+    let Pair { mut sim, a, .. } = derived_pair_with(extra, "");
+    sim.send_tun(a, &bcast6);
+    assert!(
+        sim.node(a).pending_handshakes().is_empty(),
+        "the alias of our broadcast address is dropped"
+    );
+    assert!(sim.queue.is_empty());
+}
+
+/// A config naming a peer by its derived alias reaches the peer by its
+/// certificate's IPv4 address.
+#[test]
+fn static_host_map_alias_is_canonical() {
+    let mut sim = Sim::new();
+    let ca = Ca::with_derived(sim.now, Some("fc00:a::/96"));
+    let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+    let (mb, _) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+    let addr_a = sim.alloc_addr();
+    let addr_b = sim.alloc_addr();
+    let ya = node_cfg(&[(ip("fc00:a::a00:2"), addr_b)], &[], "");
+    let yb = node_cfg(&[], &[], "");
+    let a = sim.add_node_at("a", &ya, ma, addr_a);
+    let b = sim.add_node_at("b", &yb, mb, addr_b);
+    assert!(
+        sim.node(a)
+            .control
+            .lock()
+            .lighthouse
+            .is_static_host(ip("10.0.0.2"))
+    );
+    assert!(sim.ping_pong(a, b, 1, 2));
+}
+
+/// Underlay datagrams from an overlay address are dropped before any
+/// lookup, including from the derived alias of one.
+#[test]
+fn underlay_from_an_alias_is_dropped() {
+    let Pair { mut sim, b, .. } = derived_pair_with("", "");
+    let invalid = |sim: &Sim| sim.node(b).stats.rx_invalid.load(Ordering::Relaxed);
+    let send = |sim: &mut Sim, src: &str| {
+        let before = invalid(sim);
+        let now = sim.now;
+        let n = &mut sim.nodes[b];
+        n.worker
+            .handle_udp(now, src.parse().unwrap(), &mut [0x55u8; 100], &mut n.out);
+        invalid(sim) - before
+    };
+    // Witness: an ordinary underlay address is not an overlay one.
+    assert_eq!(send(&mut sim, "[2001:db8::5]:31000"), 0);
+    assert_eq!(send(&mut sim, "10.0.0.5:31000"), 1);
+    assert_eq!(send(&mut sim, "[fc00:a::a00:5]:31000"), 1);
+    assert_eq!(send(&mut sim, "[::ffff:10.0.0.5]:31000"), 1);
+}
+
 mod session_helpers {
     use super::*;
     use crate::cert::CachedCertificate;
@@ -2118,44 +2199,81 @@ fn old_cert_reply_cannot_pin_key_rotation() {
 
 #[test]
 fn large_cert_responder_handshakes_via_retry_escalation() {
-    let mut sim = Sim::new();
-    let ca = Ca::new(sim.now);
-    let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
-    // Build a responder certificate whose handshake encoding exceeds MSG1_TARGET_MAX - MSG2_BASE
-    // (1040 B) so try 1 (400..=1100) can NEVER fit its msg2 or cert_reply, yet remains legal.
-    let groups: Vec<String> = (0..40)
-        .map(|i| format!("group-name-{i:02}-padding"))
-        .collect();
-    let group_refs: Vec<&str> = groups.iter().map(String::as_str).collect();
-    let (mb, cb) = ca.host("b", &["10.0.0.2/24"], &[], &group_refs);
-    let hs_len = cb.marshal_for_handshakes().len();
+    // A cold initiator asks for the cert first; a maximum-size cert reply does not fit
+    // some first-try request lengths. Every seed must connect, and some must retry.
+    let mut req_counts = Vec::new();
+    for seed in 0..16 {
+        crate::random::seed(Some(seed));
+        let mut sim = Sim::new();
+        let ca = Ca::new(sim.now);
+        let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+        let (mb, cb) = max_size_host(&ca);
+        let hs_len = cb.marshal_for_handshakes().len();
+        assert!(
+            crate::wire::MSG2_BASE + hs_len > crate::wire::MSG1_MIN,
+            "hs_len = {hs_len}"
+        );
+        assert!(
+            crate::handshake::cert_request::REPLY_OVERHEAD + cb.der_len() > crate::wire::MSG1_MIN
+        );
+        let (addr_a, addr_b) = (sim.alloc_addr(), sim.alloc_addr());
+        let ya = node_cfg(&[(ip("10.0.0.2"), addr_b)], &[], "");
+        let yb = node_cfg(&[(ip("10.0.0.1"), addr_a)], &[], "");
+        let a = sim.add_node_at("a", &ya, ma, addr_a);
+        let b = sim.add_node_at("b", &yb, mb, addr_b);
+        let reqs = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let m = reqs.clone();
+        sim.drop_fn = Some(Box::new(move |d| {
+            if crate::wiretap::kind(&d.data) == Some(crate::wiretap::Sent::CertRequest) {
+                m.set(m.get() + 1);
+            }
+            false
+        }));
+        sim.send_tun(a, &udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"big"));
+        sim.advance(Duration::from_secs(5), ms(100));
+        assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 3, 4), "seed {seed}");
+        req_counts.push(reqs.get());
+    }
+    crate::random::seed(None);
+    assert!(req_counts.contains(&1), "{req_counts:?}");
+    assert!(req_counts.iter().any(|&n| n > 1), "{req_counts:?}");
+    // The escalated second try always fits the reply.
+    assert!(req_counts.iter().all(|&n| n <= 2), "{req_counts:?}");
+}
+
+/// A host cert padded with groups to within a few bytes of `MAX_CERT_DER`.
+fn max_size_host(ca: &Ca) -> (crate::pki::PkiMaterial, crate::cert::Certificate) {
+    let mut best = None;
+    for n in 1..64 {
+        let groups: Vec<String> = (0..n)
+            .map(|i| format!("group-name-{i:02}-padding"))
+            .collect();
+        let refs: Vec<&str> = groups.iter().map(String::as_str).collect();
+        let Ok(h) = ca.try_host("b", &["10.0.0.2/24"], &[], &refs) else {
+            break;
+        };
+        best = Some(h);
+    }
+    let (m, c) = best.expect("some size fits");
     assert!(
-        hs_len > crate::obfs::MSG1_TARGET_MAX - crate::wire::MSG2_BASE
-            && hs_len <= crate::wire::MAX_HANDSHAKE_CERT,
-        "hs_len = {hs_len}"
+        c.der_len() > crate::cert::MAX_CERT_DER - 32,
+        "{}",
+        c.der_len()
     );
-    let (addr_a, addr_b) = (sim.alloc_addr(), sim.alloc_addr());
-    let ya = node_cfg(&[(ip("10.0.0.2"), addr_b)], &[], "");
-    let yb = node_cfg(&[(ip("10.0.0.1"), addr_a)], &[], "");
-    let a = sim.add_node_at("a", &ya, ma, addr_a);
-    let b = sim.add_node_at("b", &yb, mb, addr_b);
-    sim.send_tun(a, &udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"big"));
-    sim.advance(Duration::from_secs(5), ms(100));
-    assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 3, 4));
+    (m, c)
 }
 
 #[test]
-fn dual_stack_lighthouse_records_reflexive_and_holds_relay() {
+fn lighthouse_records_reflexive_and_holds_relay() {
     let mut sim = Sim::new();
     let ca = Ca::new(sim.now);
-    let (ml, _) = ca.host("lh", &["10.0.0.100/24", "fd00::100/64"], &[], &[]);
+    let (ml, _) = ca.host("lh", &["10.0.0.100/24"], &[], &[]);
     let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
     let (mb, _) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
     let addr_l = sim.alloc_addr();
-    let lh_v6 = ip("fd00::100");
+    let lh = ip("10.0.0.100");
     let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
-    // Clients configure the lighthouse by its secondary (IPv6) address.
-    let yn = node_cfg(&[(lh_v6, addr_l)], &[lh_v6], "");
+    let yn = node_cfg(&[(lh, addr_l)], &[lh], "");
     let l = sim.add_node_at("lh", &yl, ml, addr_l);
     let a = sim.add_node("a", &yn, ma);
     let b = sim.add_node("b", &yn, mb);
@@ -2171,15 +2289,15 @@ fn dual_stack_lighthouse_records_reflexive_and_holds_relay() {
     );
 
     // Establish A <-> B through the relay, then verify a RelayControl unreachable
-    // notice from L holds back `lh_v6` (not ignored due to v4/v6 mismatch).
+    // notice from L holds back `lh`.
     assert!(sim.ping_pong(a, b, 1, 2));
     let hi_b = sim.node(a).hostmap.by_vpn_addr(ip("10.0.0.2")).unwrap();
-    let hi_l = sim.node(a).hostmap.by_vpn_addr(lh_v6).unwrap();
-    assert_eq!(hi_b.relay_state.relay_addrs(), vec![lh_v6]);
+    let hi_l = sim.node(a).hostmap.by_vpn_addr(lh).unwrap();
+    assert_eq!(hi_b.relay_state.relay_addrs(), vec![lh]);
     let notice = crate::codec::encode_relay_control(ip("10.0.0.2"));
     let held = sim.with_node(a, |n, now, out| {
         n.with_control(|c| n.handle_control_msg(c, now, &hi_l, &notice, out));
-        hi_b.relay_state.load().held_until(lh_v6).is_some()
+        hi_b.relay_state.load().held_until(lh).is_some()
     });
     assert!(held, "relay held back after unreachable notice");
 }

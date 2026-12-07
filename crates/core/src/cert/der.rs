@@ -1,6 +1,7 @@
 //! Minimal strict DER reader and writer for the certificate format. The
-//! reader accepts only minimal encodings, at most 4 length octets, and
-//! low-tag-number form.
+//! reader accepts only minimal encodings and at most 4 length octets. Typed
+//! reads take low-tag-number form only; [`Reader::read_tlv`] also decodes
+//! (minimal) high-tag-number form so unknown trailing fields can be walked.
 
 /// A failed read leaves the cursor where it was.
 #[derive(Clone, Copy, Debug)]
@@ -12,6 +13,37 @@ pub(crate) const TAG_OCTET_STRING: u8 = 0x04;
 pub(crate) const TAG_UTF8_STRING: u8 = 0x0c;
 pub(crate) const TAG_SEQUENCE: u8 = 0x30;
 
+/// A decoded identifier: the class and constructed bits of the first octet,
+/// and the tag number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tag {
+    pub class_form: u8,
+    pub number: u32,
+}
+
+/// Decodes identifier octets; returns the tag and its encoded length.
+/// High-tag-number form must be minimal: no leading zero group, a number of
+/// at least 31, at most 4 groups.
+fn parse_tag(s: &[u8]) -> Option<(Tag, usize)> {
+    let first = *s.first()?;
+    let class_form = first & 0xe0;
+    if first & 0x1f != 0x1f {
+        let number = u32::from(first & 0x1f);
+        return Some((Tag { class_form, number }, 1));
+    }
+    let mut number: u32 = 0;
+    for (i, &b) in s[1..].iter().enumerate().take(4) {
+        if i == 0 && b == 0x80 {
+            return None;
+        }
+        number = (number << 7) | u32::from(b & 0x7f);
+        if b & 0x80 == 0 {
+            return (number >= 31).then_some((Tag { class_form, number }, i + 2));
+        }
+    }
+    None
+}
+
 impl<'a> Reader<'a> {
     pub(crate) fn new(buf: &'a [u8]) -> Self {
         Reader { buf }
@@ -21,25 +53,22 @@ impl<'a> Reader<'a> {
         self.buf.is_empty()
     }
 
-    /// Reads one element: returns (tag, whole element, header length).
-    fn read_any(&mut self) -> Option<(u8, &'a [u8], usize)> {
+    /// Reads one element in either tag form: returns (tag, whole element,
+    /// header length). On failure the cursor does not move.
+    pub(crate) fn read_tlv(&mut self) -> Option<(Tag, &'a [u8], usize)> {
         let s = self.buf;
-        if s.len() < 2 {
-            return None;
-        }
-        let (tag, len_byte) = (s[0], s[1]);
-        if tag & 0x1f == 0x1f {
-            return None;
-        }
+        let (tag, tag_len) = parse_tag(s)?;
+        let len_byte = *s.get(tag_len)?;
         let (length, header_len) = if len_byte & 0x80 == 0 {
-            (len_byte as usize + 2, 2usize)
+            (len_byte as usize + tag_len + 1, tag_len + 1)
         } else {
             let len_len = (len_byte & 0x7f) as usize;
-            if len_len == 0 || len_len > 4 || s.len() < 2 + len_len {
+            let start = tag_len + 1;
+            if len_len == 0 || len_len > 4 || s.len() < start + len_len {
                 return None;
             }
             let mut len32: u32 = 0;
-            for &b in &s[2..2 + len_len] {
+            for &b in &s[start..start + len_len] {
                 len32 = (len32 << 8) | b as u32;
             }
             if len32 < 128 {
@@ -48,7 +77,7 @@ impl<'a> Reader<'a> {
             if len32 >> ((len_len - 1) * 8) == 0 {
                 return None;
             }
-            let header_len = 2 + len_len;
+            let header_len = start + len_len;
             (header_len.checked_add(len32 as usize)?, header_len)
         };
         if s.len() < length {
@@ -56,6 +85,19 @@ impl<'a> Reader<'a> {
         }
         self.buf = &s[length..];
         Some((tag, &s[..length], header_len))
+    }
+
+    /// Reads one low-tag-number element: returns (tag, whole element, header
+    /// length).
+    fn read_any(&mut self) -> Option<(u8, &'a [u8], usize)> {
+        let save = *self;
+        match self.read_tlv() {
+            Some((_, el, hl)) if el[0] & 0x1f != 0x1f => Some((el[0], el, hl)),
+            _ => {
+                *self = save;
+                None
+            }
+        }
     }
 
     /// Reads an element with `tag` and returns its contents.
@@ -126,6 +168,16 @@ fn signed(b: &[u8]) -> Option<i64> {
         return Some(0);
     }
     Some((out << shift) >> shift)
+}
+
+/// Length of an element with `content_len` content octets and a one octet tag.
+pub(crate) fn element_len(content_len: usize) -> usize {
+    let len_octets = if content_len < 0x80 {
+        0
+    } else {
+        (usize::BITS - content_len.leading_zeros()).div_ceil(8) as usize
+    };
+    2 + len_octets + content_len
 }
 
 /// DER builder, the counterpart of [`Reader`].
@@ -238,6 +290,41 @@ mod tests {
         assert_eq!(Reader::new(&[0x1f, 0x00]).read(0x1f), None);
         // truncated
         assert_eq!(Reader::new(&[0x04, 0x02, 0x00]).read(0x04), None);
+    }
+
+    #[test]
+    fn high_tag_numbers() {
+        // [31] and [200] in high-tag-number form.
+        let mut r = Reader::new(&[0x9f, 0x1f, 0x01, 0xaa, 0xbf, 0x81, 0x48, 0x00]);
+        let (t, el, hl) = r.read_tlv().unwrap();
+        assert_eq!((t.class_form, t.number, el.len(), hl), (0x80, 31, 4, 3));
+        let (t, _, hl) = r.read_tlv().unwrap();
+        assert_eq!((t.class_form, t.number, hl), (0xa0, 200, 4));
+        assert!(r.is_empty());
+        // Typed reads refuse high-tag-number form.
+        assert_eq!(Reader::new(&[0x9f, 0x1f, 0x00]).read_any(), None);
+        // Numbers below 31, a leading zero group, more than 4 groups, truncated.
+        for bad in [
+            &[0x9f, 0x08, 0x00][..],
+            &[0x9f, 0x80, 0x08, 0x00],
+            &[0x9f, 0x80, 0x1f, 0x00],
+            &[0x9f, 0x81, 0x81, 0x81, 0x81, 0x01, 0x00],
+            &[0x9f, 0x81],
+            &[0x9f, 0x1f],
+        ] {
+            let mut r = Reader::new(bad);
+            assert_eq!(r.read_tlv(), None, "{bad:02x?}");
+            assert!(!r.is_empty());
+        }
+    }
+
+    #[test]
+    fn element_lengths() {
+        for n in [0usize, 1, 127, 128, 255, 256, 300, 65535, 65536] {
+            let mut w = Writer::new();
+            w.add_element(0x04, &vec![0; n]);
+            assert_eq!(w.into_bytes().len(), element_len(n), "{n}");
+        }
     }
 
     #[test]

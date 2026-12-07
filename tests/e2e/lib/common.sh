@@ -212,14 +212,17 @@ ctr_reset() {
 # The CA's networks are the overlay range: every scenario's overlay
 # addresses (10.100.0.0/24 and fd00:100::/64) lie in it. A CA without unsafe
 # networks allows none; scenarios with unsafe routes set CA_UNSAFE_NETWORKS
-# before pki_ca.
+# before pki_ca. Scenarios giving IPv4 hosts an IPv6 alias set
+# CA_DERIVED_V6 (a /96 written with a trailing "::", see derived_ip).
 CA_NETWORKS=10.100.0.0/16,fd00:100::/32
 CA_UNSAFE_NETWORKS=
+CA_DERIVED_V6=
 
 pki_ca() {
 	mkdir -p "$PKI"
 	local args=(--networks "$CA_NETWORKS")
 	[[ -n $CA_UNSAFE_NETWORKS ]] && args+=(--unsafe-networks "$CA_UNSAFE_NETWORKS")
+	[[ -n $CA_DERIVED_V6 ]] && args+=(--derived-v6 "$CA_DERIVED_V6")
 	timeout 30 "$CLAWBULA_CERT" ca --name "e2e-ca" --duration 24h "${args[@]}" \
 		--out-crt "$PKI/ca.crt" --out-key "$PKI/ca.key" >"$PKI/ca.log" 2>&1 ||
 		die "clawbula-cert ca ($(cat "$PKI/ca.log"))"
@@ -250,7 +253,15 @@ node_cert() {
 	NODE_NETS[$name]=$nets
 }
 
-# node_ip NAME [4|6]: the node's first overlay address of that family.
+# derived_ip V4: the CA_DERIVED_V6 alias of an overlay IPv4 address.
+derived_ip() {
+	local o
+	IFS=. read -r -a o <<<"$1"
+	printf '%s%x:%x\n' "${CA_DERIVED_V6%/96}" $(((o[0] << 8) | o[1])) $(((o[2] << 8) | o[3]))
+}
+
+# node_ip NAME [4|6]: the node's overlay address of that family; for 6, an
+# IPv4 host's derived alias when the CA has one.
 node_ip() {
 	local fam=${2:-4} n
 	for n in $(csv "${NODE_NETS[$1]}"); do
@@ -259,6 +270,10 @@ node_ip() {
 			return 0
 		fi
 	done
+	if [[ $fam == 6 && -n $CA_DERIVED_V6 ]] && n=$(node_ip "$1" 4); then
+		derived_ip "$n"
+		return 0
+	fi
 	return 1
 }
 

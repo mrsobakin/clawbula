@@ -1057,9 +1057,10 @@ fn lighthouse_answers_for_registered_hosts() {
     use std::sync::Arc;
 
     let mut sim = Sim::new();
-    let ca = Ca::new(sim.now);
-    let (ml, _) = ca.host("lighthouse", &["10.0.0.100/24", "fd00::100/64"], &[], &[]);
-    let (ma, _) = ca.host("laptop.roam", &["10.0.0.1/24", "fd00::1/64"], &[], &[]);
+    // IPv4 hosts with derived IPv6 aliases (AAAA) from the CA.
+    let ca = Ca::with_derived(sim.now, Some("fc00:a::/96"));
+    let (ml, _) = ca.host("lighthouse", &["10.0.0.100/24"], &[], &[]);
+    let (ma, _) = ca.host("laptop.roam", &["10.0.0.1/24"], &[], &[]);
     let (mb, _) = ca.host("Phone.Roam", &["10.0.0.2/24"], &[], &[]);
     let (mc, _) = ca.host("laptop.roam", &["10.0.0.3/24"], &[], &[]);
     let addr_l = sim.alloc_addr();
@@ -1087,6 +1088,8 @@ fn lighthouse_answers_for_registered_hosts() {
     // Before anyone registered, the lighthouse knows only itself.
     let r = query(&dns, sim.now, "lighthouse.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![lh]);
+    let r = query(&dns, sim.now, "lighthouse.mynet.internal", TYPE_AAAA);
+    assert_eq!(r.addrs(), vec![ip("fc00:a::a00:64")]);
     let r = query(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
     assert_eq!(r.rcode(), RCODE_NXDOMAIN);
 
@@ -1095,7 +1098,13 @@ fn lighthouse_answers_for_registered_hosts() {
     let r = query(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.1")]);
     let r = query(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_AAAA);
-    assert_eq!(r.addrs(), vec![ip("fd00::1")]);
+    assert_eq!(r.addrs(), vec![ip("fc00:a::a00:1")]);
+    // The alias's PTR is in the reverse zone of our own alias's network.
+    let r = query(&dns, sim.now, &ip6_arpa("fc00:a::a00:1"), TYPE_PTR);
+    assert_eq!(
+        r.answer[0].data,
+        Data::Name("laptop.roam.mynet.internal.".into())
+    );
     let r = query(&dns, sim.now, "PHONE.roam.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.2")]);
     let r = query(&dns, sim.now, "2.0.0.10.in-addr.arpa", TYPE_PTR);
@@ -1131,6 +1140,9 @@ fn lighthouse_answers_for_registered_hosts() {
     assert_eq!(r.addrs(), vec![ip("10.0.0.1")]);
     let r = query(&dns_b, sim.now, "laptop.roam.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.1")]);
+    // Looked-up certificates get their alias too.
+    let r = query(&dns_b, sim.now, "laptop.roam.mynet.internal", TYPE_AAAA);
+    assert_eq!(r.addrs(), vec![ip("fc00:a::a00:1")]);
     let r = query(&dns_b, sim.now, "1.0.0.10.in-addr.arpa", TYPE_PTR);
     assert_eq!(
         r.answer[0].data,
@@ -1193,6 +1205,19 @@ fn lighthouse_answers_for_registered_hosts() {
     sim.with_node(l, |n, _, out| assert!(n.close_tunnel(now, vc, out)));
     let r = query(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.1")]);
+}
+
+/// The `ip6.arpa` name of `addr`.
+fn ip6_arpa(addr: &str) -> String {
+    let a: std::net::Ipv6Addr = addr.parse().unwrap();
+    let mut labels: Vec<String> = a
+        .octets()
+        .iter()
+        .flat_map(|b| [b >> 4, b & 0xf])
+        .map(|n| format!("{n:x}"))
+        .collect();
+    labels.reverse();
+    format!("{}.ip6.arpa", labels.join("."))
 }
 
 #[test]
@@ -1361,4 +1386,77 @@ fn held_queries_are_bounded() {
     assert_eq!(decode(&out).rcode(), RCODE_NXDOMAIN);
     drop(h);
     assert!(matches!(ask(200), Handled::Held(_)));
+}
+
+/// Without our own alias on the TUN (`tun.ipv6 = false` here, or a
+/// `tun.mtu` below 1280), alias `AAAA` answers would send IPv6 out the
+/// underlay: none are given, ours or a peer's.
+#[test]
+fn no_alias_aaaa_without_a_local_alias() {
+    use crate::node::sim::{Ca, Sim, node_cfg};
+    use std::sync::Arc;
+
+    let mut sim = Sim::new();
+    let ca = Ca::with_derived(sim.now, Some("fc00:a::/96"));
+    let (ml, _) = ca.host("lighthouse", &["10.0.0.100/24"], &[], &[]);
+    let (mon, _) = ca.host("on", &["10.0.0.1/24"], &[], &[]);
+    let (moff, _) = ca.host("off", &["10.0.0.2/24"], &[], &[]);
+    let addr_l = sim.alloc_addr();
+    let lh = ip("10.0.0.100");
+    let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
+    let l = sim.add_node_at("lh", &yl, ml, addr_l);
+    let on = sim.add_node("on", &node_cfg(&[(lh, addr_l)], &[lh], ""), mon);
+    let off = sim.add_node(
+        "off",
+        &node_cfg(&[(lh, addr_l)], &[lh], "[tun]\nipv6 = false\n"),
+        moff,
+    );
+    sim.tick();
+    assert!(sim.tunnel(on, l) && sim.tunnel(off, l));
+    assert!(sim.node(on).local_alias().is_some());
+    assert_eq!(sim.node(off).local_alias(), None);
+
+    let cfg = DnsConfig {
+        enabled: true,
+        suffix: "mynet.internal".into(),
+        ..DnsConfig::default()
+    };
+    let query = |d: &NodeDns, name: &str, t: u16| {
+        let mut out = Vec::new();
+        let client = "10.0.0.9".parse().unwrap();
+        let h = d.handle_query(
+            sim.now,
+            client,
+            &q(name, t).bytes(),
+            Transport::Udp,
+            &mut out,
+        );
+        assert!(matches!(h, Handled::Answered), "{name}");
+        decode(&out)
+    };
+    // Witness: with the alias on the TUN, both get AAAA answers.
+    let dns_on = NodeDns::new(Arc::clone(sim.node(on)), &cfg);
+    assert_eq!(
+        query(&dns_on, "on.mynet.internal", TYPE_AAAA).addrs(),
+        vec![ip("fc00:a::a00:1")]
+    );
+    assert_eq!(
+        query(&dns_on, "lighthouse.mynet.internal", TYPE_AAAA).addrs(),
+        vec![ip("fc00:a::a00:64")]
+    );
+    // Without it, A records only.
+    let dns_off = NodeDns::new(Arc::clone(sim.node(off)), &cfg);
+    for name in ["off.mynet.internal", "lighthouse.mynet.internal"] {
+        let r = query(&dns_off, name, TYPE_AAAA);
+        assert_eq!(r.rcode(), 0, "{name}");
+        assert!(r.addrs().is_empty(), "{name}: {:?}", r.addrs());
+    }
+    assert_eq!(
+        query(&dns_off, "lighthouse.mynet.internal", TYPE_A).addrs(),
+        vec![lh]
+    );
+    assert_eq!(
+        query(&dns_off, "off.mynet.internal", TYPE_A).addrs(),
+        vec![ip("10.0.0.2")]
+    );
 }

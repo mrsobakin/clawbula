@@ -378,14 +378,13 @@ mod tests {
     fn cert_found_caches_key_for_cold_handshake() {
         let mut sim = Sim::new();
         let ca = Ca::new(sim.now);
-        let (ml, _) = ca.host("lh", &["10.0.0.100/24", "fd00::100/64"], &[], &[]);
+        let (ml, _) = ca.host("lh", &["10.0.0.100/24"], &[], &[]);
         let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
         let (mb, cert_b) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
         let addr_l = sim.alloc_addr();
-        let lh_v6: IpAddr = "fd00::100".parse().unwrap();
+        let lh_vpn: IpAddr = "10.0.0.100".parse().unwrap();
         let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
-        // Configure the lighthouse by its second VPN address (IPv6) to cover dual-stack matching.
-        let yn = node_cfg(&[(lh_v6, addr_l)], &[lh_v6], "");
+        let yn = node_cfg(&[(lh_vpn, addr_l)], &[lh_vpn], "");
         let l = sim.add_node_at("lh", &yl, ml, addr_l);
         let a = sim.add_node("a", &yn, ma);
         let b = sim.add_node("b", &yn, mb);
@@ -421,18 +420,18 @@ mod tests {
         assert_eq!(cert_reqs.get(), 0, "skipped cert_request RTT");
 
         // A CertFound claiming a configured lighthouse address must not enter KeyCache.
-        let (_, imp) = ca.host("impostor", &["fd00::100/64"], &[], &[]);
+        let (_, imp) = ca.host("impostor", &["10.0.0.100/24"], &[], &[]);
         let lh_key_before = sim
             .node(a)
-            .with_control(|c| c.hs.keys.get(lh_v6, sim.now.unix_secs()));
+            .with_control(|c| c.hs.keys.get(lh_vpn, sim.now.unix_secs()));
         sim.node(a)
-            .with_control(|c| c.hs.keys.doubt(lh_v6, sim.now.mono));
-        let hi_l = sim.node(a).hostmap.by_vpn_addr(lh_v6).unwrap();
+            .with_control(|c| c.hs.keys.doubt(lh_vpn, sim.now.mono));
+        let hi_l = sim.node(a).hostmap.by_vpn_addr(lh_vpn).unwrap();
         assert!(sim.node(a).look_up(sim.now, "impostor").is_some());
         sim.node(a).lookup_found(sim.now, &hi_l, &imp.marshal());
         assert_eq!(
             sim.node(a)
-                .with_control(|c| c.hs.keys.get(lh_v6, sim.now.unix_secs())),
+                .with_control(|c| c.hs.keys.get(lh_vpn, sim.now.unix_secs())),
             lh_key_before,
             "CertFound must not overwrite lighthouse key"
         );

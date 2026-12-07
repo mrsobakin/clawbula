@@ -1,7 +1,8 @@
 # shellcheck shell=bash
 # full_tunnel: a routes everything (unsafe routes 0.0.0.0/0 and ::/0) through
 # the exit, whose certificate carries both and which NATs overlay traffic to
-# an "internet" host inet. a reaches the lighthouse and the exit through its
+# an "internet" host inet. Both have IPv4 overlay certs; their IPv6 is the
+# CA-derived alias. a reaches the lighthouse and the exit through its
 # default route, the very route the tunnel shadows, so only the socket mark
 # keeps clawbula's own UDP in the underlay.
 #
@@ -72,10 +73,11 @@ EOF
 	check "underlay: a reaches the lighthouse through its default route" ping_once a "$PUB.1"
 
 	CA_UNSAFE_NETWORKS=0.0.0.0/0,::/0
+	CA_DERIVED_V6=fd00:200::/96
 	pki_ca
 	node_cert lighthouse "$OVL_NET.1/24"
-	node_cert a "$OVL_NET.2/24,fd00:100::2/64"
-	node_cert exit "$OVL_NET.3/24,fd00:100::3/64" "" 0.0.0.0/0,::/0
+	node_cert a "$OVL_NET.2/24"
+	node_cert exit "$OVL_NET.3/24" "" 0.0.0.0/0,::/0
 	node_cert b "$OVL_NET.4/24"
 	lighthouse_node
 	std_node a port=0 unsafe="0.0.0.0/0@$OVL_NET.3" unsafe="::/0@$OVL_NET.3"
@@ -230,7 +232,7 @@ EOF
 	check "retry: the routes are installed within 15s" wait_until 15 \
 		bash -c "[[ \$(grep -c 'tun routes installed' ${NODE_LOG[a]}) -gt $installed ]]"
 	check "retry: a's IPv6 address is back" \
-		bash -c "ip -n a -6 addr show dev clawbula1 | grep -q 'fd00:100::2/64 .*noprefixroute'"
+		bash -c "ip -n a -6 addr show dev clawbula1 | grep -q '$(node_ip a 6)/120 .*noprefixroute'"
 	check "retry: a's IPv6 default route has the new metric and MTU" \
 		bash -c "$T6 | grep -q '^default dev clawbula1 .*metric 50 .*mtu 1280'"
 	check "retry: one real and one backup default route per family" \

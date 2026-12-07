@@ -8,7 +8,8 @@ use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clawbula_core::cert::{
-    CaPool, Certificate, unmarshal_certificate_from_pem, unmarshal_certificates_from_pem,
+    CaPool, Certificate, TbsCertificate, ed25519_keypair, marshal_signing_private_key_to_pem,
+    unmarshal_certificate_from_pem, unmarshal_certificates_from_pem,
     unmarshal_private_key_from_pem, unmarshal_signing_private_key_from_pem,
 };
 use clawbula_core::config::PkiConfig;
@@ -234,7 +235,7 @@ fn ca_unsafe_networks_empty_allows_none() {
                 "--name",
                 name,
                 "--networks",
-                "10.1.0.9/16,fd00::9/64",
+                "10.1.0.9/16",
                 "--unsafe-networks",
                 unsafe_nets,
             ],
@@ -256,6 +257,24 @@ fn ca_unsafe_networks_empty_allows_none() {
     )
     .success();
     sign("gw", "192.168.1.0/24").success();
+    // An IPv4 host routes IPv6 only with its CA's derivedV6 alias.
+    sign("exit", "0.0.0.0/0,::/0").failure("CA with derivedV6: ::/0");
+    run(
+        dir,
+        &[
+            "ca",
+            "--name",
+            "Exits",
+            "--networks",
+            "10.1.0.0/16,fd00::/48",
+            "--unsafe-networks",
+            "0.0.0.0/0,::/0",
+            "--derived-v6",
+            "fd42::/96",
+            "--force",
+        ],
+    )
+    .success();
     sign("exit", "0.0.0.0/0,::/0").success();
     let c = read_cert(&dir.join("exit.crt"));
     let nets: Vec<String> = c
@@ -290,7 +309,7 @@ fn sign_with_generated_key() {
             "--name",
             "host1",
             "--networks",
-            "10.1.0.5/16,fd00::5/64",
+            "10.1.0.5/16",
             "--unsafe-networks",
             "192.168.10.0/24",
             "--groups",
@@ -305,9 +324,12 @@ fn sign_with_generated_key() {
     assert_eq!(c.name(), "host1");
     assert_eq!(c.issuer(), ca.fingerprint());
     let nets: Vec<String> = c.networks().iter().map(ToString::to_string).collect();
-    assert_eq!(nets, ["10.1.0.5/16", "fd00::5/64"]);
+    assert_eq!(nets, ["10.1.0.5/16"]);
     assert_eq!(c.groups(), ["servers"]);
-    assert_eq!(c.not_after(), ca.not_after() - 1);
+    // Validity is half-open: ending with the CA is its full lifetime.
+    assert_eq!(c.not_after(), ca.not_after());
+    // The minute of backdating stops at the CA's start.
+    assert_eq!(c.not_before(), ca.not_before());
 
     assert_eq!(mode(&dir.join("host1.key")), 0o600);
     let key_pem = fs::read(dir.join("host1.key")).unwrap();
@@ -365,6 +387,7 @@ fn sign_with_provided_key() {
             "out/h.crt",
             "--duration",
             "1d",
+            "--no-backdate",
         ],
     )
     .success();
@@ -789,7 +812,7 @@ fn verify_results() {
     fs::write(dir.join("cas.crt"), cas).unwrap();
     run(dir, &["verify", "--ca", "cas.crt", "--crt", "both.crt"]).success();
 
-    run(dir, &["verify", "--ca", "ca.crt", "--crt", "ca.crt"]).failure("no issuer");
+    run(dir, &["verify", "--ca", "ca.crt", "--crt", "ca.crt"]).failure("not a host certificate");
 
     run(dir, &["verify", "--ca", "a.crt", "--crt", "a.crt"]).failure("loading CA bundle");
     run(dir, &["verify", "--ca", "missing.crt", "--crt", "a.crt"]).failure("missing.crt");
@@ -834,4 +857,350 @@ fn bad_durations_and_names() {
     .success();
     let ca = read_cert(&dir.join("ca.crt"));
     assert_eq!(ca.not_after() - ca.not_before(), 720 * 3600);
+}
+
+#[test]
+fn ca_derived_v6() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let ca = |nets: &str, d: &str| {
+        run(
+            dir,
+            &[
+                "ca",
+                "--name",
+                "D",
+                "--duration",
+                "1d",
+                "--networks",
+                nets,
+                "--derived-v6",
+                d,
+                "--force",
+            ],
+        )
+    };
+    ca("10.1.0.0/16", "fd42::/64").failure("must be a /96");
+    ca("10.1.0.0/16", "fd42::1/96").failure("has host bits set");
+    ca("10.1.0.0/16,fd00::/48", "fd00::/96").failure("overlaps --networks fd00::/48");
+    ca("fd00::/48", "fd42::/96").failure("needs an IPv4 network");
+    for (d, range) in [
+        ("::/96", "IPv4-compatible"),
+        ("::ffff:0:0/96", "IPv4-mapped"),
+        ("64:ff9b::/96", "NAT64 well-known"),
+        ("64:ff9b:1::/96", "NAT64 local-use"),
+        ("fe80::/96", "link-local"),
+        ("ff02::/96", "multicast"),
+    ] {
+        ca("10.1.0.0/16", d).failure(range);
+    }
+    let out = ca("10.1.0.0/16,fd00::/48", "fd42::/96").success();
+    assert!(out.stdout().contains("fd42::/96"), "{}", out.stdout());
+    let c = read_cert(&dir.join("ca.crt"));
+    assert_eq!(c.derived_v6_net(), Some("fd42::/96".parse().unwrap()));
+    let print = run(dir, &["print", "ca.crt"]).success();
+    assert!(
+        print.stdout().contains("Derived IPv6:"),
+        "{}",
+        print.stdout()
+    );
+    assert!(print.stdout().contains("fd42::/96"));
+
+    run(dir, &["sign", "--name", "a", "--networks", "10.1.0.5/16"]).success();
+    let load = pki_load(dir, "a.crt", "a.key");
+    assert_eq!(
+        load.state.vpn_alias(),
+        Some("fd42::a01:5/112".parse().unwrap())
+    );
+    // The derivedV6 prefix is part of the overlay range, so no unsafe
+    // network may lie inside it.
+    run(
+        dir,
+        &[
+            "sign",
+            "--name",
+            "b",
+            "--networks",
+            "10.1.0.6/16",
+            "--unsafe-networks",
+            "fd42::a01:0/120",
+        ],
+    )
+    .failure("inside the overlay range");
+}
+
+/// Hand-built DER: tag, minimal length, contents.
+fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut v = vec![tag];
+    match content.len() {
+        n @ 0..=127 => v.push(n as u8),
+        n @ 128..=255 => v.extend([0x81, n as u8]),
+        n => v.extend([0x82, (n >> 8) as u8, n as u8]),
+    }
+    v.extend_from_slice(content);
+    v
+}
+
+#[test]
+fn revoke_and_check() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    make_ca(dir);
+    let ca = read_cert(&dir.join("ca.crt"));
+    run(dir, &["sign", "--name", "a", "--networks", "10.1.0.5/16"]).success();
+    let a = read_cert(&dir.join("a.crt"));
+
+    let out = run(dir, &["revoke", "--cert", "a.crt", "--out-crt", "a.rev"]).success();
+    assert!(
+        out.stdout().contains("Revoked 10.1.0.5/16"),
+        "{}",
+        out.stdout()
+    );
+    assert!(out.stdout().contains("--no-backdate"), "{}", out.stdout());
+    let r = read_cert(&dir.join("a.rev"));
+    assert!(r.is_keyless());
+    assert_eq!(r.name(), "a");
+    assert_eq!(r.networks(), a.networks());
+    assert_eq!(r.issuer(), ca.fingerprint());
+    assert!(r.not_before() >= a.not_before());
+    assert_eq!(r.not_after(), ca.not_after());
+    assert!(r.check_signature(ca.public_key()));
+    // Witness for backdating vs --no-backdate: use a CA old enough (> 60 s)
+    // that default sign backdating is not clamped to ca.not_before.
+    let old_dir = TempDir::new().unwrap();
+    let t = now();
+    let (ca_pub, ca_priv) = ed25519_keypair();
+    let old_ca = TbsCertificate {
+        name: "old-ca".into(),
+        networks: vec!["10.1.0.0/16".parse().unwrap()],
+        is_ca: true,
+        not_before: t - 300,
+        not_after: t + 3600,
+        public_key: ca_pub,
+        ..Default::default()
+    }
+    .sign(None, &ca_priv)
+    .unwrap();
+    fs::write(old_dir.path().join("ca.crt"), old_ca.marshal_pem()).unwrap();
+    fs::write(
+        old_dir.path().join("ca.key"),
+        marshal_signing_private_key_to_pem(&ca_priv),
+    )
+    .unwrap();
+    run(
+        old_dir.path(),
+        &["sign", "--name", "backdated", "--networks", "10.1.0.5/16"],
+    )
+    .success();
+    run(
+        old_dir.path(),
+        &[
+            "sign",
+            "--name",
+            "fresh",
+            "--networks",
+            "10.1.0.5/16",
+            "--no-backdate",
+        ],
+    )
+    .success();
+    let backdated = read_cert(&old_dir.path().join("backdated.crt"));
+    let fresh = read_cert(&old_dir.path().join("fresh.crt"));
+    assert!(
+        fresh.not_before() >= backdated.not_before() + 55,
+        "expected ~60 s gap between backdated ({}) and --no-backdate ({})",
+        backdated.not_before(),
+        fresh.not_before(),
+    );
+    assert!(backdated.not_before() > old_ca.not_before());
+    assert!(!fs::read(dir.join("a.rev")).unwrap().is_empty());
+    let print = run(dir, &["print", "a.rev"]).success();
+    assert!(print.stdout().contains("revocation"), "{}", print.stdout());
+    run(dir, &["verify", "--ca", "ca.crt", "--crt", "a.rev"]).failure("FAILED");
+
+    let out = run(
+        dir,
+        &["revoke", "--ip", "10.1.0.9/16", "--out-crt", "ip.rev"],
+    )
+    .success();
+    assert!(out.stdout().contains("Revoked 10.1.0.9/16"));
+    let r = read_cert(&dir.join("ip.rev"));
+    assert_eq!(r.name(), "10.1.0.9");
+    assert!(r.is_keyless());
+    run(
+        dir,
+        &["revoke", "--ip", "10.2.0.1/16", "--out-crt", "x.rev"],
+    )
+    .failure("10.2.0.1/16");
+    run(
+        dir,
+        &[
+            "revoke",
+            "--ip",
+            "10.1.0.1/16,10.1.0.2/16",
+            "--out-crt",
+            "x.rev",
+        ],
+    )
+    .failure("invalid --ip entry");
+    run(dir, &["revoke", "--ip", " ", "--out-crt", "x.rev"]).failure("--ip must be one network");
+    run(
+        dir,
+        &["revoke", "--ip", "10.1.0.9/16", "--out-crt", "ip.rev"],
+    )
+    .failure("ip.rev");
+    run(dir, &["revoke", "--cert", "ca.crt", "--out-crt", "x.rev"]).failure("is a CA certificate");
+    let both = run(
+        dir,
+        &[
+            "revoke",
+            "--cert",
+            "a.crt",
+            "--ip",
+            "10.1.0.9/16",
+            "--out-crt",
+            "x.rev",
+        ],
+    );
+    assert!(!both.ok());
+    assert!(!run(dir, &["revoke", "--out-crt", "x.rev"]).ok());
+
+    // A certificate of another CA needs --allow-other-issuer; --force alone
+    // only overwrites.
+    let other = dir.join("other");
+    fs::create_dir(&other).unwrap();
+    make_ca(&other);
+    run(
+        &other,
+        &["sign", "--name", "b", "--networks", "10.1.0.6/16"],
+    )
+    .success();
+    run(
+        dir,
+        &["revoke", "--cert", "other/b.crt", "--out-crt", "b.rev"],
+    )
+    .failure("was not signed by CA");
+    assert!(!dir.join("b.rev").exists());
+    run(
+        dir,
+        &[
+            "revoke",
+            "--cert",
+            "other/b.crt",
+            "--out-crt",
+            "b.rev",
+            "--force",
+        ],
+    )
+    .failure("--allow-other-issuer");
+    assert!(!dir.join("b.rev").exists());
+    // It applies to --cert only.
+    assert!(
+        !run(
+            dir,
+            &[
+                "revoke",
+                "--ip",
+                "10.1.0.6/16",
+                "--out-crt",
+                "b.rev",
+                "--allow-other-issuer",
+            ],
+        )
+        .ok()
+    );
+    let forced = run(
+        dir,
+        &[
+            "revoke",
+            "--cert",
+            "other/b.crt",
+            "--out-crt",
+            "b.rev",
+            "--allow-other-issuer",
+        ],
+    )
+    .success();
+    assert!(
+        forced.stderr().contains("revoking anyway"),
+        "{}",
+        forced.stderr()
+    );
+    assert_eq!(read_cert(&dir.join("b.rev")).issuer(), ca.fingerprint());
+    // Overwriting needs --force, independent of the issuer override.
+    run(
+        dir,
+        &[
+            "revoke",
+            "--cert",
+            "other/b.crt",
+            "--out-crt",
+            "b.rev",
+            "--allow-other-issuer",
+        ],
+    )
+    .failure("b.rev");
+    run(
+        dir,
+        &[
+            "revoke",
+            "--cert",
+            "other/b.crt",
+            "--out-crt",
+            "b.rev",
+            "--allow-other-issuer",
+            "--force",
+        ],
+    )
+    .success();
+
+    // check: every current rule, and the one canonical encoding.
+    let ok = run(dir, &["check", "a.crt", "a.rev", "ca.crt"]).success();
+    let s = ok.stdout();
+    assert!(s.contains("ok: a.crt#1 \"a\" ("), "{s}");
+    assert!(s.contains("ok: a.rev#1 \"a\" (revocation, "), "{s}");
+    assert!(s.contains("ok: ca.crt#1 \"Test CA\""), "{s}");
+
+    let der = a.marshal();
+    assert_eq!(der[0], 0x30);
+    let hl = 2 + usize::from(der[1] & 0x7f) * usize::from(der[1] >> 7);
+    let n = der.len() - hl;
+    // The same certificate with a non-minimal outer length.
+    let mut long = vec![0x30, 0x83, 0, (n >> 8) as u8, n as u8];
+    long.extend_from_slice(&der[hl..]);
+    // A v1-style host with two networks (signature not checked by check).
+    let nets = [
+        tlv(0x04, &[10, 1, 0, 7, 16]),
+        tlv(
+            0x04,
+            &[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 64],
+        ),
+    ]
+    .concat();
+    let details = tlv(
+        0xa0,
+        &[
+            tlv(0x80, b"v1"),
+            tlv(0xa1, &nets),
+            tlv(0x85, &[1]),
+            tlv(0x86, &[2]),
+        ]
+        .concat(),
+    );
+    let v1 = tlv(
+        0x30,
+        &[details, tlv(0x81, &[1; 32]), tlv(0x82, &[2; 64])].concat(),
+    );
+    let pem =
+        |d: &[u8]| clawbula_core::cert::pem_encode(clawbula_core::cert::CERTIFICATE_BANNER, d);
+    fs::write(
+        dir.join("bad.crt"),
+        [pem(&der), pem(&long), pem(&v1)].concat(),
+    )
+    .unwrap();
+    let bad = run(dir, &["check", "bad.crt"]).failure("FAILED: bad.crt#2");
+    let s = bad.stdout();
+    assert!(s.contains("ok: bad.crt#1 \"a\""), "{s}");
+    assert!(s.contains("FAILED: bad.crt#3"), "{s}");
+    assert!(s.contains("exactly 1 network"), "{s}");
 }

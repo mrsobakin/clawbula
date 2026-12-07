@@ -34,6 +34,13 @@ enum Command {
     Keygen(KeygenArgs),
     /// Sign a host certificate with a CA.
     Sign(SignArgs),
+    /// Sign a revocation: a host certificate without a public key that
+    /// takes an overlay address out of use.
+    Revoke(RevokeArgs),
+    /// Check certificates against the current format rules (size, one
+    /// network per host, times, canonical DER), e.g. before an upgrade.
+    /// Exits with 1 if any fails.
+    Check(CheckArgs),
     /// Print all certificates in a PEM file.
     Print(PrintArgs),
     /// Verify certificates against a CA bundle. Exits with 1 if any fails.
@@ -63,6 +70,10 @@ struct CaArgs {
     /// The only groups signed certificates may use. Default: no limit.
     #[arg(long, value_delimiter = ',', value_name = "GROUP,...")]
     groups: Vec<String>,
+    /// An IPv6 /96 outside --networks: every IPv4 host `v4/m` of this CA
+    /// also gets the IPv6 alias `(prefix | v4) / (96 + m)`.
+    #[arg(long, value_name = "PREFIX/96")]
+    derived_v6: Option<String>,
     /// The certificate.
     #[arg(long, default_value = "ca.crt")]
     out_crt: PathBuf,
@@ -119,8 +130,9 @@ struct SignArgs {
     /// Name of the certificate, usually the hostname.
     #[arg(long)]
     name: String,
-    /// Vpn addresses with their network, e.g. 10.1.0.5/16,fd00::5/64.
-    #[arg(long, value_delimiter = ',', value_name = "CIDR,...", required = true)]
+    /// The vpn address with its network, e.g. 10.1.0.5/16 or fd00::5/64
+    /// (one; a CA with --derived-v6 gives IPv4 hosts an IPv6 alias).
+    #[arg(long, value_delimiter = ',', value_name = "CIDR", required = true)]
     networks: Vec<String>,
     /// Networks (CIDR) this host may route for.
     #[arg(long, value_delimiter = ',', value_name = "CIDR,...")]
@@ -128,9 +140,15 @@ struct SignArgs {
     /// Groups, for firewall rules.
     #[arg(long, value_delimiter = ',', value_name = "GROUP,...")]
     groups: Vec<String>,
-    /// Validity. Default: until one second before the CA expires.
+    /// Validity, counted from now (the certificate is valid from a minute
+    /// earlier, for clock skew). Default: until the CA expires.
     #[arg(long)]
     duration: Option<Duration>,
+    /// Start the certificate now instead of a minute ago. Use it to re-sign
+    /// an address revoked less than a minute ago: a backdated certificate
+    /// would start before the revocation, which then outranks it.
+    #[arg(long)]
+    no_backdate: bool,
     /// Sign this public key (from `keygen`) instead of generating a
     /// keypair.
     #[arg(long, conflicts_with = "out_key")]
@@ -144,6 +162,52 @@ struct SignArgs {
     /// Overwrite existing output files.
     #[arg(long)]
     force: bool,
+}
+
+/// A revocation is valid from now until the CA expires, and outranks older
+/// certificates for its address. While CAs rotate, revoke under every CA
+/// that covers the address (or under the newer CA, when it outlives the old
+/// one).
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("target").required(true))]
+struct RevokeArgs {
+    /// The signing CA's certificate.
+    #[arg(long, default_value = "ca.crt")]
+    ca_crt: PathBuf,
+    /// The signing CA's private key, `-` for stdin.
+    #[arg(long, default_value = "ca.key")]
+    ca_key: PathBuf,
+    /// Take the CA key's passphrase from the first line of this file
+    /// instead of the terminal.
+    #[arg(long, value_name = "PATH")]
+    passphrase_file: Option<PathBuf>,
+    /// Revoke the address of this host certificate, which --ca-crt must
+    /// have signed.
+    #[arg(long, value_name = "PATH", group = "target")]
+    cert: Option<PathBuf>,
+    /// Revoke this address, e.g. 10.1.0.5/16.
+    #[arg(long, value_name = "CIDR", group = "target")]
+    ip: Option<String>,
+    /// Name of the revocation. Default: the certificate's name, or the
+    /// address.
+    #[arg(long)]
+    name: Option<String>,
+    /// The revocation.
+    #[arg(long)]
+    out_crt: PathBuf,
+    /// Overwrite an existing output file.
+    #[arg(long)]
+    force: bool,
+    /// Revoke --cert even when --ca-crt did not sign it.
+    #[arg(long, conflicts_with = "ip")]
+    allow_other_issuer: bool,
+}
+
+#[derive(Args)]
+struct CheckArgs {
+    /// PEM files with certificates, `-` for stdin.
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
 }
 
 #[derive(Args)]
@@ -181,6 +245,8 @@ fn main() -> ExitCode {
         Command::Ca(a) => commands::ca(a).map(|()| ExitCode::SUCCESS),
         Command::Keygen(a) => commands::keygen(a).map(|()| ExitCode::SUCCESS),
         Command::Sign(a) => commands::sign(a).map(|()| ExitCode::SUCCESS),
+        Command::Revoke(a) => commands::revoke(a).map(|()| ExitCode::SUCCESS),
+        Command::Check(a) => commands::check(a),
         Command::Print(a) => commands::print(a).map(|()| ExitCode::SUCCESS),
         Command::Verify(a) => commands::verify(a),
         Command::Psk(a) => commands::psk(a).map(|()| ExitCode::SUCCESS),

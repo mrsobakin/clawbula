@@ -108,7 +108,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv6Net};
 use parking_lot::Mutex;
 
 use crate::cert::Certificate;
@@ -460,6 +460,7 @@ impl Node {
         for w in &load.warnings {
             tracing::warn!("{w}");
         }
+        let cfg = &*settings::canonical_config(cfg, load.state.overlay().aliases());
         let psks = load_psks(&cfg.psk, material)?;
         tracing::debug!(network_id = %psks.network_id(), keys = %crate::logging::List(&psks.accepted_ids()), "pre-shared keys loaded");
         let settings = RuntimeSettings::from_config(cfg);
@@ -468,15 +469,23 @@ impl Node {
         if cert_len > crate::wire::MAX_HANDSHAKE_CERT {
             return Err(NodeError::CertTooLarge(cert_len));
         }
+        let overlay = pki.state.overlay();
+        let tun = TunSettings::from_config(
+            cfg,
+            pki.state.vpn_networks(),
+            pki.state.vpn_alias(),
+            overlay,
+        )?;
+        // The alias the TUN actually carries: firewall and DNS treat it as
+        // ours only then.
         let firewall = Firewall::from_config(
             &cfg.firewall,
             pki.state.vpn_networks(),
+            tun.alias,
             pki.cert.unsafe_networks(),
-            pki.state.overlay(),
+            overlay,
         )?;
         tracing::debug!(rules = %firewall.rule_hashes(), "firewall loaded");
-        let overlay = pki.state.overlay();
-        let tun = TunSettings::from_config(cfg, pki.state.vpn_networks(), overlay)?;
         let listen = ListenSettings::from_config(cfg);
         let routes = RouteTable::new(&tun.all_routes(), overlay);
         let lighthouse = Lighthouse::from_config(cfg, &pki.state, now)?;
@@ -550,6 +559,12 @@ impl Node {
 
     pub fn tun_settings(&self) -> TunSettings {
         self.tun_settings.clone()
+    }
+
+    /// Our derived IPv6 alias as the TUN carries it: `None` without one, with
+    /// `tun.ipv6 = false`, or with a `tun.mtu` too small for IPv6.
+    pub fn local_alias(&self) -> Option<Ipv6Net> {
+        self.tun_settings.alias
     }
 
     pub fn listen_settings(&self) -> ListenSettings {

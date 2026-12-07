@@ -32,6 +32,7 @@ pub use remote_list::{HostPortError, InvalidHostPort};
 use remote_list::{HostnameResults, ShouldAdd, parse_host_port};
 
 use crate::config::Config;
+use crate::overlay::Aliases;
 use crate::pki::PkiState;
 use crate::time::Now;
 
@@ -91,10 +92,17 @@ pub fn find_network_union(prefixes: &[IpNet], addrs: &[IpAddr]) -> Option<IpAddr
 struct Filter {
     remote_allow: ArcSwap<RemoteAllowList>,
     vpn_networks: Vec<IpNet>,
+    /// So an address is judged by what the TUN routes: our alias network
+    /// is ours as much as our IPv4 network.
+    aliases: Aliases,
 }
 
 impl Filter {
+    /// Whether `a`, or the IPv4 address of `a` as a derived alias, is in our
+    /// networks: then it routes into the TUN, and is never an underlay
+    /// address (a peer must not get us to send `[prefix | victim]:port`).
     fn in_vpn_networks(&self, a: IpAddr) -> bool {
+        let a = self.aliases.canonical(a.to_canonical());
         self.vpn_networks.iter().any(|n| n.contains(&a))
     }
 
@@ -166,12 +174,22 @@ impl Lighthouse {
         pki: &PkiState,
         now: Now,
     ) -> Result<Lighthouse, LighthouseError> {
-        Self::from_networks(cfg, pki.vpn_networks(), now)
+        Self::from_parts(cfg, pki.vpn_networks(), pki.overlay().aliases(), now)
     }
 
+    #[cfg(test)]
     pub(crate) fn from_networks(
         cfg: &Config,
         vpn_networks: &[IpNet],
+        now: Now,
+    ) -> Result<Lighthouse, LighthouseError> {
+        Self::from_parts(cfg, vpn_networks, &Aliases::EMPTY, now)
+    }
+
+    pub(crate) fn from_parts(
+        cfg: &Config,
+        vpn_networks: &[IpNet],
+        aliases: &Aliases,
         now: Now,
     ) -> Result<Lighthouse, LighthouseError> {
         let am_lighthouse = cfg.lighthouse.am_lighthouse;
@@ -182,6 +200,7 @@ impl Lighthouse {
         let filter = Arc::new(Filter {
             remote_allow: ArcSwap::from_pointee(RemoteAllowList::default()),
             vpn_networks: vpn_networks.to_vec(),
+            aliases: aliases.clone(),
         });
         let mut lh = Lighthouse {
             am_lighthouse,

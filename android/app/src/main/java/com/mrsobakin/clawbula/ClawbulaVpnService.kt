@@ -24,6 +24,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
+import android.system.OsConstants
 import android.util.Log
 import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
@@ -184,6 +185,8 @@ class ClawbulaVpnService : VpnService() {
             .setMtu(tun.mtu)
             .setConfigureIntent(activityIntent())
         tun.addresses.forEach { b.addAddress(it.address, it.prefix) }
+        // A mesh-only IPv4 VPN must not block IPv6 outside it; a full IPv4 tunnel keeps it blocked.
+        if (tun.allowIpv6) b.allowFamily(OsConstants.AF_INET6)
         tun.dns.forEach { b.addDnsServer(it) }
         tun.searchDomains.forEach { b.addSearchDomain(it) }
         // Route dummy DNS addresses into the TUN so the node intercepts all DNS queries.

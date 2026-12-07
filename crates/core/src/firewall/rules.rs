@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use ipnet::IpNet;
 
 use super::prefix::Prefix;
-use super::{FirewallError, PORT_ANY, PORT_FRAGMENT, PeerInfo};
+use super::{Canon, FirewallError, PORT_ANY, PORT_FRAGMENT, PeerInfo};
 use crate::packet::{
     IP_PROTOCOL_ICMP, IP_PROTOCOL_ICMPV6, IP_PROTOCOL_TCP, IP_PROTOCOL_UDP, ParsedPacket,
 };
@@ -37,14 +37,20 @@ pub(crate) struct FirewallTable {
 }
 
 impl FirewallTable {
-    pub fn matches(&self, p: &ParsedPacket, incoming: bool, peer: &PeerInfo<'_>) -> bool {
-        if self.any_proto.matches(p, incoming, peer) {
+    pub fn matches(
+        &self,
+        p: &ParsedPacket,
+        c: &Canon,
+        incoming: bool,
+        peer: &PeerInfo<'_>,
+    ) -> bool {
+        if self.any_proto.matches(p, c, incoming, peer) {
             return true;
         }
         match p.protocol {
-            IP_PROTOCOL_TCP => self.tcp.matches(p, incoming, peer),
-            IP_PROTOCOL_UDP => self.udp.matches(p, incoming, peer),
-            IP_PROTOCOL_ICMP | IP_PROTOCOL_ICMPV6 => self.icmp.matches(p, incoming, peer),
+            IP_PROTOCOL_TCP => self.tcp.matches(p, c, incoming, peer),
+            IP_PROTOCOL_UDP => self.udp.matches(p, c, incoming, peer),
+            IP_PROTOCOL_ICMP | IP_PROTOCOL_ICMPV6 => self.icmp.matches(p, c, incoming, peer),
             _ => false,
         }
     }
@@ -97,17 +103,31 @@ impl FirewallPort {
         &self.ranges
     }
 
-    fn single_port_matches(&self, port: i32, p: &ParsedPacket, peer: &PeerInfo<'_>) -> bool {
-        self.ports.get(&port).is_some_and(|ca| ca.matches(p, peer))
+    fn single_port_matches(
+        &self,
+        port: i32,
+        p: &ParsedPacket,
+        c: &Canon,
+        peer: &PeerInfo<'_>,
+    ) -> bool {
+        self.ports
+            .get(&port)
+            .is_some_and(|ca| ca.matches(p, c, peer))
     }
 
-    pub fn matches(&self, p: &ParsedPacket, incoming: bool, peer: &PeerInfo<'_>) -> bool {
+    pub fn matches(
+        &self,
+        p: &ParsedPacket,
+        c: &Canon,
+        incoming: bool,
+        peer: &PeerInfo<'_>,
+    ) -> bool {
         if self.ports.is_empty() && self.ranges.is_empty() {
             return false;
         }
         // ICMP port numbers are only used for conntrack, never filtered on.
         if p.protocol == IP_PROTOCOL_ICMP || p.protocol == IP_PROTOCOL_ICMPV6 {
-            return self.single_port_matches(PORT_ANY, p, peer);
+            return self.single_port_matches(PORT_ANY, p, c, peer);
         }
         let port = if p.fragment {
             PORT_FRAGMENT
@@ -116,18 +136,18 @@ impl FirewallPort {
         } else {
             p.remote_port as i32
         };
-        if self.single_port_matches(port, p, peer) {
+        if self.single_port_matches(port, p, c, peer) {
             return true;
         }
         if port > PORT_ANY
             && self
                 .ranges
                 .iter()
-                .any(|(s, e, ca)| *s <= port && port <= *e && ca.matches(p, peer))
+                .any(|(s, e, ca)| *s <= port && port <= *e && ca.matches(p, c, peer))
         {
             return true;
         }
-        self.single_port_matches(PORT_ANY, p, peer)
+        self.single_port_matches(PORT_ANY, p, c, peer)
     }
 }
 
@@ -152,13 +172,13 @@ impl FirewallCa {
             .add_rule(t, d)
     }
 
-    fn matches(&self, p: &ParsedPacket, peer: &PeerInfo<'_>) -> bool {
-        if self.any.as_ref().is_some_and(|r| r.matches(p, peer)) {
+    fn matches(&self, p: &ParsedPacket, c: &Canon, peer: &PeerInfo<'_>) -> bool {
+        if self.any.as_ref().is_some_and(|r| r.matches(p, c, peer)) {
             return true;
         }
         self.ca_shas
             .get(peer.issuer)
-            .is_some_and(|r| r.matches(p, peer))
+            .is_some_and(|r| r.matches(p, c, peer))
     }
 }
 
@@ -219,28 +239,28 @@ impl FirewallRule {
         Ok(())
     }
 
-    fn matches(&self, p: &ParsedPacket, peer: &PeerInfo<'_>) -> bool {
-        if self.any.as_ref().is_some_and(|lc| lc.matches(p.local_addr)) {
+    fn matches(&self, p: &ParsedPacket, c: &Canon, peer: &PeerInfo<'_>) -> bool {
+        let local = |lc: &LocalCidr| {
+            lc.matches(p.local_addr) || (c.local != p.local_addr && lc.matches(c.local))
+        };
+        if self.any.as_ref().is_some_and(local) {
             return true;
         }
         for (gs, lc) in &self.groups {
             if !gs.is_empty()
                 && gs.iter().all(|g| peer.groups.iter().any(|pg| pg == g))
-                && lc.matches(p.local_addr)
+                && local(lc)
             {
                 return true;
             }
         }
-        if self
-            .hosts
-            .get(peer.name)
-            .is_some_and(|lc| lc.matches(p.local_addr))
-        {
+        if self.hosts.get(peer.name).is_some_and(local) {
             return true;
         }
-        self.cidr
-            .iter()
-            .any(|(n, lc)| n.contains(p.remote_addr) && lc.matches(p.local_addr))
+        self.cidr.iter().any(|(n, lc)| {
+            (n.contains(p.remote_addr) || (c.remote != p.remote_addr && n.contains(c.remote)))
+                && local(lc)
+        })
     }
 }
 

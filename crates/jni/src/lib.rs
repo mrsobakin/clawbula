@@ -224,7 +224,7 @@ pub fn tun_settings(toml: &str) -> Result<String, String> {
     let mut intercept: Vec<IpAddr> = Vec::new();
     if dns_tapped(&cfg) {
         // Advertise one intercept DNS address per IP family configured on the TUN.
-        let nets = node.tun_settings().networks;
+        let nets = node.tun_settings().addresses();
         let has = |a: &IpAddr| nets.iter().any(|n| n.addr().is_ipv4() == a.is_ipv4());
         intercept.extend(clawbula_net::DNS_TAP_ADDRS.iter().filter(|a| has(a)));
         if !cfg.dns.suffix.is_empty() && !search.contains(&cfg.dns.suffix) {
@@ -240,21 +240,29 @@ pub fn tun_settings(toml: &str) -> Result<String, String> {
 ///
 /// ```json
 /// {"name": "phone", "mtu": 1300, "disabled": false,
-///  "addresses": ["10.1.0.5/16"],
-///  "routes": ["10.1.0.0/16", "192.168.50.0/24"]}
+///  "addresses": ["10.1.0.5/16", "fd42::a01:5/112"],
+///  "routes": ["10.1.0.0/16", "fd42::a01:0/112", "192.168.50.0/24"],
+///  "allow_ipv6": false}
 /// ```
 ///
 /// [`tun_settings`] augments this object with `included_apps`, `excluded_apps`,
 /// `dns`, `search_domains`, and `dns_intercept` (populated when [`dns_tapped`]
 /// is true, which also appends the DNS suffix to `search_domains`).
 ///
-/// `addresses` retain host bits from the certificate. `routes` deduplicates
-/// certificate networks, `tun.routes`, and installed `tun.unsafe_routes` with
-/// host bits masked off (required by `VpnService.Builder`). Per-route MTUs are
-/// ignored because `VpnService.Builder` only accepts a single interface MTU.
+/// `addresses` retain host bits from the certificate and include the derived
+/// IPv6 alias. `routes` deduplicates those networks, `tun.routes`, and
+/// installed `tun.unsafe_routes` with host bits masked off (required by
+/// `VpnService.Builder`). Per-route MTUs are ignored because
+/// `VpnService.Builder` only accepts a single interface MTU.
+///
+/// `allow_ipv6` asks for `allowFamily(AF_INET6)`: without an IPv6 address
+/// the builder blocks IPv6, which only a full IPv4 tunnel wants. A full IPv4
+/// tunnel with an IPv6 address (the alias) but no IPv6 default also routes
+/// `::/0` into the TUN, so internet IPv6 fails closed there.
 pub fn tun_settings_json(ts: &TunSettings, name: &str) -> Value {
     let mut routes: Vec<String> = Vec::new();
-    let nets = ts.networks.iter().map(|n| n.trunc());
+    let addresses = ts.addresses();
+    let nets = addresses.iter().map(|n| n.trunc());
     let extra = ts
         .all_routes()
         .into_iter()
@@ -266,12 +274,29 @@ pub fn tun_settings_json(ts: &TunSettings, name: &str) -> Value {
             routes.push(r);
         }
     }
+    let v6 = addresses.iter().any(|n| n.addr().is_ipv6());
+    let full = |v4: bool| {
+        ts.all_routes()
+            .iter()
+            .any(|r| r.install && r.cidr.prefix_len() == 0 && r.cidr.addr().is_ipv4() == v4)
+    };
+    let (v4_full, v6_full) = (full(true), full(false));
+    // With an IPv6 address the builder no longer blocks IPv6, so an IPv4
+    // full tunnel pulls internet IPv6 in itself: the node drops it as
+    // unroutable instead of it bypassing the VPN.
+    if v4_full && !v6_full && v6 {
+        let any6 = "::/0".to_string();
+        if !routes.contains(&any6) {
+            routes.push(any6);
+        }
+    }
     json!({
         "name": name,
         "mtu": ts.mtu,
         "disabled": ts.disabled,
-        "addresses": ts.networks.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+        "addresses": addresses.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
         "routes": routes,
+        "allow_ipv6": !v6 && !v4_full,
     })
 }
 
@@ -817,22 +842,26 @@ mod tests {
         );
     }
 
-    use clawbula_core::cert::test_helpers::{new_test_ca, new_test_cert};
+    use clawbula_core::cert::test_helpers::{new_test_ca_derived, new_test_cert};
 
     const PSK: &str = "[psk]\nkeys = [\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"]\n";
 
     fn inline_config() -> String {
         let now = Now::system().unix_secs();
-        let ca = new_test_ca(now - 60, now + 3600, &[], &[], &[]);
+        let ca = new_test_ca_derived(
+            now - 60,
+            now + 3600,
+            &["10.0.0.0/8".parse().unwrap()],
+            &[],
+            &[],
+            Some("fd42::/96".parse().unwrap()),
+        );
         let host = new_test_cert(
             &ca,
             "phone",
             now - 60,
             now + 1800,
-            &[
-                "10.1.0.5/16".parse().unwrap(),
-                "fd00:1::5/64".parse().unwrap(),
-            ],
+            &["10.1.0.5/16".parse().unwrap()],
             &[],
             &[],
         );
@@ -867,16 +896,17 @@ mod tests {
         assert_eq!(got["name"], "phone");
         assert_eq!(got["mtu"], 1280);
         assert_eq!(got["disabled"], false);
-        assert_eq!(got["addresses"], json!(["10.1.0.5/16", "fd00:1::5/64"]));
+        assert_eq!(got["addresses"], json!(["10.1.0.5/16", "fd42::a01:5/112"]));
         assert_eq!(
             got["routes"],
             json!([
                 "10.1.0.0/16",
-                "fd00:1::/64",
+                "fd42::a01:0/112",
                 "10.1.200.0/24",
                 "192.168.50.0/24"
             ])
         );
+        assert_eq!(got["allow_ipv6"], false, "the alias is an IPv6 address");
         assert_eq!(got["included_apps"], json!([]));
         assert_eq!(got["excluded_apps"], json!([]));
         assert_eq!(got["dns"], json!([]));
@@ -898,6 +928,48 @@ mod tests {
         let got: Value =
             serde_json::from_str(&tun_settings(&format!("{dns}{zone}")).unwrap()).unwrap();
         assert_eq!(got["dns_intercept"], json!([]));
+        // Opting out of the alias leaves a v4-only split tunnel that must not block IPv6.
+        let v4 = toml.replace("[tun]\n", "[tun]\nipv6 = false\n");
+        let got: Value =
+            serde_json::from_str(&tun_settings(&format!("{v4}{zone}")).unwrap()).unwrap();
+        assert_eq!(got["addresses"], json!(["10.1.0.5/16"]));
+        assert_eq!(
+            got["routes"],
+            json!(["10.1.0.0/16", "10.1.200.0/24", "192.168.50.0/24"])
+        );
+        assert_eq!(got["allow_ipv6"], true);
+        assert_eq!(got["dns_intercept"], json!(["100.100.100.53"]));
+        // A full IPv4 tunnel keeps the builder's IPv6 block.
+        let full =
+            format!("{v4}[[tun.unsafe_routes]]\nroute = \"0.0.0.0/0\"\nvia = \"10.1.0.1\"\n");
+        let got: Value = serde_json::from_str(&tun_settings(&full).unwrap()).unwrap();
+        assert_eq!(got["allow_ipv6"], false);
+        assert!(!got["routes"].as_array().unwrap().contains(&json!("::/0")));
+        // With the alias, the builder no longer blocks IPv6: a full IPv4
+        // tunnel routes ::/0 into the TUN so non-VPN IPv6 cannot bypass it,
+        // while the alias network keeps its own route.
+        let full_alias =
+            format!("{toml}[[tun.unsafe_routes]]\nroute = \"0.0.0.0/0\"\nvia = \"10.1.0.1\"\n");
+        let got: Value = serde_json::from_str(&tun_settings(&full_alias).unwrap()).unwrap();
+        assert_eq!(got["allow_ipv6"], false);
+        assert_eq!(got["addresses"], json!(["10.1.0.5/16", "fd42::a01:5/112"]));
+        assert_eq!(
+            got["routes"],
+            json!([
+                "10.1.0.0/16",
+                "fd42::a01:0/112",
+                "10.1.200.0/24",
+                "192.168.50.0/24",
+                "0.0.0.0/0",
+                "::/0"
+            ])
+        );
+        // An IPv6 default of its own is left as is.
+        let both =
+            format!("{full_alias}[[tun.unsafe_routes]]\nroute = \"::/0\"\nvia = \"10.1.0.1\"\n");
+        let got: Value = serde_json::from_str(&tun_settings(&both).unwrap()).unwrap();
+        let routes = got["routes"].as_array().unwrap();
+        assert_eq!(routes.iter().filter(|r| *r == "::/0").count(), 1);
         let bare = format!("{toml}[dns]\nenabled = true\n");
         let got: Value = serde_json::from_str(&tun_settings(&bare).unwrap()).unwrap();
         assert_eq!(got["dns_intercept"], json!([]));

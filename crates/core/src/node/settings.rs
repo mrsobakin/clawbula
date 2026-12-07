@@ -2,15 +2,16 @@
 //! [`ListenSettings`]) and runtime data/control knobs ([`RuntimeSettings`],
 //! [`HandshakeConfig`]).
 
+use std::borrow::Cow;
 use std::net::IpAddr;
 use std::time::Duration;
 
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv6Net};
 
 use super::routes::{Route, RouteError, check_mtu, parse_routes, parse_unsafe_routes};
 use crate::config::Config;
 use crate::obfs::Junk;
-use crate::overlay::Overlay;
+use crate::overlay::{Aliases, Overlay};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunSettings {
@@ -22,6 +23,9 @@ pub struct TunSettings {
     pub tx_queue_len: u32,
     /// Certificate VPN networks assigned to the device.
     pub networks: Vec<IpNet>,
+    /// Our derived IPv6 alias, also assigned unless `tun.ipv6` is false
+    /// (best effort: skipped where the OS has IPv6 disabled).
+    pub alias: Option<Ipv6Net>,
     /// In-overlay routes with custom MTUs (`tun.routes`).
     pub routes: Vec<Route>,
     /// External routes forwarded through overlay gateways (`tun.unsafe_routes`).
@@ -36,21 +40,24 @@ pub struct TunSettings {
 
 impl TunSettings {
     /// Builds TUN settings from `cfg`, validating `tun.routes` against `networks`
-    /// and excluding `overlay` from `tun.unsafe_routes`.
+    /// (and `alias`) and excluding `overlay` from `tun.unsafe_routes`.
     pub fn from_config(
         cfg: &Config,
         networks: &[IpNet],
+        alias: Option<Ipv6Net>,
         overlay: &Overlay,
     ) -> Result<TunSettings, RouteError> {
         let t = &cfg.tun;
         check_mtu(t.mtu)?;
+        let alias = effective_alias(cfg, alias);
         let s = TunSettings {
             disabled: t.disabled,
             name: t.dev.clone().filter(|n| !n.is_empty()),
             mtu: t.mtu,
             tx_queue_len: t.tx_queue,
             networks: networks.to_vec(),
-            routes: parse_routes(&t.routes, networks)?,
+            alias,
+            routes: parse_routes(&t.routes, &addresses(networks, alias))?,
             unsafe_routes: parse_unsafe_routes(&t.unsafe_routes, overlay)?,
             routines: cfg.routines,
             route_table: t.route_table,
@@ -63,9 +70,8 @@ impl TunSettings {
     /// Rejects IPv6 MTUs below 1280 upfront so reloads fail cleanly before
     /// Linux disables IPv6 on the TUN device and leaks traffic via main.
     fn check_ipv6_mtu(&self) -> Result<(), RouteError> {
-        const IPV6_MIN_MTU: u32 = 1280;
         let routes = self.all_routes();
-        let v6_networks = self.networks.iter().any(|n| n.addr().is_ipv6());
+        let v6_networks = self.addresses().iter().any(|n| n.addr().is_ipv6());
         let v6_routes: Vec<&Route> = routes.iter().filter(|r| r.cidr.addr().is_ipv6()).collect();
         if self.disabled || (!v6_networks && v6_routes.is_empty()) {
             return Ok(());
@@ -88,12 +94,88 @@ impl TunSettings {
         Ok(())
     }
 
+    /// The addresses for the device: the certificate networks, then the
+    /// alias.
+    pub fn addresses(&self) -> Vec<IpNet> {
+        addresses(&self.networks, self.alias)
+    }
+
     /// In the order they are programmed.
     pub fn all_routes(&self) -> Vec<Route> {
         let mut v = self.routes.clone();
         v.extend(self.unsafe_routes.iter().cloned());
         v
     }
+}
+
+/// IPv6 needs an MTU of at least this on the device.
+const IPV6_MIN_MTU: u32 = 1280;
+
+/// Our derived alias as the node uses it: left out with `tun.ipv6 = false`,
+/// and (with a warning) when `tun.mtu` is below the IPv6 minimum, so an
+/// IPv4 host still starts when its CA adds `derivedV6`. A disabled TUN has
+/// no MTU to respect.
+fn effective_alias(cfg: &Config, alias: Option<Ipv6Net>) -> Option<Ipv6Net> {
+    let t = &cfg.tun;
+    let alias = alias.filter(|_| t.ipv6)?;
+    if !t.disabled && t.mtu < IPV6_MIN_MTU {
+        tracing::warn!(
+            alias = %alias,
+            mtu = t.mtu,
+            "tun.mtu is below the IPv6 minimum of {IPV6_MIN_MTU}: leaving out the derived IPv6 alias (raise tun.mtu, or set tun.ipv6 = false to silence this)"
+        );
+        return None;
+    }
+    Some(alias)
+}
+
+fn addresses(networks: &[IpNet], alias: Option<Ipv6Net>) -> Vec<IpNet> {
+    networks
+        .iter()
+        .copied()
+        .chain(alias.map(IpNet::V6))
+        .collect()
+}
+
+/// `cfg` with derived aliases in host address positions
+/// (`static_host_map` keys, `lighthouse.hosts`, `tun.unsafe_routes` gateways)
+/// mapped to their IPv4 addresses. Peers are known by their certificate's
+/// address, so a config written with aliases (or kept from before a CA
+/// added `derivedV6`) would otherwise name hosts nobody has. A
+/// `static_host_map` alias and IPv4 key for one host merge.
+pub(crate) fn canonical_config<'a>(cfg: &'a Config, aliases: &Aliases) -> Cow<'a, Config> {
+    if aliases.is_empty() {
+        return Cow::Borrowed(cfg);
+    }
+    let canon = |what: &str, a: IpAddr| {
+        let c = aliases.canonical(a);
+        if c != a {
+            tracing::info!(addr = %a, canonical = %c, "{what} names a derived IPv6 alias, using its IPv4 address");
+        }
+        c
+    };
+    let mut out = cfg.clone();
+    out.static_host_map.clear();
+    for (vpn, addrs) in &cfg.static_host_map {
+        out.static_host_map
+            .entry(canon("static_host_map", *vpn))
+            .or_default()
+            .extend(addrs.iter().cloned());
+    }
+    let mut hosts: Vec<IpAddr> = Vec::with_capacity(cfg.lighthouse.hosts.len());
+    for h in &cfg.lighthouse.hosts {
+        let h = canon("lighthouse.hosts", *h);
+        if !hosts.contains(&h) {
+            hosts.push(h);
+        }
+    }
+    out.lighthouse.hosts = hosts;
+    for r in &mut out.tun.unsafe_routes {
+        for g in &mut r.via.0 {
+            g.gateway = canon("tun.unsafe_routes via", g.gateway);
+        }
+    }
+    Cow::Owned(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,7 +337,7 @@ port = 31443
 read_buffer = 1048576
 "#);
         let nets = vec!["10.0.0.1/24".parse().unwrap()];
-        let t = TunSettings::from_config(&c, &nets, &Overlay::new(nets.clone())).unwrap();
+        let t = TunSettings::from_config(&c, &nets, None, &Overlay::new(nets.clone())).unwrap();
         assert_eq!(t.name.as_deref(), Some("clawbula1"));
         assert_eq!(t.mtu, 1400);
         assert_eq!(t.tx_queue_len, 100);
@@ -269,7 +351,7 @@ read_buffer = 1048576
         assert_eq!(l.batch, 64);
         assert_eq!(l.read_buffer, 1048576);
         assert_eq!(l.routines, 2);
-        let d = TunSettings::from_config(&cfg(""), &nets, &Overlay::EMPTY).unwrap();
+        let d = TunSettings::from_config(&cfg(""), &nets, None, &Overlay::EMPTY).unwrap();
         assert_eq!(d.name, None);
         assert_eq!(d.mtu, 1300);
         assert_eq!(d.tx_queue_len, 500);
@@ -278,7 +360,7 @@ read_buffer = 1048576
             "fd00::1/64".parse().unwrap(),
         ];
         let t = |toml: &str, n: &[IpNet]| {
-            TunSettings::from_config(&cfg(toml), n, &Overlay::new(n.to_vec()))
+            TunSettings::from_config(&cfg(toml), n, None, &Overlay::new(n.to_vec()))
         };
         assert!(t("[tun]\nmtu = 1280", &v6).is_ok());
         let e = t("[tun]\nmtu = 1200", &v6).unwrap_err().0;
@@ -307,6 +389,83 @@ read_buffer = 1048576
         assert!(e.contains("fd00::/80"), "{e}");
         let l = ListenSettings::from_config(&cfg("[listen]\nhost = \"::ffff:1.2.3.4\""));
         assert_eq!(l.host, "1.2.3.4".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn tun_alias() {
+        let nets: Vec<IpNet> = vec!["10.0.0.1/24".parse().unwrap()];
+        let alias: Ipv6Net = "fd42::a00:1/120".parse().unwrap();
+        let t = |toml: &str| {
+            TunSettings::from_config(&cfg(toml), &nets, Some(alias), &Overlay::new(nets.clone()))
+        };
+        let s = t("").unwrap();
+        assert_eq!(s.alias, Some(alias));
+        assert_eq!(s.addresses(), vec![nets[0], IpNet::V6(alias)]);
+        let in_alias = "routes = [{ mtu = 1400, route = \"fd42::a00:80/121\" }]";
+        assert!(t(&format!("[tun]\n{in_alias}")).is_ok());
+        // Below the IPv6 MTU the alias is left out (with a warning) rather
+        // than failing startup.
+        let low = t("[tun]\nmtu = 1200").unwrap();
+        assert_eq!(low.alias, None);
+        assert_eq!(low.addresses(), nets);
+        assert!(t(&format!("[tun]\nmtu = 1200\n{in_alias}")).is_err());
+        assert_eq!(t("[tun]\nmtu = 1280").unwrap().alias, Some(alias));
+        // A disabled TUN keeps it: no device MTU applies.
+        let disabled = t("[tun]\nmtu = 1200\ndisabled = true").unwrap();
+        assert_eq!(disabled.alias, Some(alias));
+        let off = t("[tun]\nmtu = 1200\nipv6 = false").unwrap();
+        assert_eq!(off.alias, None);
+        assert_eq!(off.addresses(), nets);
+        // Opted out, the alias network is no longer ours to route.
+        assert!(t(&format!("[tun]\nipv6 = false\n{in_alias}")).is_err());
+    }
+
+    #[test]
+    fn config_aliases_are_canonical() {
+        let mut prefix = [0u8; 12];
+        prefix[..4].copy_from_slice(&[0xfd, 0x42, 0, 1]);
+        let aliases = Aliases::new(vec![(prefix, vec!["10.0.0.0/16".parse().unwrap()])]);
+        let c = cfg(concat!(
+            "[static_host_map]\n",
+            "\"fd42:1::a00:1\" = [\"1.1.1.1:1\"]\n",
+            "\"10.0.0.1\" = [\"2.2.2.2:2\"]\n",
+            "\"fd42:1::a00:2\" = [\"3.3.3.3:3\"]\n",
+            "\"fd42:1::a01:0:1\" = [\"4.4.4.4:4\"]\n",
+            "[lighthouse]\nhosts = [\"fd42:1::a00:1\", \"10.0.0.1\", \"fd42:1::a00:2\"]\n",
+            "[[tun.unsafe_routes]]\nroute = \"192.168.0.0/24\"\nvia = \"fd42:1::a00:3\"\n",
+            "[[tun.unsafe_routes]]\nroute = \"192.168.1.0/24\"\n",
+            "via = [{ gateway = \"fd42:1::a00:4\", weight = 2 }, { gateway = \"10.0.0.5\" }]\n",
+        ));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let out = canonical_config(&c, &aliases);
+        let keys: Vec<IpAddr> = out.static_host_map.keys().copied().collect();
+        // An address outside the prefix's IPv4 networks stays as it is.
+        assert_eq!(
+            keys,
+            [ip("10.0.0.1"), ip("10.0.0.2"), ip("fd42:1::a01:0:1")]
+        );
+        let mut merged = out.static_host_map[&ip("10.0.0.1")].clone();
+        merged.sort();
+        assert_eq!(merged, ["1.1.1.1:1", "2.2.2.2:2"]);
+        assert_eq!(out.lighthouse.hosts, [ip("10.0.0.1"), ip("10.0.0.2")]);
+        let gws: Vec<Vec<(IpAddr, u32)>> = out
+            .tun
+            .unsafe_routes
+            .iter()
+            .map(|r| r.via.0.iter().map(|g| (g.gateway, g.weight)).collect())
+            .collect();
+        assert_eq!(
+            gws,
+            [
+                vec![(ip("10.0.0.3"), 1)],
+                vec![(ip("10.0.0.4"), 2), (ip("10.0.0.5"), 1)]
+            ]
+        );
+        // Without aliases nothing changes (nor is copied).
+        assert!(matches!(
+            canonical_config(&c, &Aliases::EMPTY),
+            Cow::Borrowed(_)
+        ));
     }
 
     #[test]

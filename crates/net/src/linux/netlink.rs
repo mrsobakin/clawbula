@@ -62,6 +62,8 @@ pub(crate) const RTPROT_CLAWBULA: u8 = 176;
 pub(crate) const RT_SCOPE_UNIVERSE: u8 = 0;
 pub(crate) const RT_SCOPE_LINK: u8 = 253;
 pub(crate) const RTN_UNICAST: u8 = 1;
+/// `RTN_UNREACHABLE`: fail lookups with `EHOSTUNREACH`.
+pub(crate) const RTN_UNREACHABLE: u8 = 7;
 /// `RTN_THROW`: stop searching this table and continue to the next policy rule.
 pub(crate) const RTN_THROW: u8 = 9;
 
@@ -1325,7 +1327,7 @@ mod tests {
         };
         assert!(parse(&other).is_empty());
         let unreachable = KernelRoute {
-            rtype: 7, // RTN_UNREACHABLE
+            rtype: RTN_UNREACHABLE,
             ..r.clone()
         };
         assert!(parse(&unreachable).is_empty());

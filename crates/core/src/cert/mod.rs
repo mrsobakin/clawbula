@@ -5,23 +5,34 @@
 //! ```text
 //! Certificate ::= SEQUENCE {
 //!     details   [0] Details,
-//!     publicKey [1] OCTET STRING,
-//!     signature [2] OCTET STRING   -- over details || publicKey
+//!     publicKey [1] OCTET STRING OPTIONAL,  -- absent: a key-less revocation
+//!     signature [2] OCTET STRING            -- over details || publicKey
 //! }
 //! Details ::= SEQUENCE {
 //!     name [0], networks [1], unsafeNetworks [2], groups [3], isCA [4],
-//!     notBefore [5], notAfter [6], issuer [7], critical [8], ...
+//!     notBefore [5], notAfter [6], issuer [7], critical [8],
+//!     derivedV6 [9] OCTET STRING OPTIONAL,  -- CA only: a /96 IPv6 prefix
+//!     ...
 //! }
 //! ```
 //!
-//! CAs sign with Ed25519, hosts use X25519 keys.
+//! CAs sign with Ed25519, hosts use X25519 keys. A host certificate has
+//! exactly one network. A host certificate without a public key is a
+//! revocation: it parses, but nothing that needs a key accepts it
+//! ([`CertError::EmptyPublicKey`]).
 //!
-//! Parsing is strict: minimal DER and valid UTF-8 names and groups, else
-//! [`CertError::BadFormat`]. Unknown trailing `Details` fields are ignored
-//! while remaining covered by the signature for forward compatibility. The
+//! Parsing is strict and every certificate has one encoding: minimal DER,
+//! no trailing data, an absent rather than empty public key, valid UTF-8
+//! names and groups, else [`CertError::BadFormat`]. Unknown trailing
+//! `Details` fields (in ascending tag number order) are ignored while
+//! remaining covered by the signature for forward compatibility. The
 //! `critical` extension holds restrictions a node must understand to safely
 //! use the certificate; because this version defines none, its presence
 //! returns [`CertError::UnknownCritical`].
+//!
+//! `derivedV6` gives every IPv4 host `v4/m` of the CA the IPv6 alias
+//! `(prefix | v4) / (96 + m)` ([`derive_v6`]). The prefix lies outside the
+//! CA's networks so no IPv6 host certificate can claim an alias.
 
 mod ca_pool;
 mod der;
@@ -32,14 +43,16 @@ pub mod test_helpers;
 
 #[cfg(test)]
 mod fixture_tests;
+#[cfg(test)]
+mod hardening_tests;
 
 use std::cmp::Ordering;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
-pub use ca_pool::{CaPool, CaPoolLoad, CachedCertificate, check_ca_constraints};
+pub use ca_pool::{CaPool, CaPoolLoad, CachedCertificate, SkippedCa, check_ca_constraints};
 pub use error::CertError;
 pub use pem::*;
 pub use sign::{TbsCertificate, ed25519_keypair, x25519_keypair};
@@ -62,12 +75,24 @@ pub const TAG_DETAILS_NOT_BEFORE: u8 = 5 | CLASS_CONTEXT_SPECIFIC;
 pub const TAG_DETAILS_NOT_AFTER: u8 = 6 | CLASS_CONTEXT_SPECIFIC;
 pub const TAG_DETAILS_ISSUER: u8 = 7 | CLASS_CONTEXT_SPECIFIC;
 pub const TAG_DETAILS_CRITICAL: u8 = 8 | CLASS_CONSTRUCTED | CLASS_CONTEXT_SPECIFIC;
+pub const TAG_DETAILS_DERIVED_V6: u8 = 9 | CLASS_CONTEXT_SPECIFIC;
 
 pub const MAX_CERTIFICATE_SIZE: usize = 65536;
+/// Canonical DER size limit for host certificates, so the handshake
+/// messages carrying them always fit their datagrams.
+pub const MAX_CERT_DER: usize = 680;
+/// Most CAs a pool trusts (for rotation, not isolation).
+pub const MAX_CAS: usize = 8;
+/// Octets of a `derivedV6` prefix (a /96).
+pub const DERIVED_V6_LEN: usize = 12;
 /// Maximum length of the name (a realistic DNS name).
 pub const MAX_NAME_LENGTH: usize = 253;
 /// 16 address bytes plus one prefix length byte.
 pub const MAX_NETWORK_LENGTH: usize = 17;
+/// Ed25519 signature length. Parsing requires exactly this so the
+/// fingerprint preimage `details || publicKey || signature` splits one way
+/// only: a key-less certificate can never collide with a keyed one.
+pub const SIGNATURE_LEN: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct Details {
@@ -82,6 +107,7 @@ struct Details {
     not_after: i64,
     /// Hex encoded issuer fingerprint, empty for CAs.
     issuer: String,
+    derived_v6: Option<[u8; DERIVED_V6_LEN]>,
 }
 
 /// A parsed, structurally valid certificate. Nothing about trust is
@@ -140,26 +166,79 @@ pub(crate) fn prefix_covers(outer: &IpNet, inner: &IpNet) -> bool {
     contains && outer.prefix_len() <= inner.prefix_len()
 }
 
-/// Checks the key and networks; returns the networks sorted.
+fn overlaps(a: &IpNet, b: &IpNet) -> bool {
+    let (a, b) = (a.trunc(), b.trunc());
+    a.contains(&b) || b.contains(&a)
+}
+
+/// The /96 network of a `derivedV6` prefix.
+pub fn derived_v6_net(prefix: &[u8; DERIVED_V6_LEN]) -> Ipv6Net {
+    let mut a = [0u8; 16];
+    a[..DERIVED_V6_LEN].copy_from_slice(prefix);
+    Ipv6Net::new(Ipv6Addr::from(a), 96).expect("96 is a valid prefix length")
+}
+
+/// The IPv6 alias of `v4` under `prefix`: `(prefix | v4) / (96 + len)`,
+/// host bits kept.
+pub fn derive_v6(prefix: &[u8; DERIVED_V6_LEN], v4: Ipv4Net) -> Ipv6Net {
+    let mut a = [0u8; 16];
+    a[..DERIVED_V6_LEN].copy_from_slice(prefix);
+    a[DERIVED_V6_LEN..].copy_from_slice(&v4.addr().octets());
+    Ipv6Net::new(Ipv6Addr::from(a), 96 + v4.prefix_len()).expect("at most 128")
+}
+
+/// The IPv4 address embedded in `addr` if `addr` lies in `prefix`'s /96.
+pub fn underive_v6(prefix: &[u8; DERIVED_V6_LEN], addr: Ipv6Addr) -> Option<Ipv4Addr> {
+    let o = addr.octets();
+    (o[..DERIVED_V6_LEN] == prefix[..]).then(|| Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+}
+
+/// Checks keys, times, networks and `derivedV6`; returns the networks
+/// sorted. A host key may be absent (a revocation).
 fn validate(
-    is_ca: bool,
+    d: &RawDetails,
     public_key: &[u8],
-    networks: &[RawNet],
-    unsafe_networks: &[RawNet],
+    signature: Option<&[u8]>,
+    ca_only: bool,
 ) -> Result<(Vec<IpNet>, Vec<IpNet>), CertError> {
-    if public_key.is_empty() {
-        return Err(CertError::InvalidPublicKey);
+    let is_ca = d.is_ca;
+    if is_ca {
+        if public_key.is_empty() {
+            return Err(CertError::InvalidPublicKey);
+        }
+    } else {
+        if signature.is_some_and(|s| s.len() != SIGNATURE_LEN) {
+            return Err(CertError::BadFormat);
+        }
+        if !public_key.is_empty() && public_key.len() != 32 {
+            return Err(CertError::InvalidPublicKey);
+        }
     }
-    if !is_ca && networks.is_empty() {
-        return Err(invalid(
-            "non-CA certificate must contain at least 1 network".into(),
-        ));
+    if d.not_before < 0 {
+        return Err(invalid(format!(
+            "notBefore must not be negative: {}",
+            d.not_before
+        )));
+    }
+    if d.not_after <= d.not_before {
+        return Err(invalid(format!(
+            "notAfter ({}) must be after notBefore ({})",
+            d.not_after, d.not_before
+        )));
+    }
+    if !is_ca && d.networks.len() != 1 {
+        return Err(invalid(format!(
+            "non-CA certificate must contain exactly 1 network, has {}",
+            d.networks.len()
+        )));
+    }
+    if ca_only && d.networks.is_empty() {
+        return Err(CertError::named(&d.name, CertError::CaWithoutNetworks));
     }
 
     let mut has_v4 = false;
-    let mut has_v6 = false;
-    let mut nets = Vec::with_capacity(networks.len());
-    for n in networks {
+    let mut nets = Vec::with_capacity(d.networks.len());
+    for n in &d.networks {
         let Some(net) = n else {
             return Err(invalid("invalid network: malformed prefix".into()));
         };
@@ -173,36 +252,86 @@ fn validate(
             return Err(invalid(format!("4in6 networks are not allowed: {net}")));
         }
         has_v4 |= addr.is_ipv4();
-        has_v6 |= addr.is_ipv6();
         nets.push(*net);
     }
     nets.sort_by(cmp_prefix);
     find_duplicate(&nets)?;
 
-    let mut unsafe_nets = Vec::with_capacity(unsafe_networks.len());
-    for n in unsafe_networks {
+    if let Some(p) = &d.derived_v6 {
+        if !is_ca {
+            return Err(invalid(
+                "derivedV6 is only allowed on CA certificates".into(),
+            ));
+        }
+        if !has_v4 {
+            return Err(invalid(
+                "derivedV6 requires an IPv4 network on the CA".into(),
+            ));
+        }
+        let p = derived_v6_net(p);
+        if let Some(r) = reserved_v6(&p) {
+            return Err(invalid(format!("derivedV6 {p} lies in the {r} range")));
+        }
+        let p = IpNet::V6(p);
+        if let Some(n) = nets.iter().find(|n| overlaps(n, &p)) {
+            return Err(invalid(format!(
+                "derivedV6 {p} overlaps the CA network {n}"
+            )));
+        }
+    }
+
+    // IPv6 unsafe networks on an IPv4 host depend on the issuer's
+    // derivedV6, so check_constraints decides those.
+    let mut unsafe_nets = Vec::with_capacity(d.unsafe_networks.len());
+    for n in &d.unsafe_networks {
         let Some(net) = n else {
             return Err(invalid("invalid unsafe network: malformed prefix".into()));
         };
-        if !is_ca {
-            if net.addr().is_ipv6() {
-                if !has_v6 {
-                    return Err(invalid(format!(
-                        "IPv6 unsafe networks require an IPv6 address assignment: {net}"
-                    )));
-                }
-            } else if !has_v4 {
-                return Err(invalid(format!(
-                    "IPv4 unsafe networks require an IPv4 address assignment: {net}"
-                )));
-            }
+        if !is_ca && net.addr().is_ipv4() && !has_v4 {
+            return Err(invalid(format!(
+                "IPv4 unsafe networks require an IPv4 address assignment: {net}"
+            )));
         }
         unsafe_nets.push(*net);
     }
     unsafe_nets.sort_by(cmp_prefix);
     find_duplicate(&unsafe_nets)?;
 
+    // Last, so a CA for a later version (critical extension or PQ key/sig)
+    // is skipped only if it is otherwise well formed: anything else wrong
+    // with it stays fatal.
+    if d.critical {
+        return Err(CertError::UnknownCritical);
+    }
+    if is_ca && public_key.len() != 32 {
+        return Err(CertError::UnsupportedCaKey(public_key.len()));
+    }
+    if signature.is_some_and(|s| s.len() != SIGNATURE_LEN) {
+        return Err(CertError::BadFormat);
+    }
+
     Ok((nets, unsafe_nets))
+}
+
+/// IPv6 ranges a `derivedV6` /96 must stay out of, as (network, name).
+/// Aliases there would collide with addresses the kernel or other
+/// translators already give a meaning.
+const RESERVED_V6: &[(&str, &str)] = &[
+    ("::/96", "unspecified, loopback and IPv4-compatible"),
+    ("::ffff:0:0/96", "IPv4-mapped"),
+    ("64:ff9b::/96", "NAT64 well-known"),
+    ("64:ff9b:1::/48", "NAT64 local-use"),
+    ("fe80::/10", "link-local"),
+    ("ff00::/8", "multicast"),
+];
+
+/// The name of the reserved range `p` overlaps, if any.
+pub fn reserved_v6(p: &Ipv6Net) -> Option<&'static str> {
+    let p = IpNet::V6(*p);
+    RESERVED_V6.iter().find_map(|(r, name)| {
+        let r: IpNet = r.parse().expect("valid reserved range");
+        overlaps(&r, &p).then_some(*name)
+    })
 }
 
 fn marshal_prefix(n: &IpNet) -> Vec<u8> {
@@ -275,6 +404,9 @@ impl Details {
             if let Some(i) = &issuer {
                 b.add_element(TAG_DETAILS_ISSUER, i);
             }
+            if let Some(p) = &self.derived_v6 {
+                b.add_element(TAG_DETAILS_DERIVED_V6, p);
+            }
         });
         Ok(w.into_bytes())
     }
@@ -289,6 +421,9 @@ struct RawDetails {
     not_before: i64,
     not_after: i64,
     issuer: String,
+    derived_v6: Option<[u8; DERIVED_V6_LEN]>,
+    /// A `critical` field is present (this version knows none).
+    critical: bool,
 }
 
 fn read_networks(b: &mut Reader<'_>, tag: u8) -> Result<Vec<RawNet>, CertError> {
@@ -352,11 +487,32 @@ fn unmarshal_details(raw: &[u8]) -> Result<RawDetails, CertError> {
         .ok_or(bad.clone())?;
     let issuer = b
         .read_optional(TAG_DETAILS_ISSUER)
-        .ok_or(bad)?
+        .ok_or(bad.clone())?
         .map(hex::encode)
         .unwrap_or_default();
-    if b.peek_tag(TAG_DETAILS_CRITICAL) {
-        return Err(CertError::UnknownCritical);
+
+    // Trailing fields: tag numbers strictly ascending past issuer [7]. Tag
+    // number 8 is only ever `critical`, 9 only `derivedV6`, in their own
+    // class and form.
+    let mut last = u32::from(TAG_DETAILS_ISSUER & 0x1f);
+    let mut derived_v6 = None;
+    let mut critical = false;
+    while !b.is_empty() {
+        let (tag, el, hl) = b.read_tlv().ok_or(bad.clone())?;
+        if tag.number <= last {
+            return Err(bad);
+        }
+        last = tag.number;
+        let ident = (tag.number < 31).then_some(el[0]);
+        match tag.number {
+            8 if ident == Some(TAG_DETAILS_CRITICAL) => critical = true,
+            9 if ident == Some(TAG_DETAILS_DERIVED_V6) => {
+                derived_v6 =
+                    Some(<[u8; DERIVED_V6_LEN]>::try_from(&el[hl..]).map_err(|_| bad.clone())?);
+            }
+            8 | 9 => return Err(bad),
+            _ => {}
+        }
     }
 
     Ok(RawDetails {
@@ -368,15 +524,9 @@ fn unmarshal_details(raw: &[u8]) -> Result<RawDetails, CertError> {
         not_before,
         not_after,
         issuer,
+        derived_v6,
+        critical,
     })
-}
-
-fn sha256_hex(parts: &[&[u8]]) -> String {
-    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
-    for p in parts {
-        ctx.update(p);
-    }
-    hex::encode(ctx.finish().as_ref())
 }
 
 fn secs(v: i64) -> u64 {
@@ -431,8 +581,39 @@ impl Certificate {
         &self.details.issuer
     }
 
+    /// The CA's `derivedV6` /96 prefix octets.
+    pub fn derived_v6(&self) -> Option<[u8; DERIVED_V6_LEN]> {
+        self.details.derived_v6
+    }
+
+    /// The CA's `derivedV6` prefix as a /96 network.
+    pub fn derived_v6_net(&self) -> Option<Ipv6Net> {
+        self.details.derived_v6.as_ref().map(derived_v6_net)
+    }
+
+    /// Empty for a revocation.
     pub fn public_key(&self) -> &[u8] {
         &self.public_key
+    }
+
+    /// A host certificate without a public key: a revocation of its
+    /// network. Nothing that needs a key accepts it.
+    pub fn is_keyless(&self) -> bool {
+        self.public_key.is_empty()
+    }
+
+    /// Length of [`Certificate::marshal`]'s output.
+    pub fn der_len(&self) -> usize {
+        let mut n = self.raw_details.len() + der::element_len(self.signature.len());
+        if !self.public_key.is_empty() {
+            n += der::element_len(self.public_key.len());
+        }
+        der::element_len(n)
+    }
+
+    /// For a CA: the first 4 bytes of [`Certificate::fingerprint_bytes`].
+    pub fn ca_id(&self) -> [u8; 4] {
+        self.fingerprint_bytes()[..4].try_into().expect("4 bytes")
     }
 
     pub fn signature(&self) -> &[u8] {
@@ -444,9 +625,28 @@ impl Certificate {
         &self.raw_details
     }
 
-    /// Hex sha256 over details, public key and signature.
+    /// SHA-256 over `raw_details || public_key || signature`. Injective
+    /// over certificates because the signature length is fixed.
+    pub fn fingerprint_bytes(&self) -> [u8; 32] {
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        for p in [&self.raw_details, &self.public_key, &self.signature] {
+            ctx.update(p);
+        }
+        ctx.finish().as_ref().try_into().expect("32 bytes")
+    }
+
+    /// Hex of [`Certificate::fingerprint_bytes`].
     pub fn fingerprint(&self) -> String {
-        sha256_hex(&[&self.raw_details, &self.public_key, &self.signature])
+        hex::encode(self.fingerprint_bytes())
+    }
+
+    /// A host certificate's overlay address: its one network's address.
+    /// `None` for a CA.
+    pub fn vpn_addr(&self) -> Option<IpAddr> {
+        if self.details.is_ca {
+            return None;
+        }
+        self.details.networks.first().map(IpNet::addr)
     }
 
     #[cfg(test)]
@@ -478,10 +678,10 @@ impl Certificate {
             .is_ok()
     }
 
-    /// True if `unix_secs` is outside `[not_before, not_after]`.
+    /// True if `unix_secs` is outside `[not_before, not_after)`.
     pub fn expired(&self, unix_secs: u64) -> bool {
         let t = unix_secs as i128;
-        (self.details.not_before as i128) > t || (self.details.not_after as i128) < t
+        t < self.details.not_before as i128 || t >= self.details.not_after as i128
     }
 
     /// Checks that `key` is the private key for this certificate's public
@@ -506,12 +706,14 @@ impl Certificate {
         Ok(())
     }
 
-    /// The DER form, which PEM wraps.
+    /// The DER form, which PEM wraps. A revocation omits `publicKey`.
     pub fn marshal(&self) -> Vec<u8> {
         let mut w = Writer::new();
         w.add_asn1(TAG_SEQUENCE, |b| {
             b.add_bytes(&self.raw_details);
-            b.add_element(TAG_CERT_PUBLIC_KEY, &self.public_key);
+            if !self.public_key.is_empty() {
+                b.add_element(TAG_CERT_PUBLIC_KEY, &self.public_key);
+            }
             b.add_element(TAG_CERT_SIGNATURE, &self.signature);
         });
         w.into_bytes()
@@ -544,31 +746,60 @@ impl Certificate {
 
     /// Parses a full certificate (the PEM payload).
     pub fn unmarshal(b: &[u8]) -> Result<Certificate, CertError> {
-        Self::unmarshal_inner(b, &[])
+        Self::unmarshal_inner(b, &[], false)
+    }
+
+    /// Parses a CA bundle entry: like [`Certificate::unmarshal`], but a
+    /// certificate that is not a CA fails with [`CertError::NotCa`] before
+    /// anything else, so only CAs can be skipped as
+    /// [`CertError::UnknownCritical`] or [`CertError::UnsupportedCaKey`].
+    pub(crate) fn unmarshal_ca(b: &[u8]) -> Result<Certificate, CertError> {
+        Self::unmarshal_inner(b, &[], true)
     }
 
     /// Parses a certificate received in a handshake, taking its public key
     /// from the Noise static key. Fails with [`CertError::CertPubkeyPresent`]
-    /// if `raw` includes an inline public key.
+    /// if `raw` includes an inline public key and with
+    /// [`CertError::EmptyPublicKey`] if the static key is empty.
     pub fn recombine(raw: &[u8], peer_static_public_key: &[u8]) -> Result<Certificate, CertError> {
+        // An empty key would make the parser fall back to an inline key (or
+        // none, a revocation): a handshake certificate always has one.
         if peer_static_public_key.is_empty() {
-            return Err(CertError::NoPeerStaticKey);
+            return Err(CertError::EmptyPublicKey);
         }
         if raw.is_empty() {
             return Err(CertError::NoPayload);
         }
-        Self::unmarshal_inner(raw, peer_static_public_key)
+        Self::unmarshal_inner(raw, peer_static_public_key, false)
     }
 
-    fn unmarshal_inner(b: &[u8], public_key: &[u8]) -> Result<Certificate, CertError> {
+    /// Fails with [`CertError::TooLarge`] for a host certificate over
+    /// [`MAX_CERT_DER`].
+    fn check_size(&self) -> Result<(), CertError> {
+        let n = self.der_len();
+        if !self.details.is_ca && n > MAX_CERT_DER {
+            return Err(CertError::TooLarge(n));
+        }
+        Ok(())
+    }
+
+    fn unmarshal_inner(
+        b: &[u8],
+        public_key: &[u8],
+        ca_only: bool,
+    ) -> Result<Certificate, CertError> {
         let bad = CertError::BadFormat;
         if b.is_empty() || b.len() > MAX_CERTIFICATE_SIZE {
             return Err(bad);
         }
-        let inner = Reader::new(b)
+        let mut outer = Reader::new(b);
+        let inner = outer
             .read(TAG_SEQUENCE)
             .filter(|i| !i.is_empty())
             .ok_or(bad.clone())?;
+        if !outer.is_empty() {
+            return Err(bad);
+        }
         let mut input = Reader::new(inner);
 
         let raw_details = input.read_element(TAG_CERT_DETAILS).ok_or(bad.clone())?;
@@ -579,25 +810,31 @@ impl Certificate {
             }
             public_key
         } else {
-            input
+            match input
                 .read_optional(TAG_CERT_PUBLIC_KEY)
                 .ok_or(bad.clone())?
-                .unwrap_or_default()
+            {
+                // Absent, never empty: one encoding per certificate.
+                Some([]) => return Err(bad),
+                k => k.unwrap_or_default(),
+            }
         };
-        if raw_public_key.is_empty() {
-            return Err(bad);
-        }
 
         let signature = input
             .read(TAG_CERT_SIGNATURE)
             .filter(|s| !s.is_empty())
             .ok_or(bad.clone())?;
+        if !input.is_empty() {
+            return Err(bad);
+        }
 
         let d = unmarshal_details(raw_details)?;
-        let (networks, unsafe_networks) =
-            validate(d.is_ca, raw_public_key, &d.networks, &d.unsafe_networks)?;
+        if ca_only && !d.is_ca {
+            return Err(CertError::named(&d.name, CertError::NotCa));
+        }
+        let (networks, unsafe_networks) = validate(&d, raw_public_key, Some(signature), ca_only)?;
 
-        Ok(Certificate {
+        let c = Certificate {
             details: Details {
                 name: d.name,
                 networks,
@@ -607,11 +844,14 @@ impl Certificate {
                 not_before: d.not_before,
                 not_after: d.not_after,
                 issuer: d.issuer,
+                derived_v6: d.derived_v6,
             },
             raw_details: raw_details.to_vec(),
             public_key: raw_public_key.to_vec(),
             signature: signature.to_vec(),
-        })
+        };
+        c.check_size()?;
+        Ok(c)
     }
 
     /// The certificate as JSON with snake_case keys; times are RFC 3339 UTC.
@@ -621,8 +861,12 @@ impl Certificate {
         }
         let nets = |n: &[IpNet]| list(n.iter().map(|n| json_str(&n.to_string())).collect());
         let groups = list(self.details.groups.iter().map(|g| json_str(g)).collect());
+        let derived = self
+            .derived_v6_net()
+            .map(|n| format!(",\"derived_v6\":{}", json_str(&n.to_string())))
+            .unwrap_or_default();
         format!(
-            "{{\"details\":{{\"name\":{},\"networks\":{},\"unsafe_networks\":{},\"groups\":{},\"is_ca\":{},\"not_before\":{},\"not_after\":{},\"issuer\":{}}},\"fingerprint\":{},\"public_key\":{},\"signature\":{}}}",
+            "{{\"details\":{{\"name\":{},\"networks\":{},\"unsafe_networks\":{},\"groups\":{},\"is_ca\":{},\"not_before\":{},\"not_after\":{},\"issuer\":{}{derived}}},\"fingerprint\":{},\"public_key\":{},\"signature\":{}}}",
             json_str(&self.details.name),
             nets(&self.details.networks),
             nets(&self.details.unsafe_networks),

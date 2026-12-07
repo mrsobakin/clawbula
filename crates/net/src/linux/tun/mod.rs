@@ -28,7 +28,7 @@ use ipnet::IpNet;
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
-use crate::linux::netlink::{self, KernelRoute, Netlink};
+use crate::linux::netlink::{self, KernelRoute, Netlink, RTN_UNREACHABLE};
 use crate::linux::sys::{self, IfReq, Shutdown, closed_error, cvt};
 use vnet::VnetHdr;
 
@@ -107,6 +107,9 @@ pub struct TunConfig {
     /// Certificate VPN networks; each gets an address on the device and a
     /// connected route in the policy table.
     pub networks: Vec<IpNet>,
+    /// The derived IPv6 alias, like `networks` but skipped with a warning
+    /// where the OS has IPv6 disabled.
+    pub alias: Option<IpNet>,
     /// `tun.routes` followed by `tun.unsafe_routes`.
     pub routes: Vec<Route>,
     /// `tun.route_table`, `listen.so_mark`, and `tun.rule_priority`.
@@ -125,6 +128,7 @@ impl TunConfig {
             mtu: DEFAULT_MTU,
             tx_queue_len: DEFAULT_TX_QUEUE_LEN,
             networks,
+            alias: None,
             routes: Vec::new(),
             policy: Policy::default(),
             multi_queue: false,
@@ -341,6 +345,7 @@ impl State {
             synced: false,
             soft_failure: false,
             v6_tables: None,
+            ipv6_off: false,
             index: 0,
             activated: false,
             routed: false,
@@ -358,6 +363,10 @@ struct State {
     soft_failure: bool,
     /// `None` until the IPv6 policy-routing probe succeeds.
     v6_tables: Option<bool>,
+    /// The last attempt to add the alias failed because the OS has IPv6
+    /// disabled: the alias is left out (IPv6 is still closed, see
+    /// `RoutePlan::closes_v6`).
+    ipv6_off: bool,
     index: u32,
     activated: bool,
     /// True between [`Tun::install_routes`] and [`Tun::remove_routes`].
@@ -372,6 +381,7 @@ struct State {
 pub struct Tun {
     name: String,
     networks: Vec<IpNet>,
+    alias: Option<IpNet>,
     tx_queue_len: u32,
     policy: Policy,
     adopted: bool,
@@ -471,6 +481,7 @@ impl Tun {
         Ok(Tun {
             name,
             networks: cfg.networks.clone(),
+            alias: cfg.alias,
             tx_queue_len: cfg.tx_queue_len,
             policy: cfg.policy,
             adopted: false,
@@ -493,6 +504,7 @@ impl Tun {
         Ok(Tun {
             name: "android".to_string(),
             networks: cfg.networks.clone(),
+            alias: cfg.alias,
             tx_queue_len: cfg.tx_queue_len,
             policy: cfg.policy,
             adopted: true,
@@ -581,6 +593,7 @@ impl Tun {
             return Ok(());
         }
         let mut st = self.state.lock();
+        let st = &mut *st;
         let mut ifr = IfReq::new(&self.name);
         self.ioctl_ifreq(sys::SIOCGIFFLAGS, &mut ifr)
             .map_err(io_err("get tun device flags"))?;
@@ -610,7 +623,7 @@ impl Tun {
         }
 
         let mut errs = Errors::default();
-        self.sync_addrs(nl, index, &mut errs);
+        self.sync_addrs(nl, index, &mut st.ipv6_off, &mut errs);
         if errs.soft_only && !errs.is_empty() {
             // Address dump was interrupted 3 times; required addresses were
             // added and stale cleanup is deferred to a later reconcile.
@@ -712,10 +725,19 @@ impl Tun {
         out
     }
 
-    /// Reconciles device addresses with `self.networks` (adds missing ones
+    /// The device addresses: the networks, then the alias unless the OS has
+    /// IPv6 disabled.
+    fn addrs(&self, ipv6_off: bool) -> Vec<IpNet> {
+        let alias = self.alias.filter(|_| !ipv6_off);
+        self.networks.iter().copied().chain(alias).collect()
+    }
+
+    /// Reconciles device addresses with [`Tun::addrs`] (adds missing ones
     /// without prefix routes, removes unlisted ones). No-op when already in
-    /// sync so address watchers are not woken unnecessarily.
-    fn sync_addrs(&self, nl: &mut Netlink, index: u32, errs: &mut Errors) {
+    /// sync so address watchers are not woken unnecessarily. Failing to add
+    /// the alias because IPv6 is disabled sets `ipv6_off` and only warns;
+    /// a later successful add clears it.
+    fn sync_addrs(&self, nl: &mut Netlink, index: u32, ipv6_off: &mut bool, errs: &mut Errors) {
         // Retry up to 3 times if RTM_GETADDR is interrupted by concurrent changes.
         let mut listed = nl.addr_list(index);
         for _ in 0..2 {
@@ -731,9 +753,23 @@ impl Tun {
                 return;
             }
         };
-        for net in self.networks.iter().filter(|n| !existing.contains(n)) {
+        if self.alias.is_some_and(|a| existing.contains(&a)) {
+            *ipv6_off = false;
+        }
+        // The alias is retried on every pass so IPv6 coming back is picked up.
+        for net in self.addrs(false).iter().filter(|n| !existing.contains(n)) {
             match nl.addr_replace(index, *net) {
-                Ok(()) => debug!(addr = %net, "tun address added"),
+                Ok(()) => {
+                    debug!(addr = %net, "tun address added");
+                    if Some(*net) == self.alias && std::mem::take(ipv6_off) {
+                        info!(addr = %net, "IPv6 is enabled again, added the derived IPv6 alias");
+                    }
+                }
+                Err(e) if Some(*net) == self.alias && ipv6_disabled(&e) => {
+                    if !std::mem::replace(ipv6_off, true) {
+                        warn!(addr = %net, error = %e, "IPv6 is disabled, leaving out the derived IPv6 alias");
+                    }
+                }
                 Err(source) => errs.push_in(
                     policy::family_of(net),
                     TunError::Address { addr: *net, source },
@@ -747,7 +783,8 @@ impl Tun {
             )));
             return;
         }
-        for addr in existing.iter().filter(|a| !self.networks.contains(a)) {
+        let want = self.addrs(*ipv6_off);
+        for addr in existing.iter().filter(|a| !want.contains(a)) {
             match nl.addr_del(index, *addr) {
                 Ok(()) => {
                     info!(addr = %addr, "removed a tun address our certificate does not list")
@@ -819,7 +856,7 @@ impl Tun {
         let st = &mut *st;
         let nl = st.nl.as_mut().expect("activated tun has a netlink socket");
         let index = st.index;
-        self.sync_addrs(nl, index, &mut errs);
+        self.sync_addrs(nl, index, &mut st.ipv6_off, &mut errs);
         if st.v6_tables.is_none() {
             match policy::has_ipv6_tables(nl) {
                 Ok(true) => st.v6_tables = Some(true),
@@ -840,7 +877,10 @@ impl Tun {
             // Assume IPv6 policy tables until the probe answers.
             v6_tables: st.v6_tables.unwrap_or(true),
         };
-        let (want, skipped) = st.plan.desired(&self.networks, index, layout);
+        let networks = self.addrs(st.ipv6_off);
+        // The IPv6 closing route goes in even with IPv6 off on the device:
+        // an unreachable route is not tied to it (see RoutePlan::closes_v6).
+        let (want, skipped) = st.plan.desired(&networks, index, layout);
         if !skipped.is_empty() {
             clawbula_core::rate_limited!(ERROR, clawbula_core::time::Instant::now(), "", "IPv6 unsafe routes not installed: the kernel has no IPv6 policy routing (IPV6_MULTIPLE_TABLES)", routes = %clawbula_core::logging::List(&skipped));
         }
@@ -859,15 +899,8 @@ impl Tun {
                 .cloned()
                 .collect();
             let mut have = routes::dump_throws(family, &dump, layout.table);
-            let need = routes::wanted_throws(
-                family,
-                &dump,
-                &fam_want,
-                &self.networks,
-                index,
-                layout,
-                true,
-            );
+            let need =
+                routes::wanted_throws(family, &dump, &fam_want, &networks, index, layout, true);
             sync_throws(
                 nl,
                 &self.policy,
@@ -885,6 +918,11 @@ impl Tun {
                 }
                 match nl.route_replace(&kr) {
                     Ok(()) => debug!(route = %kr.dst, metric = kr.priority, "route added"),
+                    // Only a kernel without IPv6 refuses the closing route
+                    // this way, and then no IPv6 can leak either.
+                    Err(e) if kr.rtype == RTN_UNREACHABLE && ipv6_off_kernel_wide(&e) => {
+                        debug!(route = %kr.dst, error = %e, "IPv6 is off in the kernel, skipped the IPv6 closing route");
+                    }
                     Err(source) => {
                         debug!(route = %kr.dst, metric = kr.priority, error = %source, "failed to add a route");
                         errs.push_in(
@@ -924,15 +962,8 @@ impl Tun {
             }
             // Recompute throws against remaining routes so undeleted routes
             // keep their throws and newly uncovered ones are added.
-            let need = routes::wanted_throws(
-                family,
-                &dump,
-                &fam_want,
-                &self.networks,
-                index,
-                layout,
-                true,
-            );
+            let need =
+                routes::wanted_throws(family, &dump, &fam_want, &networks, index, layout, true);
             sync_throws(
                 nl,
                 &self.policy,
@@ -1058,6 +1089,25 @@ impl Drop for Tun {
     fn drop(&mut self) {
         self.shutdown.trigger();
     }
+}
+
+/// Errors adding an IPv6 route when the kernel has no IPv6 at all
+/// (`ipv6.disable=1`), unlike [`ipv6_disabled`] which also covers IPv6
+/// disabled on one device.
+fn ipv6_off_kernel_wide(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EAFNOSUPPORT | libc::EOPNOTSUPP | libc::EPROTONOSUPPORT)
+    )
+}
+
+/// Errors adding an IPv6 address when the OS has IPv6 disabled
+/// (`disable_ipv6` gives `EACCES`, `ipv6.disable=1` gives no `AF_INET6`).
+fn ipv6_disabled(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EACCES | libc::EAFNOSUPPORT | libc::EOPNOTSUPP | libc::EPROTONOSUPPORT)
+    )
 }
 
 /// Accumulated failures from one reconcile pass.

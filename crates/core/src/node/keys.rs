@@ -258,6 +258,22 @@ mod tests {
         cert_range(nets, 0, not_after)
     }
 
+    /// A cert for `net` reusing `other`'s public key (one key, several identities).
+    fn same_key(other: &Peer, net: &str) -> Peer {
+        let ca = new_test_ca(0, u64::MAX / 2, &[], &[], &[]);
+        let tbs = crate::cert::TbsCertificate {
+            name: "h".into(),
+            networks: vec![net.parse().unwrap()],
+            not_after: other.certificate.not_after(),
+            public_key: other.certificate.public_key().to_vec(),
+            ..Default::default()
+        };
+        let h = tbs.sign(Some(&ca.cert), &ca.private_key).unwrap();
+        let mut pool = crate::cert::CaPool::new();
+        pool.add_ca(ca.cert.clone(), 1).unwrap();
+        Arc::new(pool.verify_certificate(1, h).unwrap())
+    }
+
     fn key(c: &Peer) -> PublicKey {
         c.certificate.public_key().try_into().unwrap()
     }
@@ -271,8 +287,9 @@ mod tests {
         let (c1, c2, c3) = (
             cert(&["10.0.0.1/24"], 100),
             cert(&["10.0.0.1/24"], 200),
-            cert(&["10.0.0.1/24", "10.0.0.2/24"], 300),
+            cert(&["10.0.0.1/24"], 300),
         );
+        let c3b = same_key(&c3, "10.0.0.2/24");
         assert!(c.offered(&c1, now, None));
         assert_eq!(c.get(a, 50), Some(key(&c1)));
         assert_eq!(c.cert(a, 50).unwrap().fingerprint, c1.fingerprint);
@@ -280,6 +297,7 @@ mod tests {
         assert!(!c.offered(&c2, now, None), "same not_before cannot hijack");
         assert_eq!(c.get(a, 50), Some(key(&c1)));
         c.proven(&c3, t0);
+        c.proven(&c3b, t0);
         assert_eq!(c.get(a, 250), Some(key(&c3)));
         assert_eq!(c.get(b, 250), Some(key(&c3)));
         let mut n = KeyCache::default();
@@ -371,16 +389,16 @@ mod tests {
         let old = cert_range(&["10.0.0.1/24"], 10, 100);
         let newer = cert_range(&["10.0.0.1/24"], 20, 100);
         let after_exp = cert_range(&["10.0.0.1/24"], 5, 300);
-        let multi = cert_range(&["10.0.0.1/24", "10.0.0.2/24"], 10, 100);
+        let other = cert_range(&["10.0.0.2/24"], 10, 100);
 
         // Cold start: attacker races `old`, then peer replies with `newer`.
         assert!(c.offered(&old, now_at(t0 + Duration::from_secs(1), 50), Some(a)));
         assert!(c.offered(&newer, now_at(t0 + Duration::from_secs(1), 50), Some(a)));
         assert_eq!(c.get(a, 50), Some(key(&newer)));
         assert!(!c.offered(&old, now_at(t0 + Duration::from_secs(1), 50), Some(a)));
-        // Multi-address offer that only adds `b` does not report a change for `a`.
-        assert!(!c.offered(&multi, now_at(t0 + Duration::from_secs(1), 50), Some(a)));
-        assert_eq!(c.get(b, 50), Some(key(&multi)));
+        // An offer that only adds `b` does not report a change for `a`.
+        assert!(!c.offered(&other, now_at(t0 + Duration::from_secs(1), 50), Some(a)));
+        assert_eq!(c.get(b, 50), Some(key(&other)));
 
         // Unproven key learned during an attempt is still doubted if that attempt gives up.
         c.doubt(a, t0);

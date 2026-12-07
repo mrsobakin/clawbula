@@ -130,6 +130,7 @@ fn fw_for(networks: &[&str], unsafe_networks: &[&str]) -> Firewall {
         MIN,
         HOUR,
         &nets(networks),
+        None,
         &nets(unsafe_networks),
         &NO_OVERLAY,
     )
@@ -464,7 +465,7 @@ fn fragment_rules() {
     );
 
     let c = cfg("[[firewall.inbound]]\nport = \"fragment\"\nproto = \"udp\"\nhost = \"any\"\n");
-    let fw = Firewall::from_config(&c, &nets(&["10.0.0.1/24"]), &[], &NO_OVERLAY).unwrap();
+    let fw = Firewall::from_config(&c, &nets(&["10.0.0.1/24"]), None, &[], &NO_OVERLAY).unwrap();
     assert_eq!(fw.check(now, &frag, true, &peer.info(), None), Ok(()));
     let p = pkt("10.0.0.1", "10.0.0.2", 53, 1000, IP_PROTOCOL_UDP);
     assert_eq!(
@@ -958,7 +959,7 @@ fn peer_id_is_stable_and_distinct() {
 }
 
 fn from_cfg_err(toml: &str) -> String {
-    Firewall::from_config(&cfg(toml), &[], &[], &NO_OVERLAY)
+    Firewall::from_config(&cfg(toml), &[], None, &[], &NO_OVERLAY)
         .unwrap_err()
         .to_string()
 }
@@ -1255,7 +1256,7 @@ fn unsafe_networks_require_explicit_local_cidr() {
     let p = pkt("192.168.0.3", "10.0.0.2", 80, 1000, IP_PROTOCOL_TCP);
     let rules = "[[firewall.inbound]]\nport = 80\nproto = \"tcp\"\nhost = \"any\"\n";
 
-    let fw = Firewall::from_config(&cfg(rules), &my, &unsafe_nets, &NO_OVERLAY).unwrap();
+    let fw = Firewall::from_config(&cfg(rules), &my, None, &unsafe_nets, &NO_OVERLAY).unwrap();
     assert_eq!(
         fw.check(now, &p, true, &peer.info(), None),
         Err(DropReason::NoMatchingRule)
@@ -1266,6 +1267,7 @@ fn unsafe_networks_require_explicit_local_cidr() {
     let fw = Firewall::from_config(
         &cfg("[[firewall.inbound]]\nport = 80\nproto = \"tcp\"\nhost = \"any\"\nlocal_cidr = \"any\"\n"),
         &my,
+        None,
         &unsafe_nets,
         &NO_OVERLAY,
     )
@@ -1385,6 +1387,7 @@ fn overlay_range_is_not_part_of_unsafe_networks() {
         MIN,
         HOUR,
         &nets(&["10.42.0.3/16"]),
+        None,
         &nets(&["0.0.0.0/0"]),
         &overlay,
     );
@@ -1412,6 +1415,143 @@ fn overlay_range_is_not_part_of_unsafe_networks() {
     assert_eq!(check("10.43.0.1"), Ok(()));
     assert_eq!(check("10.42.0.2"), Err(DropReason::InvalidLocalIp));
     assert_eq!(check("10.42.200.1"), Err(DropReason::InvalidLocalIp));
+}
+
+#[test]
+fn derived_aliases() {
+    use crate::overlay::Aliases;
+    let now = Instant::now();
+    let mut prefix = [0u8; 12];
+    prefix[..2].copy_from_slice(&[0xfd, 0x42]);
+    let v4: ipnet::Ipv4Net = "10.42.0.0/16".parse().unwrap();
+    let overlay = Overlay::new(nets(&["10.42.0.0/16", "fd42::/96"]))
+        .with_aliases(Aliases::new(vec![(prefix, vec![v4])]));
+    let my = nets(&["10.42.0.1/16"]);
+
+    // An exit's ::/0 does not cover other members' aliases, only its own.
+    let exit = PeerNetworks::new(
+        &my,
+        &overlay,
+        &nets(&["10.42.0.3/16"]),
+        &nets(&["0.0.0.0/0", "::/0"]),
+    );
+    assert_eq!(exit.lookup(ip("fd42::a2a:3")), Some(NetworkType::Vpn));
+    assert_eq!(exit.lookup(ip("fd42::a2a:2")), Some(NetworkType::Overlay));
+    assert_eq!(exit.check_remote(ip("fd42::a2a:3")), Ok(()));
+    assert_eq!(
+        exit.check_remote(ip("fd42::a2a:2")),
+        Err(DropReason::InvalidRemoteIp)
+    );
+    assert_eq!(exit.check_remote(ip("2001:db8::1")), Ok(()));
+
+    // A single-address peer sends from its address or its alias.
+    let single = || PeerNetworks::new(&my, &overlay, &nets(&["10.42.0.4/16"]), &[]);
+    assert!(single().is_single());
+    assert_eq!(single().check_remote(ip("10.42.0.4")), Ok(()));
+    assert_eq!(single().check_remote(ip("fd42::a2a:4")), Ok(()));
+    assert_eq!(
+        single().check_remote(ip("fd42::a2a:5")),
+        Err(DropReason::InvalidRemoteIp)
+    );
+    // Without aliases in the overlay there is nothing to accept.
+    let plain = PeerNetworks::new(&my, &NO_OVERLAY, &nets(&["10.42.0.4/16"]), &[]);
+    assert_eq!(
+        plain.check_remote(ip("fd42::a2a:4")),
+        Err(DropReason::InvalidRemoteIp)
+    );
+
+    // Our alias is a local address, and IPv4 CIDR rules match aliases.
+    let my_alias = Some("fd42::a2a:1/112".parse().unwrap());
+    let mut fw = Firewall::new(SEC, MIN, HOUR, &my, my_alias, &[], &overlay);
+    add(
+        &mut fw,
+        true,
+        PROTO_ANY,
+        0,
+        0,
+        &[],
+        "",
+        "10.42.0.4/32",
+        "10.42.0.1/32",
+        "",
+    )
+    .unwrap();
+    let peer = TestPeer {
+        networks: single(),
+        ..TestPeer::new(&[], "p", &["10.42.0.4/16"], &[], &[], "")
+    };
+    let check = |local: &str, remote: &str| {
+        fw.reset_conntrack();
+        fw.check(
+            now,
+            &pkt(local, remote, 1, 2, IP_PROTOCOL_UDP),
+            true,
+            &peer.info(),
+            None,
+        )
+    };
+    assert_eq!(check("10.42.0.1", "10.42.0.4"), Ok(()));
+    assert_eq!(check("fd42::a2a:1", "fd42::a2a:4"), Ok(()));
+    assert_eq!(check("fd42::a2a:1", "10.42.0.4"), Ok(()));
+    assert_eq!(
+        check("fd42::a2a:9", "fd42::a2a:4"),
+        Err(DropReason::InvalidLocalIp)
+    );
+    // Without the alias on our TUN (tun.ipv6 = false, or a tun.mtu below
+    // 1280) it is not a local address, though IPv4 rules still apply.
+    let mut off = Firewall::new(SEC, MIN, HOUR, &my, None, &[], &overlay);
+    add(
+        &mut off,
+        true,
+        PROTO_ANY,
+        0,
+        0,
+        &[],
+        "",
+        "10.42.0.4/32",
+        "10.42.0.1/32",
+        "",
+    )
+    .unwrap();
+    let check_off = |local: &str, remote: &str| {
+        off.check(
+            now,
+            &pkt(local, remote, 1, 2, IP_PROTOCOL_UDP),
+            true,
+            &peer.info(),
+            None,
+        )
+    };
+    assert_eq!(check_off("10.42.0.1", "10.42.0.4"), Ok(()));
+    assert_eq!(
+        check_off("fd42::a2a:1", "fd42::a2a:4"),
+        Err(DropReason::InvalidLocalIp)
+    );
+    // A rule for another host's IPv4 address does not match this alias.
+    let mut fw2 = Firewall::new(SEC, MIN, HOUR, &my, my_alias, &[], &overlay);
+    add(
+        &mut fw2,
+        true,
+        PROTO_ANY,
+        0,
+        0,
+        &[],
+        "",
+        "10.42.0.5/32",
+        "",
+        "",
+    )
+    .unwrap();
+    assert_eq!(
+        fw2.check(
+            now,
+            &pkt("fd42::a2a:1", "fd42::a2a:4", 1, 2, IP_PROTOCOL_UDP),
+            true,
+            &peer.info(),
+            None,
+        ),
+        Err(DropReason::NoMatchingRule)
+    );
 }
 
 #[test]
@@ -1492,7 +1632,7 @@ fn conntrack_cache() {
     let peer = TestPeer::new(&my, "p", &["10.0.0.2/24"], &[], &["web"], "");
     let i = peer.info();
     let c1 = cfg("[[firewall.inbound]]\nport = 80\nproto = \"tcp\"\ngroups = [\"web\"]\n");
-    let fw = Firewall::from_config(&c1, &nets(&my), &[], &NO_OVERLAY).unwrap();
+    let fw = Firewall::from_config(&c1, &nets(&my), None, &[], &NO_OVERLAY).unwrap();
     let p = pkt("10.0.0.1", "10.0.0.2", 80, 5000, IP_PROTOCOL_TCP);
     let mut cache = ConntrackCache::new(SEC);
 
@@ -1538,7 +1678,7 @@ fn config_settings() {
     let c = cfg(
         "[firewall]\ninbound_action = \"reject\"\n[firewall.conntrack]\ntcp_timeout = \"1h\"\nudp_timeout = \"5s\"\ndefault_timeout = \"1m\"\n",
     );
-    let fw = Firewall::from_config(&c, &[], &[], &NO_OVERLAY).unwrap();
+    let fw = Firewall::from_config(&c, &[], None, &[], &NO_OVERLAY).unwrap();
     assert!(fw.inbound_send_reject());
     assert!(!fw.outbound_send_reject());
     assert_eq!(
@@ -1549,6 +1689,7 @@ fn config_settings() {
     let fw = Firewall::from_config(
         &cfg("[firewall]\noutbound_action = \"reject\"\n"),
         &[],
+        None,
         &[],
         &NO_OVERLAY,
     )
@@ -1570,7 +1711,7 @@ inbound = [
   { port = 5, proto = "icmp", ca_sha = "abc", cidr = "1.2.3.0/24" },
 ]
 "#);
-    let fw = Firewall::from_config(&c, &[], &[], &NO_OVERLAY).unwrap();
+    let fw = Firewall::from_config(&c, &[], None, &[], &NO_OVERLAY).unwrap();
     assert_eq!(
         fw.rules,
         "incoming: false, proto: 0, start_port: 0, end_port: 0, groups: [], host: any, cidr: , local_cidr: , ca_sha: \n\
@@ -1578,7 +1719,7 @@ inbound = [
          incoming: true, proto: 1, start_port: 0, end_port: 0, groups: [], host: , cidr: 1.2.3.0/24, local_cidr: , ca_sha: abc\n"
     );
     // Hashes of the empty rule set.
-    let empty = Firewall::new(SEC, SEC, SEC, &[], &[], &NO_OVERLAY);
+    let empty = Firewall::new(SEC, SEC, SEC, &[], None, &[], &NO_OVERLAY);
     assert_eq!(
         empty.rule_hash(),
         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"

@@ -6,7 +6,8 @@ use ipnet::IpNet;
 
 use super::policy::family_of;
 use crate::linux::netlink::{
-    KernelRoute, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE, RTN_UNICAST, RTPROT_CLAWBULA, RouteEntry,
+    KernelRoute, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE, RTN_UNICAST, RTN_UNREACHABLE, RTPROT_CLAWBULA,
+    RouteEntry,
 };
 
 pub const DEFAULT_MTU: u32 = 1300;
@@ -194,7 +195,8 @@ impl RoutePlan {
     }
 
     /// Builds the full desired kernel route set (VPN networks, installed routes,
-    /// and full-tunnel backup defaults). Returns `(routes, skipped)` where
+    /// full-tunnel backup defaults, and the IPv6 closing route, see
+    /// [`RoutePlan::closes_v6`]). Returns `(routes, skipped)` where
     /// `skipped` holds IPv6 unsafe routes omitted when IPv6 policy routing is
     /// unavailable (installing them in `main` would capture clawbula's own traffic).
     pub fn desired(
@@ -235,7 +237,39 @@ impl RoutePlan {
                 });
             }
         }
+        if layout.v6_tables && self.closes_v6() {
+            out.push(unreachable_v6(layout.table));
+        }
         (dedup_routes(out), skipped)
+    }
+
+    /// An IPv4 full tunnel without an IPv6 default fails IPv6 closed
+    /// (`unreachable ::/0` in our table) instead of leaking it past the
+    /// tunnel. This holds even with IPv6 on the device (a derived alias):
+    /// its own connected route is more specific, so overlay IPv6 still
+    /// works while internet IPv6 gets `EHOSTUNREACH`. It also holds with
+    /// IPv6 disabled on the device only, since an unreachable route is not
+    /// tied to an interface. Throws keep more specific `main` routes (LANs,
+    /// link-local).
+    pub fn closes_v6(&self) -> bool {
+        let defaults = self.full_tunnel_defaults();
+        defaults.iter().any(|d| d.addr().is_ipv4()) && !defaults.iter().any(|d| d.addr().is_ipv6())
+    }
+}
+
+/// The IPv6 closing route (see [`RoutePlan::closes_v6`]).
+fn unreachable_v6(table: u32) -> KernelRoute {
+    KernelRoute {
+        dst: "::/0".parse().expect("valid"),
+        oif: 0,
+        mtu: 0,
+        advmss: 0,
+        scope: RT_SCOPE_UNIVERSE,
+        prefsrc: None,
+        protocol: RTPROT_CLAWBULA,
+        rtype: RTN_UNREACHABLE,
+        table,
+        priority: 0,
     }
 }
 
@@ -265,12 +299,11 @@ fn entry_key(e: &RouteEntry) -> (u32, RouteKey) {
     (e.table, RouteKey::new(e.dst, e.priority))
 }
 
-/// Returns true if `e` is a clawbula-owned unicast route via `oif` in its
-/// family's table.
+/// Returns true if `e` is a clawbula-owned route in its family's table:
+/// unicast via `oif`, or unreachable (IPv6 puts those on loopback).
 fn is_ours(e: &RouteEntry, oif: u32, layout: Layout) -> bool {
     e.table == layout.table_for(family_of(&e.dst))
-        && e.rtype == RTN_UNICAST
-        && e.oif == oif
+        && ((e.rtype == RTN_UNICAST && e.oif == oif) || e.rtype == RTN_UNREACHABLE)
         && e.protocol == RTPROT_CLAWBULA
 }
 
@@ -282,8 +315,14 @@ fn shown_scope(r: &KernelRoute) -> u8 {
     }
 }
 
-/// Returns desired routes missing from `dump` or differing in scope, MTU, or
-/// advmss. Skipping unchanged routes avoids unnecessary netlink notifications.
+/// Type the kernel reports for `r`.
+fn shown_type(r: &KernelRoute) -> u8 {
+    if r.rtype == 0 { RTN_UNICAST } else { r.rtype }
+}
+
+/// Returns desired routes missing from `dump` or differing in type, scope,
+/// MTU, or advmss (a replace fixes those in place). Skipping unchanged routes
+/// avoids unnecessary netlink notifications.
 pub(crate) fn routes_to_add(
     want: &[KernelRoute],
     dump: &[RouteEntry],
@@ -295,6 +334,7 @@ pub(crate) fn routes_to_add(
             !dump.iter().any(|e| {
                 is_ours(e, oif, layout)
                     && entry_key(e) == key_of(w)
+                    && e.rtype == shown_type(w)
                     && e.scope == shown_scope(w)
                     && e.mtu == w.mtu
                     && e.advmss == w.advmss
@@ -487,11 +527,13 @@ mod tests {
             (IpNet::V6(_), 0) => 1024,
             (_, p) => p,
         };
+        // IPv6 puts unreachable routes on loopback.
+        let oif = if k.rtype == RTN_UNREACHABLE { 1 } else { k.oif };
         RouteEntry {
             dst: k.dst,
             table: k.table,
-            rtype: RTN_UNICAST,
-            oif: k.oif,
+            rtype: shown_type(k),
+            oif,
             priority,
             protocol: RTPROT_CLAWBULA,
             scope: shown_scope(k),
@@ -536,6 +578,8 @@ mod tests {
                 ("10.42.9.0/24".into(), 0, 1300, 42420),
                 // The backup: the worst metric but one, the real one's MTU.
                 ("0.0.0.0/0".into(), BACKUP_METRIC, 1400, 42420),
+                // No installed IPv6 default: IPv6 fails closed.
+                ("::/0".into(), 0, 0, 42420),
             ]
         );
         assert!(
@@ -590,6 +634,91 @@ mod tests {
         // Applied, the dump has one of each: nothing left to add.
         let dump: Vec<RouteEntry> = d.iter().map(shown).collect();
         assert!(routes_to_add(&d, &dump, 4, L).is_empty());
+    }
+
+    #[test]
+    fn v4_full_tunnel_closes_v6() {
+        const U: u8 = RTN_UNREACHABLE;
+        let v6 = libc::AF_INET6 as u8;
+        let v4: Vec<IpNet> = vec!["10.42.0.5/16".parse().unwrap()];
+        let full = RoutePlan::new(1300, vec![r("0.0.0.0/0", 0)]);
+        let (d, _) = full.desired(&v4, 4, L);
+        let close: Vec<_> = d
+            .iter()
+            .filter(|k| k.rtype == U)
+            .map(|k| (k.dst.to_string(), k.table, k.oif, k.protocol))
+            .collect();
+        assert_eq!(close, vec![("::/0".into(), 42420, 0, RTPROT_CLAWBULA)]);
+        // Applied it is ours and in sync; gone from the plan, it is stale.
+        let dump: Vec<RouteEntry> = d.iter().map(shown).collect();
+        assert!(routes_to_add(&d, &dump, 4, L).is_empty());
+        assert!(stale_routes(&dump, &d, 4, L).is_empty());
+        let split = RoutePlan::new(1300, vec![r("192.168.0.0/16", 0)]);
+        let (ds, _) = split.desired(&v4, 4, L);
+        let stale: Vec<_> = stale_routes(&dump, &ds, 4, L)
+            .iter()
+            .map(|e| (e.dst.to_string(), e.rtype))
+            .collect();
+        assert!(stale.contains(&("::/0".into(), U)), "{stale:?}");
+        // Our unicast ::/0 from an earlier plan is replaced in place.
+        let unicast: Vec<RouteEntry> = dump
+            .iter()
+            .map(|e| match e.rtype {
+                U => RouteEntry {
+                    rtype: RTN_UNICAST,
+                    oif: 4,
+                    ..*e
+                },
+                _ => *e,
+            })
+            .collect();
+        let redo: Vec<_> = routes_to_add(&d, &unicast, 4, L)
+            .iter()
+            .map(|k| k.rtype)
+            .collect();
+        assert_eq!(redo, vec![U]);
+        // More specific main routes (link-local, LANs) are thrown past it.
+        let mut with_main = dump.clone();
+        with_main.push(RouteEntry {
+            table: 254,
+            ..entry("fe80::/64", RTN_UNICAST, 2, 0)
+        });
+        assert_eq!(
+            wanted_throws(v6, &with_main, &d, &v4, 4, L, false),
+            vec!["fe80::/64".parse::<IpNet>().unwrap()]
+        );
+        let open = |p: &RoutePlan, n: &[IpNet], l: Layout| {
+            !p.desired(n, 4, l).0.iter().any(|k| k.rtype == U)
+        };
+        // Still closed with IPv6 on the device (a derived alias): the
+        // alias's connected route is more specific than the closing one,
+        // and its throw-free placement in our table keeps it reachable.
+        let alias: Vec<IpNet> = vec![
+            "10.42.0.5/16".parse().unwrap(),
+            "fd42::a2a:5/112".parse().unwrap(),
+        ];
+        assert!(!open(&full, &alias, L));
+        let (da, _) = full.desired(&alias, 4, L);
+        let alias_route = da
+            .iter()
+            .find(|k| k.dst == "fd42::a2a:0/112".parse::<IpNet>().unwrap())
+            .expect("the alias network route");
+        assert_eq!((alias_route.rtype, alias_route.table), (RTN_UNICAST, 42420));
+        assert!(!open(&full, &nets(), L));
+        // Not closed: an IPv6 default, a split tunnel, no IPv6 policy
+        // routing, a hidden default.
+        let both = RoutePlan::new(1300, vec![r("0.0.0.0/0", 0), r("::/0", 0)]);
+        assert!(open(&both, &v4, L));
+        assert!(open(&both, &alias, L));
+        assert!(open(&split, &v4, L));
+        let no6 = Layout {
+            v6_tables: false,
+            ..L
+        };
+        assert!(open(&full, &v4, no6));
+        let mut hidden = r("0.0.0.0/0", 0);
+        hidden.install = false;
+        assert!(open(&RoutePlan::new(1300, vec![hidden]), &v4, L));
     }
 
     #[test]
@@ -661,7 +790,8 @@ mod tests {
 
         // New MTUs and a new metric are to add (the device MTU grows to
         // 1400, so the vpn network routes get an advmss); a route went
-        // away, and with ::/0 its backup; the old metric's route is stale.
+        // away, and with ::/0 its backup (IPv6 is now closed instead); the
+        // old metric's route is stale.
         let mut metric = r("10.0.1.0/24", 1300);
         metric.metric = 7;
         let new = RoutePlan::new(1300, vec![metric, r("0.0.0.0/0", 1400)]);
@@ -678,6 +808,7 @@ mod tests {
                 ("10.0.1.0/24".into(), 7, 1300),
                 ("0.0.0.0/0".into(), 0, 1400),
                 ("0.0.0.0/0".into(), BACKUP_METRIC, 1400),
+                ("::/0".into(), 0, 0),
             ]
         );
         let stale: Vec<_> = stale_routes(&dump, &want_new, 4, L)
@@ -689,16 +820,26 @@ mod tests {
             vec![
                 ("10.0.1.0/24".into(), 0),
                 ("10.0.2.0/24".into(), 0),
-                ("::/0".into(), 1024),
+                // The unicast ::/0 is replaced in place by the closing one.
                 ("::/0".into(), BACKUP_METRIC),
             ]
         );
-        // The new plan needs no IPv6 throw, but the old ::/0 is still
+        // The closing ::/0 of the new plan needs the IPv6 throw itself.
+        let fe80 = vec!["fe80::/64".parse::<IpNet>().unwrap()];
+        for installed_too in [false, true] {
+            assert_eq!(
+                wanted_throws(v6, &dump, &want_new, &nets(), 4, L, installed_too),
+                fe80
+            );
+        }
+        // A split plan needs no IPv6 throw, but the old ::/0 is still
         // installed: with installed_too the throw stays until it is gone.
-        assert!(wanted_throws(v6, &dump, &want_new, &nets(), 4, L, false).is_empty());
+        let (want_split, _) =
+            RoutePlan::new(1300, vec![r("10.0.1.0/24", 0)]).desired(&nets(), 4, L);
+        assert!(wanted_throws(v6, &dump, &want_split, &nets(), 4, L, false).is_empty());
         assert_eq!(
-            wanted_throws(v6, &dump, &want_new, &nets(), 4, L, true),
-            vec!["fe80::/64".parse::<IpNet>().unwrap()]
+            wanted_throws(v6, &dump, &want_split, &nets(), 4, L, true),
+            fe80
         );
         // Someone else's route at a place we want is found as such; ours
         // at that place are not.

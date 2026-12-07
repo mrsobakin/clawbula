@@ -709,24 +709,24 @@ fn bench_relayed() {
 
 #[test]
 fn mixed_family_relaying() {
+    // v6 traffic between the derived aliases of v4 hosts relays via their v4 identities.
     let mut sim = Sim::new();
-    let ca = Ca::new(sim.now);
-    let (mr, _) = ca.host("r", &[&format!("{R}/24"), "fd00::50/64"], &[], &[]);
-    let (ma, _) = ca.host("a", &[&format!("{A}/24"), "fd00::1/64"], &[], &[]);
-    let (mb, _) = ca.host("b", &["fd00::2/64"], &[], &[]);
+    let ca = Ca::with_derived(sim.now, Some("fc00:a::/96"));
+    let (mr, _) = ca.host("r", &[&format!("{R}/24")], &[], &[]);
+    let (ma, _) = ca.host("a", &[&format!("{A}/24")], &[], &[]);
+    let (mb, _) = ca.host("b", &[&format!("{B}/24")], &[], &[]);
     let addr_r = sim.alloc_addr();
-    let r6 = ip("fd00::50");
     let yr = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
     let ya = node_cfg(&[(ip(R), addr_r)], &[ip(R)], "");
-    let yb = node_cfg(&[(r6, addr_r)], &[r6], "");
+    let yb = node_cfg(&[(ip(R), addr_r)], &[ip(R)], "");
     let r = sim.add_node_at("r", &yr, mr, addr_r);
     let a = sim.add_node("a", &ya, ma);
     let b = sim.add_node("b", &yb, mb);
     cut_direct(&mut sim, a, b);
     sim.tick();
     assert_eq!(sim.nodes[a].vpn, ip(A));
-    assert_eq!(sim.nodes[b].vpn, ip("fd00::2"));
-    let (a6, b6) = (ip("fd00::1"), ip("fd00::2"));
+    assert_eq!(sim.nodes[b].vpn, ip(B));
+    let (a6, b6) = (ip("fc00:a::a00:1"), ip("fc00:a::a00:2"));
     sim.send_tun(a, &udp6_packet(a6, b6, 1, 2, b"a->b"));
     sim.advance(Duration::from_secs(5), ms(100));
     let mut ok = false;

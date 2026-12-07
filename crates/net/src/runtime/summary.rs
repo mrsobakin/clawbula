@@ -25,7 +25,7 @@ impl Summary {
         };
         Summary {
             name: node.pki().certificate().name().to_string(),
-            vpn: List(&ts.networks).to_string(),
+            vpn: List(&ts.addresses()).to_string(),
             role,
             lighthouses: List(&cfg.lighthouse.hosts).to_string(),
             static_hosts: cfg.static_host_map.len(),

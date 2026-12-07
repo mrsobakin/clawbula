@@ -50,6 +50,14 @@ class ModelTest {
         assertEquals(listOf("mynet.internal"), dns.searchDomains)
         assertEquals(emptyList<String>(), t.dns)
         assertNotEquals(dns, dns.copy(dns = emptyList()))
+        // allow_ipv6 defaults to false and changes the builder, so the TUN too.
+        assertFalse(t.allowIpv6)
+        val v4 = TunConfig.fromJson(
+            """{"name":"phone","mtu":1280,"disabled":false,"addresses":["10.1.0.5/16"],
+               "routes":["10.1.0.0/16"],"allow_ipv6":true}""",
+        )
+        assertTrue(v4.allowIpv6)
+        assertNotEquals(v4, v4.copy(allowIpv6 = false))
     }
 
     @Test

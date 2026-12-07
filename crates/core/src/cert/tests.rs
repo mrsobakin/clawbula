@@ -29,22 +29,20 @@ fn sample(networks: &[&str], unsafe_networks: &[&str]) -> Certificate {
         not_before: n - 60,
         not_after: n + 60,
         issuer: "1234567890abcdef1234567890abcdef".into(),
+        derived_v6: None,
     };
     let raw_details = details.marshal().unwrap();
     Certificate {
         details,
         raw_details,
         public_key: b"1234567890abcedfghij1234567890ab".to_vec(),
-        signature: b"1234567890abcdef1234567890abcdef".to_vec(),
+        signature: b"1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef".to_vec(),
     }
 }
 
 #[test]
 fn marshal_unmarshal() {
-    let nc = sample(
-        &["10.1.1.2/16", "10.1.1.1/24"],
-        &["9.1.1.3/16", "9.1.1.2/24"],
-    );
+    let nc = sample(&["10.1.1.2/16"], &["9.1.1.3/16", "9.1.1.2/24"]);
     let b = nc.marshal();
     let nc2 = Certificate::unmarshal(&b).unwrap();
 
@@ -58,26 +56,15 @@ fn marshal_unmarshal() {
     assert_eq!(nc.groups(), nc2.groups());
     assert_eq!(nc.fingerprint(), nc2.fingerprint());
 
-    // unmarshalling sorts the networks
-    assert_ne!(nc.networks(), nc2.networks());
+    // unmarshalling sorts the unsafe networks
     assert_ne!(nc.unsafe_networks(), nc2.unsafe_networks());
-    assert_eq!(
-        nc2.networks(),
-        &[net("10.1.1.2/16"), net("10.1.1.1/24")][..]
-            .iter()
-            .rev()
-            .copied()
-            .collect::<Vec<_>>()
-    );
-    let mut sorted = nc.networks().to_vec();
-    sorted.sort_by(cmp_prefix);
-    assert_eq!(sorted, nc2.networks());
     let mut sorted = nc.unsafe_networks().to_vec();
     sorted.sort_by(cmp_prefix);
     assert_eq!(sorted, nc2.unsafe_networks());
+    assert_eq!(nc2.unsafe_networks()[0].to_string(), "9.1.1.2/24");
     // host bits are kept
-    assert_eq!(nc2.networks()[0].to_string(), "10.1.1.1/24");
-    assert_eq!(nc2.networks()[1].to_string(), "10.1.1.2/16");
+    assert_eq!(nc2.networks()[0].to_string(), "10.1.1.2/16");
+    assert_eq!(nc2.der_len(), b.len());
 }
 
 #[test]
@@ -91,17 +78,19 @@ fn unmarshal_handshake_form() {
         Certificate::recombine(&with_pub, &pk).unwrap_err(),
         CertError::CertPubkeyPresent
     );
-    assert_eq!(
-        Certificate::unmarshal(&without_pub).unwrap_err(),
-        CertError::BadFormat
-    );
+    // Without its key it reads as a revocation, with another signed message
+    // (details alone) and so another fingerprint.
+    let keyless = Certificate::unmarshal(&without_pub).unwrap();
+    assert!(keyless.is_keyless() && !nc.is_keyless());
+    assert_ne!(keyless.fingerprint(), nc.fingerprint());
+    assert_eq!(keyless.marshal(), without_pub);
     let nc2 = Certificate::recombine(&without_pub, &pk).unwrap();
     assert_eq!(nc2.public_key(), &pk[..]);
     assert_eq!(nc2.fingerprint(), nc.fingerprint());
 
     assert_eq!(
         Certificate::recombine(&without_pub, &[]).unwrap_err(),
-        CertError::NoPeerStaticKey
+        CertError::EmptyPublicKey
     );
     assert_eq!(
         Certificate::recombine(&[], &pk).unwrap_err(),
@@ -173,6 +162,7 @@ fn marshal_json() {
         not_before: t0 + 3600,
         not_after: t0 + 7200,
         issuer: "1234567890abcedf1234567890abcedf".into(),
+        derived_v6: None,
     };
     let raw_details = details.marshal().unwrap();
     let nc = Certificate {
@@ -205,6 +195,7 @@ fn marshal_for_signing_stability() {
         not_before: before,
         not_after: before + 60,
         issuer: "1234567890abcdef1234567890abcdef".into(),
+        derived_v6: None,
     };
     let expected = "a070800774657374696e67a10e04050a0101021004050a01010118a20e0405090101031004050901010218a3270c0b746573742d67726f7570310c0b746573742d67726f7570320c0b746573742d67726f7570338504318bef808604318befbc87101234567890abcdef1234567890abcdef";
     let raw_details = details.marshal().unwrap();
@@ -309,15 +300,24 @@ fn strict_parsing() {
         "4in6 networks are not allowed: ::ffff:10.0.0.1/104"
     );
     assert_eq!(
-        with_raw_details(&base(&[v4, v4], None))
+        with_raw_details(&base(&[v4, v4], Some(&[0xff])))
             .unwrap_err()
             .to_string(),
         "duplicate network detected: 10.0.0.1/8"
     );
     assert_eq!(
         with_raw_details(&base(&[], None)).unwrap_err().to_string(),
-        "non-CA certificate must contain at least 1 network"
+        "non-CA certificate must contain exactly 1 network, has 0"
     );
+    let v6: &[u8] = &[0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 64];
+    assert_eq!(
+        with_raw_details(&base(&[v4, v6], None))
+            .unwrap_err()
+            .to_string(),
+        "non-CA certificate must contain exactly 1 network, has 2"
+    );
+    // A CA may have several.
+    assert!(with_raw_details(&base(&[v4, v6], Some(&[0xff]))).is_ok());
     // isCA: strict DER BOOLEAN (omitted for false, single 0xff byte for true)
     assert!(with_raw_details(&base(&[], Some(&[0xff]))).unwrap().is_ca());
     for bad_bool in [&[0u8][..], &[1], &[0xff, 0xff]] {
@@ -330,7 +330,7 @@ fn strict_parsing() {
     // unknown trailing fields in details are ignored (forward compatibility)
     let mut d = base(&[v4], None);
     let inner_len = d[1] as usize;
-    d.extend_from_slice(&[0x88, 0x01, 0x00]);
+    d.extend_from_slice(&[0x8a, 0x01, 0x00]);
     d[1] = (inner_len + 3) as u8;
     let c = with_raw_details(&d).unwrap();
     assert_eq!(c.raw_details(), &d[..]);
@@ -390,7 +390,7 @@ fn unsafe_network_family_rules() {
     .unwrap_err();
     assert_eq!(
         e.to_string(),
-        "IPv6 unsafe networks require an IPv6 address assignment: fd00::/64"
+        "IPv6 unsafe networks require an IPv6 address assignment or a CA with derivedV6: fd00::/64"
     );
     let e = try_new_test_cert(
         &ca,
@@ -411,16 +411,91 @@ fn unsafe_network_family_rules() {
         "h",
         now() - 5,
         now() + 300,
-        &[net("fd00::1/64"), net("10.0.0.1/8")],
+        &[net("fd00::1/64")],
+        &[net("fd01::/64")],
+        &[],
+    );
+    assert_eq!(h.cert.unsafe_networks(), &[net("fd01::/64")]);
+    // An IPv4 host under a CA with derivedV6 has an IPv6 alias, so it may
+    // route IPv6 too.
+    let derived = test_helpers::new_test_ca_derived(
+        now() - 10,
+        now() + 600,
+        &[net("10.0.0.0/8")],
+        &any,
+        &[],
+        Some("fd42::/96".parse().unwrap()),
+    );
+    let h = new_test_cert(
+        &derived,
+        "h",
+        now() - 5,
+        now() + 300,
+        &[net("10.0.0.1/8")],
         &[net("fd01::/64"), net("10.0.0.0/8")],
         &[],
     );
     // v4 sorts before v6
-    assert_eq!(h.cert.networks(), &[net("10.0.0.1/8"), net("fd00::1/64")]);
     assert_eq!(
         h.cert.unsafe_networks(),
         &[net("10.0.0.0/8"), net("fd01::/64")]
     );
+    pool_with(&derived)
+        .verify_certificate(now(), h.cert)
+        .unwrap();
+    // The rule is checked on verification too, not only when signing: the
+    // same host under a CA without derivedV6 (another key, so the signature
+    // matches only with the derived CA's) is refused.
+    let mut plain = derived.clone();
+    plain.cert = TbsCertificate {
+        name: "test ca".into(),
+        networks: vec![net("10.0.0.0/8")],
+        unsafe_networks: any.to_vec(),
+        is_ca: true,
+        not_before: now() - 10,
+        not_after: now() + 600,
+        public_key: derived.public_key.clone(),
+        ..Default::default()
+    }
+    .sign(None, &derived.private_key)
+    .unwrap();
+    let forged = h_with_issuer(&derived, &plain.cert);
+    let e = pool_with(&plain)
+        .verify_certificate(now(), forged)
+        .unwrap_err();
+    assert_eq!(
+        e.to_string(),
+        "IPv6 unsafe networks require an IPv6 address assignment or a CA with derivedV6: fd01::/64"
+    );
+}
+
+/// An IPv4 host with IPv6 unsafe networks signed by `signer` (whose key is
+/// `key_ca`'s) under `signer`'s fingerprint, bypassing the signing checks.
+fn h_with_issuer(key_ca: &test_helpers::TestCa, signer: &Certificate) -> Certificate {
+    let details = Details {
+        name: "h".into(),
+        networks: vec![net("10.0.0.1/8")],
+        unsafe_networks: vec![net("fd01::/64")],
+        not_before: signer.not_before_raw(),
+        not_after: signer.not_after_raw(),
+        issuer: signer.fingerprint(),
+        ..Details::default()
+    };
+    let raw_details = details.marshal().unwrap();
+    let mut c = Certificate {
+        details,
+        raw_details,
+        public_key: x25519_keypair().0,
+        signature: vec![],
+    };
+    let sk = ed25519_dalek::SigningKey::from_keypair_bytes(
+        key_ca.private_key.as_slice().try_into().unwrap(),
+    )
+    .unwrap();
+    c.signature = ed25519_dalek::Signer::sign(&sk, &c.signed_bytes())
+        .to_bytes()
+        .to_vec();
+    Certificate::unmarshal(&c.marshal()).unwrap()
 }
 
 #[test]
@@ -472,6 +547,7 @@ fn sign_and_check_signature() {
         not_before: now() - 60,
         not_after: now() + 60,
         public_key: pub_key.clone(),
+        derived_v6: None,
     };
     let c = tbs.sign(None, &priv_key).unwrap();
     assert!(c.check_signature(&pub_key));
@@ -632,25 +708,45 @@ fn verify_networks(unsafe_nets: bool) {
         };
         try_new_test_cert(&ca, "test", n, n + 300, hn, hu, &["test"])
     };
-    for (nets, bad) in [
-        (["10.1.0.0/24", "192.168.0.1/16"], "10.1.0.0/24"),
-        (["192.168.0.1/24", "10.1.0.0/24"], "10.1.0.0/24"),
-        (["10.0.1.0/15", "192.168.0.1/24"], "10.0.1.0/15"),
-        (["192.168.0.1/24", "10.0.1.0/15"], "10.0.1.0/15"),
-    ] {
+    // A host has one network; unsafe networks may be several.
+    let bad: &[(&[&str], &str)] = if unsafe_nets {
+        &[
+            (&["10.1.0.0/24", "192.168.0.1/16"], "10.1.0.0/24"),
+            (&["192.168.0.1/24", "10.1.0.0/24"], "10.1.0.0/24"),
+            (&["10.0.1.0/15", "192.168.0.1/24"], "10.0.1.0/15"),
+            (&["192.168.0.1/24", "10.0.1.0/15"], "10.0.1.0/15"),
+        ]
+    } else {
+        &[
+            (&["10.1.0.0/24"], "10.1.0.0/24"),
+            (&["192.168.0.1/16"], "192.168.0.1/16"),
+            (&["10.0.1.0/15"], "10.0.1.0/15"),
+        ]
+    };
+    for (nets, bad) in bad {
         assert_eq!(
-            try_cert(&nets).unwrap_err().to_string(),
+            try_cert(nets).unwrap_err().to_string(),
             format!(
                 "certificate contained {what} assignment outside the limitations of the signing ca: {bad}"
             )
         );
     }
-    for nets in [
-        &["10.0.1.0/16", "192.168.0.1/25"][..],
-        &["10.0.0.0/16", "192.168.0.0/24"],
-        &["192.168.0.0/24", "10.0.0.0/16"],
-        &["10.0.0.0/16"],
-    ] {
+    let good: &[&[&str]] = if unsafe_nets {
+        &[
+            &["10.0.1.0/16", "192.168.0.1/25"],
+            &["10.0.0.0/16", "192.168.0.0/24"],
+            &["192.168.0.0/24", "10.0.0.0/16"],
+            &["10.0.0.0/16"],
+        ]
+    } else {
+        &[
+            &["10.0.1.0/16"],
+            &["192.168.0.1/25"],
+            &["10.0.0.0/16"],
+            &["192.168.0.0/24"],
+        ]
+    };
+    for nets in good {
         let c = try_cert(nets).unwrap().cert;
         pool.verify_certificate(n, c).unwrap();
     }
@@ -666,10 +762,25 @@ fn verify_networks(unsafe_nets: bool) {
         );
         try_new_test_cert(&none, "t", n, n + 300, &host, &[], &[]).unwrap();
         let v6 = [overlay[0], net("fd00::/16")];
-        let any = new_test_ca(n, n + 600, &v6, &[net("0.0.0.0/0"), net("::/0")], &[]);
-        let host = [net("100.64.0.1/10"), net("fd00::1/64")];
-        let exit = [net("0.0.0.0/0"), net("::/0")];
-        try_new_test_cert(&any, "exit", n, n + 300, &host, &exit, &[]).unwrap();
+        let all = [net("0.0.0.0/0"), net("::/0")];
+        let any = new_test_ca(n, n + 600, &v6, &all, &[]);
+        let host = [net("100.64.0.1/10")];
+        let v6_host = [net("fd00::1/64")];
+        try_new_test_cert(&any, "exit", n, n + 300, &v6_host, &all[1..], &[]).unwrap();
+        // An IPv4 exit for IPv6 too needs the CA's derivedV6.
+        assert!(matches!(
+            try_new_test_cert(&any, "exit", n, n + 300, &host, &all, &[]),
+            Err(CertError::InvalidProperties(_))
+        ));
+        let derived = test_helpers::new_test_ca_derived(
+            n,
+            n + 600,
+            &v6,
+            &all,
+            &[],
+            Some("fd42::/96".parse().unwrap()),
+        );
+        try_new_test_cert(&derived, "exit", n, n + 300, &host, &all, &[]).unwrap();
     }
     // an IPv6 address is never inside an IPv4 CA network
     if !unsafe_nets {
@@ -705,10 +816,10 @@ fn verify_rejects_forged_constraints() {
         pool.verify_certificate(n, forged).unwrap_err(),
         CertError::SignatureMismatch
     );
-    // CAs cannot be verified as hosts (no issuer)
+    // CAs cannot be verified as hosts
     assert_eq!(
         pool.verify_certificate(n, ca.cert.clone()).unwrap_err(),
-        CertError::NoIssuer
+        CertError::NotHost
     );
 }
 
@@ -754,10 +865,11 @@ fn pool_from_pem() {
     let ca2 = new_test_ca(n, n + 3600, &[], &[], &[]);
     let expired = new_test_ca(n - 100, n - 50, &[], &[], &[]);
 
-    let load = CaPool::from_pem(b"", n).unwrap();
-    assert!(load.pool.cas().is_empty());
-    let load = CaPool::from_pem(b"   \n\t\n  ", n).unwrap();
-    assert!(load.pool.cas().is_empty());
+    assert_eq!(CaPool::from_pem(b"", n).unwrap_err(), CertError::NoCa);
+    assert_eq!(
+        CaPool::from_pem(b"   \n\t\n  ", n).unwrap_err(),
+        CertError::NoCa
+    );
 
     let mut bundle = b"# first\n\n".to_vec();
     bundle.extend(ca1.cert.marshal_pem());

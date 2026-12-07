@@ -151,6 +151,10 @@ tx_queue = 500
 mtu = 1300
 # Enable Linux TUN TSO/USO and checksum offloads. Needs a restart.
 #use_offloads = false
+# Configure the CA's derived IPv6 alias on the TUN interface (skipped with a
+# warning if tun.mtu < 1280). When disabled, DNS omits alias AAAA records.
+# A v4-only full tunnel still fails internet IPv6 closed. Needs a restart.
+#ipv6 = true
 
 # Linux policy routing: clawbula installs its routes into `route_table` (proto 176)
 # with two ip rules at `rule_priority` and `rule_priority + 1` separating marked
