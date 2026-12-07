@@ -550,10 +550,22 @@ mod tests {
     fn racing_lifts_split_the_counters() {
         let cs = state();
         cs.start_generation(1);
+        let start = std::sync::Barrier::new(3);
+        // Gen-1 workers keep going until they observe the lift, so the
+        // post-lift stale case is always reached regardless of scheduling.
         let run = |g: u32| {
-            (0..2000)
-                .map(|_| (g, cs.next_counter(g).unwrap()))
-                .collect::<Vec<_>>()
+            start.wait();
+            let mut out = Vec::new();
+            let mut saw_stale = false;
+            while out.len() < 2000 || (g == 1 && !saw_stale) {
+                if out.len() >= 2000 {
+                    std::thread::yield_now();
+                }
+                let a = cs.next_counter(g).unwrap();
+                saw_stale |= a.stale.is_some();
+                out.push((g, a));
+            }
+            out
         };
         let first = (1, cs.next_counter(1).unwrap());
         let mut all: Vec<(u32, Alloc)> = std::thread::scope(|s| {
