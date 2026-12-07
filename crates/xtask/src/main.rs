@@ -8,29 +8,21 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+mod verus;
+
 const USAGE: &str = "\
 usage: cargo xtask <task>
 
   ci                         fmt check, clippy, all tests
   e2e [ARGS...]              tests/e2e/run.sh ARGS (see tests/e2e/README.md)
-  model [SCENARIO...] [ARGS...]
-                             model check the path machine (crates/model; see
-                             `cargo xtask model --help`)
-  model --serve SCENARIO     stateright's web explorer for a scenario
   explore [--seeds N]        the simulator's random path scenarios (N seeds,
                              default 1000), and the outage guard
-  spec                       check the specification (crates/spec): every
-                             scenario with stateright, the mutants it must
-                             catch, and `kani` (hours)
-  kani [--jobs N] [SUITE...] the Kani proofs (needs cargo-kani 0.68) of the
-                             suites spec (the machines refine the spec, its
-                             member's invariants), mach (the machines' own),
-                             core (the decoders); default all, N harnesses
-                             at once (default the cores)
-  proverif [FILE...]         the handshake's ProVerif models
-                             (crates/spec/proverif; needs $PROVERIF or
-                             proverif on PATH), each query's verdict against
-                             its `(* expect: ... *)`
+  verus                      the Verus proofs of clawbula-machines (needs a
+                             Verus release in $VERUS or on PATH) and the
+                             trust audit of the verified sources
+  proverif [FILE...]         the handshake's ProVerif models (proverif/; needs
+                             $PROVERIF or proverif on PATH), each query's
+                             verdict against its `(* expect: ... *)`
   android sdk                install the NDK and platform with sdkmanager, and
                              the Rust targets of every ABI
   android lib [--abi LIST]   build libclawbula.so into android/app/src/main/jniLibs
@@ -82,10 +74,8 @@ fn main() -> ExitCode {
     let r = match args.as_slice() {
         ["ci"] => ci(),
         ["e2e", rest @ ..] => e2e(rest),
-        ["model", rest @ ..] => model(rest),
         ["explore", rest @ ..] => explore(rest),
-        ["spec"] => spec(),
-        ["kani", rest @ ..] => kani(rest),
+        ["verus"] => verus::verus(),
         ["proverif", rest @ ..] => proverif(rest),
         ["android", "sdk"] => android_sdk(),
         ["android", "lib", rest @ ..] => {
@@ -209,18 +199,6 @@ fn e2e(args: &[&str]) -> Result {
     run(Command::new(root().join("tests/e2e/run.sh")).args(args))
 }
 
-fn model(args: &[&str]) -> Result {
-    let args = args
-        .iter()
-        .map(|a| if *a == "--serve" { "serve" } else { a });
-    run(cargo()
-        .args(["run", "--release", "-q", "-p", "clawbula-model", "--"])
-        .args(args))
-}
-
-// Enable overflow checks for release verification runs without affecting shipped builds.
-const OVERFLOW_CHECKS: &str = "CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS";
-
 fn explore(args: &[&str]) -> Result {
     let seeds = match args {
         [] => "1000",
@@ -237,216 +215,8 @@ fn explore(args: &[&str]) -> Result {
             "--nocapture",
         ])
         .env("EXPLORE_SEEDS", seeds)
-        .env(OVERFLOW_CHECKS, "true"))
-}
-
-fn spec() -> Result {
-    run(cargo()
-        .args(["test", "--release", "-p", "clawbula-spec", "--lib"])
-        .args(["--", "--include-ignored", "--nocapture"]))?;
-    kani(&[])
-}
-
-// ---- Proofs -------------------------------------------------------------
-
-// `--no-assertion-reach-checks` avoids expensive per-assertion solver calls;
-// harnesses that use assumptions include explicit `kani::cover!` checks instead.
-const KANI_SUITES: &[(&str, &[&str])] = &[
-    (
-        "spec",
-        &[
-            "-p",
-            "clawbula-spec",
-            "--no-default-features",
-            "--features",
-            "proofs",
-            "-Z",
-            "stubbing",
-            "--no-assertion-reach-checks",
-        ],
-    ),
-    (
-        "mach",
-        &[
-            "-p",
-            "clawbula-machines",
-            "--features",
-            "proofs",
-            "-Z",
-            "stubbing",
-            "--no-assertion-reach-checks",
-        ],
-    ),
-    (
-        "core",
-        &["-p", "clawbula-core", "--no-assertion-reach-checks"],
-    ),
-];
-
-// Per-harness timeout. Avoid passing `--solver` globally so individual
-// harnesses can select their own via `#[kani::solver]`.
-const KANI_TIMEOUT: &str = "600s";
-
-#[derive(Default)]
-struct Harness {
-    name: String,
-    verdict: String,
-    secs: f64,
-    // Kani still reports SUCCESSFUL when a `cover!` is unreachable; track it
-    // separately to catch vacuous assumptions.
-    uncovered: bool,
-    timed_out: bool,
-}
-
-impl Harness {
-    fn passed(&self) -> bool {
-        self.verdict == "SUCCESSFUL" && !self.uncovered && !self.timed_out
-    }
-
-    fn outcome(&self) -> &str {
-        if self.timed_out {
-            "TIMEOUT"
-        } else if self.verdict.is_empty() {
-            "NO VERDICT"
-        } else if self.verdict == "SUCCESSFUL" && self.uncovered {
-            "UNCOVERED"
-        } else {
-            &self.verdict
-        }
-    }
-}
-
-fn kani(args: &[&str]) -> Result {
-    let mut jobs = std::thread::available_parallelism().map_or(1, usize::from);
-    let mut suites = Vec::new();
-    let mut it = args.iter();
-    while let Some(&a) = it.next() {
-        match a {
-            "--jobs" | "-j" => {
-                jobs = it
-                    .next()
-                    .and_then(|n| n.parse().ok())
-                    .filter(|&n| n > 0)
-                    .ok_or("--jobs needs a number")?;
-            }
-            _ => suites.push(
-                KANI_SUITES
-                    .iter()
-                    .find(|(n, _)| *n == a)
-                    .ok_or(format!("unknown suite {a} (spec, mach, core)\n\n{USAGE}"))?,
-            ),
-        }
-    }
-    if suites.is_empty() {
-        suites.extend(KANI_SUITES);
-    }
-    let mut failed = Vec::new();
-    for (suite, suite_args) in suites {
-        let mut cmd = cargo();
-        cmd.arg("kani")
-            .args(*suite_args)
-            .args(["-Z", "unstable-options", "--harness-timeout", KANI_TIMEOUT])
-            // Kani requires `--output-format terse` to run harnesses in parallel.
-            .args(["--output-format", "terse", "--jobs", &jobs.to_string()]);
-        let (harnesses, status) = run_kani(&mut cmd)?;
-        let mut sorted: Vec<&Harness> = harnesses.iter().collect();
-        sorted.sort_by(|a, b| b.secs.total_cmp(&a.secs));
-        let total: f64 = harnesses.iter().map(|h| h.secs).sum();
-        let bad = harnesses.iter().filter(|h| !h.passed()).count();
-        eprintln!(
-            "\nkani {suite}: {} harnesses, {bad} not passed, {total:.0} s in all",
-            harnesses.len()
-        );
-        for h in sorted {
-            eprintln!("  {:<10} {:>7.1} s  {}", h.outcome(), h.secs, h.name);
-        }
-        failed.extend(
-            harnesses
-                .iter()
-                .filter(|h| !h.passed())
-                .map(|h| format!("{suite} {} {}", h.outcome(), h.name)),
-        );
-        if !status.success() && bad == 0 {
-            failed.push(format!("{suite}: cargo kani {status}"));
-        } else if harnesses.is_empty() {
-            failed.push(format!("{suite}: no harness ran"));
-        }
-    }
-    if failed.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("not proved:\n  {}", failed.join("\n  ")))
-    }
-}
-
-// Streams `cargo kani --output-format terse` output and parses per-harness results.
-// Terse output prefixes lines with `Thread N: `, with unprefixed lines continuing the
-// most recent thread.
-fn run_kani(cmd: &mut Command) -> Result<(Vec<Harness>, std::process::ExitStatus)> {
-    use std::io::{BufRead, BufReader};
-    let shown = std::iter::once(cmd.get_program())
-        .chain(cmd.get_args())
-        .map(OsStr::to_string_lossy)
-        .collect::<Vec<_>>()
-        .join(" ");
-    eprintln!("$ {shown}");
-    let mut child = cmd
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{shown}: {e}"))?;
-    let out = child.stdout.take().expect("piped stdout");
-    let mut harnesses: Vec<Harness> = Vec::new();
-    // Maps worker thread ID to its active index in `harnesses`.
-    let mut running: Vec<(String, usize)> = Vec::new();
-    let mut thread = String::new();
-    for line in BufReader::new(out).lines() {
-        let line = line.map_err(|e| format!("{shown}: {e}"))?;
-        println!("{line}");
-        let rest = match line
-            .strip_prefix("Thread ")
-            .and_then(|l| l.split_once(": "))
-        {
-            Some((n, rest)) => {
-                thread = n.to_string();
-                rest
-            }
-            None => line.as_str(),
-        };
-        if let Some(name) = rest
-            .strip_prefix("Checking harness ")
-            .map(|n| n.trim_end_matches("..."))
-        {
-            harnesses.push(Harness {
-                name: name.to_string(),
-                ..Harness::default()
-            });
-            running.retain(|(t, _)| *t != thread);
-            running.push((thread.clone(), harnesses.len() - 1));
-            continue;
-        }
-        let Some(h) = running
-            .iter()
-            .find(|(t, _)| *t == thread)
-            .map(|&(_, i)| &mut harnesses[i])
-        else {
-            continue;
-        };
-        let rest = rest.trim();
-        if let Some(v) = rest.strip_prefix("VERIFICATION:- ") {
-            h.verdict = v.to_string();
-        } else if let Some(t) = rest.strip_prefix("Verification Time: ") {
-            h.secs = t.trim_end_matches('s').parse().unwrap_or(0.0);
-        } else if rest.contains("timed out") {
-            h.timed_out = true;
-        } else if let Some(c) = rest
-            .strip_prefix("** ")
-            .and_then(|c| c.strip_suffix(" cover properties satisfied"))
-        {
-            h.uncovered = c.split_once(" of ").is_some_and(|(m, n)| m != n);
-        }
-    }
-    let status = child.wait().map_err(|e| format!("{shown}: {e}"))?;
-    Ok((harnesses, status))
+        // Overflow checks for the release run, not for shipped builds.
+        .env("CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS", "true"))
 }
 
 // Maps `(* expect: <verdict> *)` annotations to ProVerif `RESULT` line suffixes.
@@ -461,7 +231,7 @@ const PROVERIF_JOBS: usize = 4;
 
 fn proverif(args: &[&str]) -> Result {
     use std::sync::{Arc, Mutex, mpsc};
-    let dir = root().join("crates/spec/proverif");
+    let dir = root().join("proverif");
     let bin = env::var_os("PROVERIF").unwrap_or_else(|| "proverif".into());
     let mut files = Vec::new();
     if args.is_empty() {

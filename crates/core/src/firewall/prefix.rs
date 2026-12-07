@@ -1,5 +1,7 @@
 //! A prefix compiled to integer mask-and-compare form, for the per-packet
 //! address checks (`IpNet::contains` recomputes the network every call).
+//! The matching is [`clawbula_machines::prefix`], verified to contain exactly
+//! the addresses sharing the network's top `len` bits; this only converts.
 
 use std::net::IpAddr;
 
@@ -14,55 +16,35 @@ pub(crate) fn addr_bits(a: IpAddr) -> (u128, bool) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Prefix {
-    bits: u128,
-    mask: u128,
-    len: u8,
-    v6: bool,
-}
+pub(crate) struct Prefix(clawbula_machines::prefix::Prefix);
 
 impl Prefix {
     pub fn new(n: &IpNet) -> Prefix {
-        let (b, v6) = addr_bits(n.addr());
-        let width: u32 = if v6 { 128 } else { 32 };
-        let len = n.prefix_len();
-        let full = if v6 { u128::MAX } else { u32::MAX as u128 };
-        let mask = if len == 0 {
-            0
-        } else {
-            (u128::MAX << (width - len as u32)) & full
-        };
-        Prefix {
-            bits: b & mask,
-            mask,
-            len,
-            v6,
-        }
+        use clawbula_machines::prefix::Prefix as P;
+        Prefix(match n {
+            IpNet::V4(n) => P::new_v4(n.addr().into(), n.prefix_len()),
+            IpNet::V6(n) => P::new_v6(n.addr().into(), n.prefix_len()),
+        })
     }
 
     pub fn host(a: IpAddr) -> Prefix {
-        let (bits, v6) = addr_bits(a);
-        let (mask, len) = if v6 {
-            (u128::MAX, 128)
-        } else {
-            (u32::MAX as u128, 32)
-        };
-        Prefix {
-            bits,
-            mask,
-            len,
-            v6,
-        }
+        use clawbula_machines::prefix::Prefix as P;
+        Prefix(match a {
+            IpAddr::V4(a) => P::host_v4(a.into()),
+            IpAddr::V6(a) => P::host_v6(a.into()),
+        })
     }
 
     #[inline(always)]
     pub fn contains(&self, a: IpAddr) -> bool {
-        let (b, v6) = addr_bits(a);
-        v6 == self.v6 && b & self.mask == self.bits
+        match a {
+            IpAddr::V4(a) => self.0.contains_v4(a.into()),
+            IpAddr::V6(a) => self.0.contains_v6(a.into()),
+        }
     }
 
     pub fn len(&self) -> u8 {
-        self.len
+        self.0.prefix_len()
     }
 }
 

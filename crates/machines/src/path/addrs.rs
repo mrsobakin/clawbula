@@ -1,39 +1,19 @@
-//! Sorted, deduplicated address set implementation ([`Addrs`]).
+//! Sorted, deduplicated address set ([`Addrs`]) and address classification.
 
-use core::cmp::Ordering;
-use core::fmt::Debug;
-use core::hash::Hash;
-use core::net::SocketAddr;
+use alloc::vec::Vec;
+use core::net::{IpAddr, SocketAddr};
 
+use ipnet::IpNet;
+
+use super::Class;
 use super::discovery::addr_order;
-use super::{Items, List, Set};
 
-/// Address type stored in [`Addrs`], [`Paths`](super::Paths), and
-/// [`ProbeList`](super::ProbeList).
-///
-/// `order` must define a total order consistent with `Eq`.
-pub trait Address: Copy + Eq + Hash + Debug {
-    fn order(&self, o: &Self) -> Ordering;
-}
+/// Deduplicated address list kept sorted by [`addr_order`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Addrs(Vec<SocketAddr>);
 
-impl Address for SocketAddr {
-    fn order(&self, o: &SocketAddr) -> Ordering {
-        addr_order(self, o)
-    }
-}
-
-/// Deduplicated address list kept sorted by [`Address::order`].
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Addrs<A = SocketAddr>(List<A>);
-
-impl<A> Default for Addrs<A> {
-    fn default() -> Addrs<A> {
-        Addrs(List::new())
-    }
-}
-
-impl<A: Address> Addrs<A> {
-    pub fn of(addrs: impl IntoIterator<Item = A>) -> Addrs<A> {
+impl Addrs {
+    pub fn of(addrs: impl IntoIterator<Item = SocketAddr>) -> Addrs {
         let mut s = Addrs::default();
         for a in addrs {
             s.insert(a);
@@ -42,7 +22,7 @@ impl<A: Address> Addrs<A> {
     }
 
     /// Wraps a list that is already sorted and deduplicated.
-    pub(super) fn sorted(l: List<A>) -> Addrs<A> {
+    pub(super) fn sorted(l: Vec<SocketAddr>) -> Addrs {
         Addrs(l)
     }
 
@@ -54,48 +34,44 @@ impl<A: Address> Addrs<A> {
         self.0.is_empty()
     }
 
-    pub fn list(&self) -> &List<A> {
+    pub fn list(&self) -> &[SocketAddr] {
         &self.0
     }
-}
 
-impl<A: Address> Set<A> for Addrs<A> {
-    fn contains(&self, a: A) -> bool {
+    pub fn contains(&self, a: SocketAddr) -> bool {
         self.0.contains(&a)
     }
 
-    fn insert(&mut self, a: A) {
-        if let Err(i) = self.0.binary_search_by(|b| b.order(&a)) {
+    pub fn insert(&mut self, a: SocketAddr) {
+        if let Err(i) = self.0.binary_search_by(|b| addr_order(b, &a)) {
             self.0.insert(i, a);
         }
     }
 
-    fn union(&mut self, o: &Addrs<A>) {
-        for a in o.0.items() {
+    pub fn union(&mut self, o: &Addrs) {
+        for &a in &o.0 {
             self.insert(a);
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub fn iter(&self) -> impl Iterator<Item = SocketAddr> + '_ {
+        self.0.iter().copied()
     }
 
-    fn iter(&self) -> impl Iterator<Item = A> + '_ {
-        self.0.items()
-    }
-
-    fn best<K: Ord>(mut self, n: usize, key: impl Fn(A) -> K) -> Addrs<A> {
+    /// Retains up to `n` addresses with the highest `key` (breaking ties by
+    /// set order) while preserving the set's order.
+    pub fn best<K: Ord>(mut self, n: usize, key: impl Fn(SocketAddr) -> K) -> Addrs {
         if self.0.len() > n {
             let mut ranked = self.0.clone();
             ranked.sort_by_key(|a| core::cmp::Reverse(key(*a)));
-            let kept: List<A> = ranked.into_iter().take(n).collect();
-            self.0.retain(|a| kept.contains(a));
+            ranked.truncate(n);
+            self.0.retain(|a| ranked.contains(a));
         }
         self
     }
 }
 
-impl<A: core::fmt::Display> core::fmt::Display for Addrs<A> {
+impl core::fmt::Display for Addrs {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("[")?;
         for (i, a) in self.0.iter().enumerate() {
@@ -105,5 +81,55 @@ impl<A: core::fmt::Display> core::fmt::Display for Addrs<A> {
             a.fmt(f)?;
         }
         f.write_str("]")
+    }
+}
+
+/// Returns whether `ip` is usable as a path candidate (excludes loopback,
+/// link-local, multicast, broadcast, and unspecified addresses).
+pub fn usable_candidate(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(a) => {
+            !(a.is_loopback()
+                || a.is_link_local()
+                || a.is_multicast()
+                || a.is_broadcast()
+                || a.is_unspecified())
+        }
+        IpAddr::V6(a) => {
+            !(a.is_loopback()
+                || a.is_unicast_link_local()
+                || a.is_multicast()
+                || a.is_unspecified())
+        }
+    }
+}
+
+/// Returns whether `addr` is canonical IPv6 (IPv4-mapped addresses return false).
+pub fn is_v6(addr: SocketAddr) -> bool {
+    addr.ip().to_canonical().is_ipv6()
+}
+
+/// Classifies a direct peer address: `OnLink` if contained in `local_nets`,
+/// `Private` if non-global (RFC 1918, CGNAT `100.64.0.0/10`, IPv6 ULA),
+/// otherwise `Public`.
+pub fn class_of(addr: SocketAddr, local_nets: &[IpNet]) -> Class {
+    let ip = addr.ip().to_canonical();
+    if local_nets.iter().any(|n| n.contains(&ip)) {
+        Class::OnLink
+    } else if !is_global(ip) {
+        Class::Private
+    } else {
+        Class::Public
+    }
+}
+
+/// Returns whether `ip` is globally routable (excludes RFC 1918, `100.64/10`, and ULA).
+pub(crate) fn is_global(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let o = a.octets();
+            !(a.is_private() || (o[0] == 100 && (o[1] & 0xc0) == 64))
+        }
+        IpAddr::V6(a) => (a.segments()[0] & 0xfe00) != 0xfc00,
     }
 }

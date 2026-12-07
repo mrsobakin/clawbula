@@ -15,6 +15,7 @@ use super::peer::PeerEntry;
 use super::timers::{self, Slot, Stamps};
 use crate::lighthouse::RemoteList;
 use crate::node::path::RolePreference;
+use crate::ratelimit::{Bucket, Rate};
 use crate::time::Instant;
 
 /// Per-peer WireGuard timers (passive keepalive and dead peer detection) stored
@@ -439,15 +440,15 @@ impl Traffic {
 struct HostCtl {
     /// Timestamp when the tunnel was first logged as up (first authenticated packet).
     up_since: Option<Instant>,
-    relay_control: Option<crate::ratelimit::Bucket>,
-    replies: Option<crate::ratelimit::Bucket>,
+    relay_control: Option<Bucket>,
+    replies: Option<Bucket>,
 }
 
-/// Per-peer rate limit `(rate/sec, burst)` for inbound `RelayControl` messages.
-pub const RELAY_CONTROL_RATE: (f64, f64) = (20.0, 100.0);
+/// Per-peer rate limit for inbound `RelayControl` messages.
+pub const RELAY_CONTROL_RATE: Rate = Rate::new(20, 100);
 
-/// Per-peer rate limit `(rate/sec, burst)` for answering test requests, probes, and lookups.
-pub const REPLY_RATE: (f64, f64) = (16.0, 32.0);
+/// Per-peer rate limit for answering test requests, probes, and lookups.
+pub const REPLY_RATE: Rate = Rate::new(16, 32);
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -685,7 +686,7 @@ impl Session {
         }
     }
 
-    pub(crate) fn with_path<R>(&self, f: impl FnOnce(&mut PeerPath) -> R) -> Option<R> {
+    pub(crate) fn with_path<R>(&self, f: impl FnOnce(&PeerPath) -> R) -> Option<R> {
         self.peer.upgrade()?.with_path(f)
     }
 
@@ -777,19 +778,19 @@ impl Session {
     }
 
     pub(crate) fn relay_control_allowed(&self, now: Instant) -> bool {
-        let (rate, burst) = RELAY_CONTROL_RATE;
+        let r = RELAY_CONTROL_RATE;
         let mut c = self.ctl.lock();
         c.relay_control
-            .get_or_insert_with(|| crate::ratelimit::Bucket::full(burst, now))
-            .check(now, rate, burst)
+            .get_or_insert_with(|| Bucket::full(r, now))
+            .check(now, r)
     }
 
     pub(crate) fn reply_allowed(&self, now: Instant) -> bool {
-        let (rate, burst) = REPLY_RATE;
+        let r = REPLY_RATE;
         let mut c = self.ctl.lock();
         c.replies
-            .get_or_insert_with(|| crate::ratelimit::Bucket::full(burst, now))
-            .check(now, rate, burst)
+            .get_or_insert_with(|| Bucket::full(r, now))
+            .check(now, r)
     }
 
     /// Updates both the session's `rx_at` stamp and the shared peer timers.
@@ -923,12 +924,11 @@ mod tests {
     fn replies_are_rate_limited() {
         let h = session(&[ip("10.0.0.2")], 1);
         let t = crate::time::Instant::now();
-        let (rate, burst) = REPLY_RATE;
         let answered = (0..100).filter(|_| h.reply_allowed(t)).count();
-        assert_eq!(answered, burst as usize);
+        assert_eq!(answered, REPLY_RATE.burst as usize);
         let later = t + Duration::from_secs(1);
         let answered = (0..100).filter(|_| h.reply_allowed(later)).count();
-        assert_eq!(answered, rate as usize);
+        assert_eq!(answered, REPLY_RATE.per_sec as usize);
     }
 
     #[test]
@@ -1056,52 +1056,46 @@ mod tests {
         init.remote = Some(a);
         init.remotes = h.remotes.clone();
         let peer = init.peer.clone();
-        let h = Session::new(init);
+        let h = Arc::new(Session::new(init));
         assert_eq!(h.from, Some(a));
-        struct Family;
-        impl super::super::path::View<super::super::peer::NodeTypes> for Family {
-            fn hub(&self) -> bool {
-                false
-            }
-            fn leads(&self) -> bool {
-                false
-            }
-            fn class(&self, _: SocketAddr) -> super::super::path::Class {
-                super::super::path::Class::Public
-            }
-            fn v6(&self, a: SocketAddr) -> bool {
-                super::super::path::is_v6(a)
-            }
-            fn usable(&self, _: SocketAddr) -> bool {
-                true
-            }
-            fn candidates(&self) -> super::super::path::Addrs {
-                Default::default()
-            }
-            fn allowed(&self, _: SocketAddr) -> bool {
-                true
-            }
-            fn relay(&self) -> bool {
-                false
-            }
-            fn dead_since(&self) -> Option<Instant> {
-                None
-            }
-            fn last_peer_data(&self) -> Option<Instant> {
-                None
-            }
-            fn last_tx(&self) -> Option<Instant> {
-                None
-            }
-            fn last_rx(&self) -> Option<Instant> {
-                None
-            }
-        }
         peer.with(|st| {
-            let c = &mut clawbula_machines::types::Now(h.created);
-            let mut p = PeerPath::new(c);
-            p.start(c, h.from, &Family, &mut Vec::new());
-            st.peer.path = Some(p);
+            // Answering the session's handshake starts the path on its source.
+            use crate::node::tunnel;
+            use clawbula_machines::peer::{Action, Event, Snapshot};
+            let v = Snapshot {
+                tunnel: tunnel::Snapshot {
+                    sessions: vec![tunnel::Facts {
+                        id: h.local_index,
+                        initiator: false,
+                        created: h.created,
+                        from: h.from,
+                        cands: Candidates::default(),
+                        last_rx: None,
+                        expires: None,
+                        spent: false,
+                        invalid: None,
+                        counter_rekey: false,
+                    }],
+                    dead_since: None,
+                    keepalive_since: None,
+                    last_tx: None,
+                    last_peer_rx: None,
+                },
+                path: Some(clawbula_machines::path::Snapshot {
+                    allow: clawbula_machines::path::Allow::Any,
+                    ..clawbula_machines::path::Snapshot::blank()
+                }),
+                declared_dead: false,
+            };
+            let ev = Event::Tunnel(tunnel::Event::Answered(h.local_index));
+            let mut out = Vec::new();
+            let rng = &mut crate::node::path_io::NodeRandom;
+            st.peer.handle(h.created, ev, &v, rng, &mut out);
+            for a in &out {
+                if let Action::Tunnel(a) = a {
+                    st.track(a, Some(&h));
+                }
+            }
         });
         assert_eq!(h.remote(), Some(a));
         assert_eq!(h.with_path(|m| m.remembered()), Some([Some(a), None]));

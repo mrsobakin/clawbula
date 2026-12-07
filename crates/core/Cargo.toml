@@ -31,6 +31,3 @@ tracing-subscriber.workspace = true
 # Independent Noise implementation for cross-testing the handshake.
 snow = { version = "0.10", features = ["risky-raw-split"] }
 serde_json.workspace = true
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

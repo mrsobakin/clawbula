@@ -68,9 +68,12 @@ impl<V> PrefixTable<V> {
 
 /// A CIDR tree of allow/deny values with an implicit default
 /// for each address family.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AllowList {
     tree: PrefixTable<bool>,
+    /// The same rules, longest prefix first, for the path machine
+    /// ([`clawbula_machines::path::Allow::Rules`]).
+    rules: Vec<(IpNet, bool)>,
 }
 
 impl AllowList {
@@ -80,13 +83,28 @@ impl AllowList {
         self.tree.lookup(addr).copied().unwrap_or(false)
     }
 
+    fn insert(&mut self, n: IpNet, v: bool) {
+        self.tree.insert(n, v);
+        let n = n.trunc();
+        if let Some(e) = self.rules.iter_mut().find(|(k, _)| *k == n) {
+            e.1 = v;
+            return;
+        }
+        let pos = self
+            .rules
+            .iter()
+            .position(|(k, _)| k.prefix_len() < n.prefix_len())
+            .unwrap_or(self.rules.len());
+        self.rules.insert(pos, (n, v));
+    }
+
     #[cfg(test)]
     pub(crate) fn from_entries(entries: &[(&str, bool)]) -> AllowList {
-        let mut tree = PrefixTable::default();
+        let mut l = AllowList::default();
         for (n, v) in entries {
-            tree.insert(n.parse().unwrap(), *v);
+            l.insert(n.parse().unwrap(), *v);
         }
-        AllowList { tree }
+        l
     }
 }
 
@@ -114,7 +132,7 @@ fn new_allow_list(
     if entries.is_empty() {
         return Ok(None);
     }
-    let mut tree = PrefixTable::default();
+    let mut list = AllowList::default();
     let fresh = Rules {
         first_value: true,
         all_values_match: true,
@@ -128,7 +146,7 @@ fn new_allow_list(
         let is4 = ip_net.addr().to_canonical().is_ipv4();
         let unmapped = unmap_prefix(ip_net);
         if let Some(n) = unmapped {
-            tree.insert(n, value);
+            list.insert(n, value);
         }
 
         let rules = if is4 { &mut rules4 } else { &mut rules6 };
@@ -153,10 +171,10 @@ fn new_allow_list(
                 "{k} contains both true and false rules, but no default set for {default}"
             )));
         }
-        tree.insert(default.parse().unwrap(), !rules.all_values);
+        list.insert(default.parse().unwrap(), !rules.all_values);
     }
 
-    Ok(Some(AllowList { tree }))
+    Ok(Some(list))
 }
 
 /// One `interfaces:` rule of a [`LocalAllowList`].
@@ -265,6 +283,11 @@ impl RemoteAllowList {
     pub fn allow(&self, udp: IpAddr) -> bool {
         opt_allow(self.allow_list.as_ref(), udp)
     }
+
+    /// The rules, longest prefix first; `None` allows everything.
+    pub fn rules(&self) -> Option<&[(IpNet, bool)]> {
+        self.allow_list.as_ref().map(|l| &l.rules[..])
+    }
 }
 
 #[cfg(test)]
@@ -324,6 +347,19 @@ mod tests {
         assert!(!r.allow(ip("::1")));
         assert!(r.allow(ip("fd01::1")));
         assert!(!r.allow(ip("fd00::1")));
+        // The path machine's copy of the rules decides the same.
+        let rules = clawbula_machines::path::Allow::Rules(r.rules().unwrap());
+        for a in [
+            "1.1.1.1",
+            "10.1.1.1",
+            "10.42.42.1",
+            "::1",
+            "fd01::1",
+            "fd00::1",
+            "::ffff:10.42.42.1",
+        ] {
+            assert_eq!(rules.allows(ip(a)), r.allow(ip(a)), "{a}");
+        }
 
         // Only allow rules: everything else is denied.
         let r = remote("[lighthouse.remote_allow_list]\n\"10.0.0.0/8\" = true\n").unwrap();

@@ -94,7 +94,8 @@ impl Node {
                 .map
                 .iter()
                 .filter_map(|(vpn, m)| {
-                    let (tries, started, rekey) = m.with(|st| st.peer.tunnel.attempt_progress())?;
+                    let (tries, started, rekey) =
+                        m.with(|st| st.peer.tunnel().attempt_progress())?;
                     Some(HandshakeStatus {
                         vpn_addr: *vpn,
                         started: unix_ms(now, started),

@@ -458,12 +458,10 @@ impl Run {
             let peer = self.vpn(1 - x);
             let remote = self.machine(x, |m| m.remote());
             let challenging = self.machine(x, |m| m.challenging());
-            let t = n.control.lock().tunnels.with(peer, |m| {
-                let ix = |s: Option<std::sync::Arc<crate::node::session::Session>>| {
-                    s.map(|s| s.local_index)
-                };
+            let t = n.control.lock().tunnels.with(peer, |st| {
+                let m = st.peer.tunnel();
                 (
-                    [ix(m.current()), ix(m.previous()), ix(m.next())],
+                    [m.current(), m.previous(), m.next()],
                     m.attempt()
                         .map(|a| (a.rekey, a.tries, a.next_at.saturating_duration_since(now))),
                 )

@@ -4,11 +4,17 @@
 //! - [`tunnel`]: WireGuard-style session slots and handshake retries
 //! - [`peer`]: combined tunnel and path state machine with hand-offs
 //! - [`isolation`]: per-peer traffic isolation policy
-//! - [`node`]: pure decision functions shared with `clawbula-core` and `crates/spec`
+//! - [`node`]: pure decision functions shared with `clawbula-core`
+//! - [`relay`]: lighthouse relay forwarding, acceptance, notices, and choice
+//! - [`prefix`]: CIDR prefix matching for the firewall and overlay
+//! - [`ratelimit`]: the integer token bucket
+//! - [`replay`]: anti-replay window math and a sequential window model
 //!
 //! This crate is `no_std` so the state machines cannot access clocks, locks,
-//! sockets, or logging directly. Time enters via [`Instant`] or [`types::Clock`],
-//! randomness via [`path::Random`], and external state via each machine's `View`.
+//! sockets, or logging directly. Time enters as an [`Instant`], randomness via
+//! [`path::Random`], and external state via each machine's per-step
+//! `Snapshot`. Sessions and handshake rounds are `u32` IDs; their payloads stay
+//! with the caller.
 #![no_std]
 #![deny(unsafe_code)]
 
@@ -20,11 +26,14 @@ pub mod isolation;
 pub mod node;
 pub mod path;
 pub mod peer;
+pub mod prefix;
+pub mod ratelimit;
+pub mod relay;
+pub mod replay;
 mod time;
+// Ghost code only: the top-level theorems, erased from ordinary builds.
+#[cfg(verus_keep_ghost)]
+mod theorems;
 pub mod tunnel;
-pub mod types;
 
-#[cfg(all(kani, feature = "proofs"))]
-mod proofs;
-
-pub use time::Instant;
+pub use time::{Instant, jitter_range};

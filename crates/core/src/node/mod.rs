@@ -55,7 +55,6 @@ pub(crate) mod isolation;
 pub(crate) mod keys;
 mod lh_io;
 pub(crate) mod lookup;
-mod once;
 mod outside;
 pub mod path;
 mod path_io;
@@ -823,7 +822,10 @@ impl Node {
 
     #[cfg(test)]
     pub(crate) fn unmask_index(&self, pkt: &mut [u8]) -> u32 {
-        crate::wire::mask_index(&self.index_key, pkt);
+        assert!(
+            crate::wire::mask_index(&self.index_key, pkt),
+            "a masked index"
+        );
         crate::wire::index(pkt).expect("an index")
     }
 

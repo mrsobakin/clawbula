@@ -1,29 +1,47 @@
 //! Monotonic timestamps in nanoseconds with `std::time::Instant` semantics.
 //!
 //! Production code reads the system clock via [`Instant::now`] (under `std`);
-//! models and proofs construct synthetic timestamps with [`Instant::from_nanos`].
+//! tests construct synthetic timestamps with [`Instant::from_nanos`].
 
 use core::fmt;
 use core::ops::{Add, AddAssign, Sub, SubAssign};
 use core::time::Duration;
 
+use vstd::prelude::*;
+
+verus! {
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct Instant(u64);
+
+impl Instant {
+    /// The nanoseconds an instant holds (what verified code reasons about).
+    pub closed spec fn nanos(self) -> u64 {
+        self.0
+    }
+
+    pub const fn from_nanos(n: u64) -> (r: Instant)
+        ensures
+            r.nanos() == n,
+    {
+        Instant(n)
+    }
+
+    pub const fn as_nanos(self) -> (r: u64)
+        ensures
+            r == self.nanos(),
+    {
+        self.0
+    }
+}
+
+} // verus!
 
 fn nanos(d: Duration) -> Option<u64> {
     u64::try_from(d.as_nanos()).ok()
 }
 
 impl Instant {
-    pub const fn from_nanos(n: u64) -> Instant {
-        Instant(n)
-    }
-
-    pub const fn as_nanos(self) -> u64 {
-        self.0
-    }
-
     pub fn checked_duration_since(self, earlier: Instant) -> Option<Duration> {
         self.0.checked_sub(earlier.0).map(Duration::from_nanos)
     }
@@ -44,6 +62,23 @@ impl Instant {
 
     pub fn checked_sub(self, d: Duration) -> Option<Instant> {
         self.0.checked_sub(nanos(d)?).map(Instant)
+    }
+}
+
+/// The range `d ± d * per_mille / 1000` that jitter draws from (saturating).
+pub const fn jitter_range(d: Duration, per_mille: u16) -> (Duration, Duration) {
+    let n = d.as_nanos();
+    let delta = n * per_mille as u128 / 1000;
+    let lo = n.saturating_sub(delta);
+    let hi = n.saturating_add(delta);
+    (saturate(lo), saturate(hi))
+}
+
+const fn saturate(n: u128) -> Duration {
+    if n > u64::MAX as u128 {
+        Duration::from_nanos(u64::MAX)
+    } else {
+        Duration::from_nanos(n as u64)
     }
 }
 
@@ -148,6 +183,21 @@ mod tests {
         assert_eq!((t - d).as_nanos(), 3_500_000_000);
         assert_eq!(t.checked_sub(Duration::from_secs(6)), None);
         assert_eq!(format!("{t:?}"), "5.000000000s");
+    }
+
+    #[test]
+    fn jitter_ranges() {
+        let s = Duration::from_secs(10);
+        assert_eq!(
+            jitter_range(s, 200),
+            (Duration::from_secs(8), Duration::from_secs(12))
+        );
+        assert_eq!(jitter_range(s, 0), (s, s));
+        assert_eq!(jitter_range(s, 2000).0, Duration::ZERO);
+        assert_eq!(
+            jitter_range(Duration::MAX, 1000).1,
+            Duration::from_nanos(u64::MAX)
+        );
     }
 
     #[test]

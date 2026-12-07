@@ -1,7 +1,15 @@
 //! Binary encodings for encrypted inner payloads: [`HandshakePayload`],
 //! underlay candidate lists ([`encode_cands`], shared by handshakes, punch
 //! requests, and test replies), and relay control messages
-//! ([`encode_relay_control`]). All decoders are bounds-checked and panic-free.
+//! ([`encode_relay_control`]). All decoders are bounds-checked and panic-free:
+//! they take attacker-chosen bytes, so the module denies indexing, slicing,
+//! unchecked arithmetic, and `unwrap`/`expect`.
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
 
 mod handshake;
 mod relay;

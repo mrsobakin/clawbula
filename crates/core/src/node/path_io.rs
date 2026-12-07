@@ -1,22 +1,19 @@
 //! Node integration for the path state machine ([`super::path`]): feeds
-//! events under the per-peer lock, implements [`View`], and executes actions.
+//! events under the per-peer lock, builds its snapshots, and executes actions.
 //!
 //! Lock order: `control` -> per-peer lock -> `hostmap` / remote list.
 //! Never acquire a peer lock while holding a hostmap guard.
 
-use std::cell::OnceCell;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use super::RuntimeSettings;
-use super::once::Once;
 use super::path::{
-    Action, Addrs, Class, Event, Note, PeerPath, Random, Remote, Snapshot, Token, View, Why,
-    class_of, is_v6, usable_candidate,
+    Action, Addrs, Allow, Class, Event, Note, PeerPath, Random, Remote, Snapshot, Token, Why,
+    class_of,
 };
-use super::peer::NodeTypes;
-use super::peer_io::Decided;
+use super::peer_io::{Brought, Decided};
 use super::send::Msg;
 use super::session::Session;
 use super::{Control, Node, Transmit, inc};
@@ -36,121 +33,82 @@ impl Transmit for NoSend {
     fn write_tun(&mut self, _packet: &[u8]) {}
 }
 
-/// Memoized [`View`] of node state for a single path-machine step ([`super::once`]).
-pub(crate) struct NodeView<'a> {
-    node: &'a Node,
-    hi: &'a Session,
-    /// Event timestamp (relays in backoff past this time are unavailable).
-    now: Instant,
+/// Node configuration the path machine's snapshots read, loaded once per step.
+pub(crate) struct PathInputs {
     settings: Arc<RuntimeSettings>,
     local_nets: Arc<Vec<IpNet>>,
     remote_allow: Arc<RemoteAllowList>,
-    candidates: OnceCell<Addrs>,
-    relay: Once<bool>,
-    dead_since: Once<Option<Instant>>,
-    last_peer_data: Once<Option<Instant>>,
-    last_tx: Once<Option<Instant>>,
-    last_rx: Once<Option<Instant>>,
 }
 
-impl<'a> NodeView<'a> {
-    pub(crate) fn new(node: &'a Node, hi: &'a Session, now: Instant) -> NodeView<'a> {
-        NodeView {
-            node,
-            hi,
-            now,
+impl PathInputs {
+    pub(crate) fn new(node: &Node) -> PathInputs {
+        PathInputs {
             settings: node.settings.load_full(),
             local_nets: node.local_nets.load_full(),
             remote_allow: node.remote_allow.load_full(),
-            candidates: OnceCell::new(),
-            relay: Once::new(),
-            dead_since: Once::new(),
-            last_peer_data: Once::new(),
-            last_tx: Once::new(),
-            last_rx: Once::new(),
         }
     }
-}
 
-impl View<NodeTypes> for NodeView<'_> {
-    fn hub(&self) -> bool {
+    /// The path machine's view of `hi`'s peer at `now` (relays in backoff
+    /// past `now` are unavailable).
+    pub(crate) fn snapshot(
+        &self,
+        node: &Node,
+        hi: &Session,
+        now: Instant,
+    ) -> super::path::PathFacts<'_> {
         let s = &self.settings;
         #[cfg(test)]
-        if s.no_rounds {
-            return true;
-        }
-        s.am_lighthouse
-    }
-    fn leads(&self) -> bool {
+        let hub = s.no_rounds || s.am_lighthouse;
+        #[cfg(not(test))]
+        let hub = s.am_lighthouse;
+        let (cs, (mine, peer)) = (&hi.cs, hi.roles);
+        let leads = (mine, cs.my_cert.public_key()) < (peer, cs.peer_cert.certificate.public_key());
         #[cfg(test)]
-        if let Some(l) = self.settings.leads {
-            return l;
+        let leads = s.leads.unwrap_or(leads);
+        // Below `Direct`, no direct candidates are allowed so the tunnel stays
+        // relayed ([`super::isolation`]).
+        let allow = if !clawbula_machines::isolation::shares_candidates(hi.level) {
+            Allow::Nothing
+        } else {
+            self.remote_allow.rules().map_or(Allow::Any, Allow::Rules)
+        };
+        let t = &hi.timers;
+        super::path::PathFacts {
+            hub,
+            leads,
+            relay: node.find_relay(hi, now).is_some(),
+            candidates: Addrs::of(hi.remotes.copy_addrs()),
+            dead_since: t.dead_since(),
+            last_peer_data: t.last_peer_data(),
+            last_tx: t.last_tx(),
+            last_rx: t.last_rx(),
+            local: &self.local_nets,
+            allow,
         }
-        let (cs, (mine, peer)) = (&self.hi.cs, self.hi.roles);
-        (mine, cs.my_cert.public_key()) < (peer, cs.peer_cert.certificate.public_key())
-    }
-    fn class(&self, addr: SocketAddr) -> Class {
-        class_of(addr, &self.local_nets)
-    }
-
-    fn v6(&self, addr: SocketAddr) -> bool {
-        is_v6(addr)
-    }
-
-    fn usable(&self, addr: SocketAddr) -> bool {
-        usable_candidate(addr.ip())
-    }
-
-    fn candidates(&self) -> Addrs {
-        self.candidates
-            .get_or_init(|| Addrs::of(self.hi.remotes.copy_addrs()))
-            .clone()
-    }
-
-    /// Below `Direct`, no direct candidates are allowed so the tunnel stays relayed
-    /// ([`super::isolation`]).
-    fn allowed(&self, addr: SocketAddr) -> bool {
-        clawbula_machines::isolation::shares_candidates(self.hi.level)
-            && self.remote_allow.allow(addr.ip())
-    }
-
-    fn relay(&self) -> bool {
-        let (node, hi, now) = (self.node, self.hi, self.now);
-        self.relay.get(|| node.find_relay(hi, now).is_some())
-    }
-
-    fn dead_since(&self) -> Option<Instant> {
-        self.dead_since.get(|| self.hi.timers.dead_since())
-    }
-
-    fn last_peer_data(&self) -> Option<Instant> {
-        self.last_peer_data.get(|| self.hi.timers.last_peer_data())
-    }
-
-    fn last_tx(&self) -> Option<Instant> {
-        self.last_tx.get(|| self.hi.timers.last_tx())
-    }
-
-    fn last_rx(&self) -> Option<Instant> {
-        self.last_rx.get(|| self.hi.timers.last_rx())
     }
 }
 
 pub(crate) struct NodeRandom;
 
-impl Random<NodeTypes> for NodeRandom {
-    fn token(&mut self, _to: SocketAddr, _challenge: bool) -> (Token, Token) {
+impl Random for NodeRandom {
+    fn token(&mut self) -> Token {
         let mut t = [0u8; PROBE_TOKEN_LEN];
         crate::random::bytes(&mut t);
-        (t, t)
+        t
     }
 
     fn between(&mut self, lo: Duration, hi: Duration) -> Duration {
         crate::random::duration(lo, hi)
     }
+}
 
-    fn jitter(&mut self, d: Duration, frac: f64) -> Duration {
-        crate::random::jitter(d, frac)
+/// Class of a path to `remote` from a host on `local` networks.
+fn class_of_remote(remote: Remote, local: &[IpNet]) -> Option<Class> {
+    match remote {
+        Remote::None => None,
+        Remote::Relay => Some(Class::Relay),
+        Remote::Direct(a) => Some(class_of(a, local)),
     }
 }
 
@@ -184,6 +142,7 @@ impl Node {
             &entry,
             Some(hi),
             super::peer::Event::Path(ev),
+            Brought::default(),
             out,
         );
     }
@@ -367,14 +326,13 @@ impl Node {
 
     #[cfg(test)]
     pub(crate) fn path_class(&self, peer: IpAddr, addr: SocketAddr) -> Option<Class> {
-        let hi = self.hostmap.by_vpn_addr(peer)?;
-        Some(NodeView::new(self, &hi, crate::time::Instant::now()).class(addr))
+        self.hostmap.by_vpn_addr(peer)?;
+        Some(class_of(addr, &self.local_nets.load()))
     }
 
     pub(crate) fn current_class(&self, hi: &Session) -> String {
-        let v = NodeView::new(self, hi, crate::time::Instant::now());
-        hi.with_path(|m: &mut PeerPath| m.class(&v))
-            .flatten()
+        hi.with_path(|m: &PeerPath| m.remote())
+            .and_then(|r| class_of_remote(r, &self.local_nets.load()))
             .map_or_else(|| "none".to_string(), |c| c.to_string())
     }
 }

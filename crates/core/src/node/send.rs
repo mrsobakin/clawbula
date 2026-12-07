@@ -9,7 +9,7 @@ use super::conn_state::REJECT_AFTER;
 use super::handshake_mgr::CachedPacket;
 use super::path::Snapshot;
 use super::punch::IDLE_PUNCH_AFTER;
-use super::relay::{RELAY_HEAD, RelayCache, pick};
+use super::relay::{RELAY_HEAD, RelayCache, pick_hop};
 use super::session::{PeerTimers, Session};
 use super::settings::RuntimeSettings;
 use super::{Control, Node, Transmit, inc};
@@ -472,18 +472,9 @@ impl Node {
             inc(&self.stats.tun_drops);
             return;
         }
-        let ours = hi.relay_state.load();
-        let mut via = None;
-        pick(
-            ours.relays(),
-            |r| ours.held_until(r),
-            now.mono,
-            |r| {
-                via = relays.hop(&self.hostmap, r, now.mono);
-                via.is_some()
-            },
-            |_| false,
-        );
+        let via = pick_hop(&hi.relay_state.load(), now.mono, |r| {
+            relays.hop(&self.hostmap, r, now.mono)
+        });
         let Some((via, via_hi)) = via.as_ref().and_then(|v| Some((v, v.hop(now.mono)?))) else {
             crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no remote and no relay for the tunnel, dropping packets", peer = %hi.peer());
             inc(&self.stats.relay_drops);

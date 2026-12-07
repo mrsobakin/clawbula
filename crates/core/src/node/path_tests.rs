@@ -859,9 +859,8 @@ fn raced_copies_never_move_the_lighthouse() {
 }
 
 #[test]
-fn path_view_questions_change_no_relay_state() {
-    use super::path::View;
-    use super::path_io::NodeView;
+fn path_snapshots_change_no_relay_state() {
+    use super::path_io::PathInputs;
 
     let mut net = lan_net("", "");
     assert!(net.sim.ping_pong(net.a, net.b, 1234, 4321));
@@ -870,19 +869,10 @@ fn path_view_questions_change_no_relay_state() {
     let stale = ip("10.0.0.99");
     hi.relay_state.learn(stale);
     let before = hi.relay_state.relay_addrs();
-    let view = NodeView::new(node, &hi, crate::time::Instant::now());
+    let inputs = PathInputs::new(node);
     for _ in 0..2 {
-        assert!(!view.relay());
-        let _ = (
-            view.hub(),
-            view.class(pub_addr(2)),
-            view.candidates(),
-            view.allowed(pub_addr(2)),
-            view.dead_since(),
-            view.last_peer_data(),
-            view.last_tx(),
-            view.last_rx(),
-        );
+        let v = inputs.snapshot(node, &hi, crate::time::Instant::now());
+        assert!(!v.relay);
         assert_eq!(hi.relay_state.relay_addrs(), before);
     }
     // A relay without a tunnel to it is not usable, and stays listed.

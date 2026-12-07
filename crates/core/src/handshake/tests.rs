@@ -139,7 +139,10 @@ fn outputs() -> BTreeMap<String, String> {
         .unwrap();
     // The vectors pin the masked index; the initiator reads both.
     init.read_msg2(&m2).unwrap();
-    wire::mask_index(&wire::index_key(ic.keys.public()), &mut m2);
+    assert!(wire::mask_index(
+        &wire::index_key(ic.keys.public()),
+        &mut m2
+    ));
     let ik = init.read_msg2(&m2).unwrap();
     assert_eq!(ik.peer.cands, cands_in("r_cands"));
     assert_eq!(rk.peer.cands, cands_in("i_cands"));
@@ -164,47 +167,53 @@ fn outputs() -> BTreeMap<String, String> {
     let counter = n("data_counter");
     let hp = HpKey::new(&ik.keys.hp_i2r);
     let mut data = vec![0u8; wire::HEADER_LEN + pt.len() + 16];
-    wire::write_header(
+    assert!(wire::write_header(
         &mut data,
         idx("r_index"),
         counter,
         0,
         wire::Clock::default(),
-    );
+    ));
     data[wire::HEADER_LEN..wire::HEADER_LEN + pt.len()].copy_from_slice(&pt);
     let len = ik
         .keys
         .i2r
         .encrypt_packet(counter, &mut data, pt.len())
         .unwrap();
-    wire::protect(&hp, &mut data[..len]);
+    assert!(wire::protect(&hp, &mut data[..len]));
     let key =
         |side: &str| wire::index_key(&dh::public_key(&key_in(&format!("{side}_static_priv"))));
-    wire::mask_index(&key("r"), &mut data);
+    assert!(wire::mask_index(&key("r"), &mut data));
     o.insert("data_packet".into(), h(&data));
 
     // A relay forward of that packet on the responder's hop to the
     // initiator (counter 4), stamped as from 10.1.0.2, acknowledging the
     // initiator's packet (one past its counter).
     let mut relay = vec![0u8; wire::HEADER_LEN + wire::RELAY_PREFIX + data.len() + 16];
-    wire::put_relay_prefix(&mut relay[wire::HEADER_LEN..], "10.1.0.2".parse().unwrap());
+    assert!(wire::put_relay_prefix(
+        &mut relay[wire::HEADER_LEN..],
+        "10.1.0.2".parse().unwrap()
+    ));
     relay
         [wire::HEADER_LEN + wire::RELAY_PREFIX..wire::HEADER_LEN + wire::RELAY_PREFIX + data.len()]
         .copy_from_slice(&data);
-    wire::write_header(
+    assert!(wire::write_header(
         &mut relay,
         idx("i_index"),
         4,
         counter + 1,
         wire::Clock::default(),
-    );
+    ));
     let len = rk
         .keys
         .r2i
         .encrypt_packet(4, &mut relay, wire::RELAY_PREFIX + data.len())
         .unwrap();
-    wire::protect(&HpKey::new(&rk.keys.hp_r2i), &mut relay[..len]);
-    wire::mask_index(&key("i"), &mut relay);
+    assert!(wire::protect(
+        &HpKey::new(&rk.keys.hp_r2i),
+        &mut relay[..len]
+    ));
+    assert!(wire::mask_index(&key("i"), &mut relay));
     o.insert("relay_forward".into(), h(&relay));
 
     let mut cands = Vec::new();

@@ -537,9 +537,7 @@ impl Node {
             time: stamp,
             initiator: peer_static,
         };
-        let ours_wins = !vpn_addrs
-            .iter()
-            .all(|a| ctl.tunnels.answers(self, now, *a, order));
+        let ours_wins = !vpn_addrs.iter().all(|a| ctl.tunnels.answers(*a, order));
         let verdict = message1(copy, waiting.is_some(), ours_wins);
         match verdict {
             Message1::Replayed => return replayed(),
@@ -599,7 +597,10 @@ impl Node {
         };
         if self.mask_index {
             let key = crate::wire::index_key(&completed.peer_static);
-            crate::wire::mask_index(&key, &mut resp);
+            if !crate::wire::mask_index(&key, &mut resp) {
+                tracing::error!(%from, len = resp.len(), "handshake message 2 too short to mask its index");
+                return;
+            }
         }
         #[cfg(test)]
         crate::wiretap::record(crate::wiretap::Sent::Msg2, &resp);
@@ -643,7 +644,8 @@ impl Node {
         );
 
         ctl.hs.keys.proven(&hi.cs.peer_cert, now.mono);
-        self.tunnel_event(ctl, now, hi.vpn_addrs[0], Event::Answered(hi.clone()), out);
+        let ev = Event::Answered(hi.local_index);
+        self.tunnel_event_on(ctl, now, hi.vpn_addrs[0], ev, &hi, out);
         #[cfg(test)]
         if let Some(a) = from.direct_addr() {
             let obs = crate::wiretap::PathObs::Handshake { from: a };
@@ -778,12 +780,12 @@ impl Node {
         out: &mut dyn Transmit,
     ) {
         let pki = self.pki.load_full();
-        let got = ctl.tunnels.with(vpn, |m| {
-            let open = m.attempt()?.round.as_ref()?;
-            let reader = open.payload.reader(open.index, index)?;
+        let got = ctl.tunnels.with(vpn, |st| {
+            let open = st.peer.tunnel().open_round()?;
+            let reader = st.round(open)?.reader(open, index)?;
             // Relayed replies must arrive via one of our relays or one we sent
             // message 1 through; the relay stamp is verified after cert parsing.
-            let last_relays = m.attempt().map_or(&[][..], |a| &a.payload.last_relays[..]);
+            let last_relays = st.payload().map_or(&[][..], |p| &p.last_relays[..]);
             if let Some(r) = from.relay
                 && !r.own
                 && !r.hop.vpn_addrs.iter().any(|a| last_relays.contains(a))
@@ -889,7 +891,7 @@ impl Node {
         let cs = self.session_from(&pki, now.mono, completed, peer.clone(), my_cert, &vpn_addrs);
         let (tries, started, rekey) = ctl
             .tunnels
-            .with(vpn, |m| m.attempt_progress())
+            .with(vpn, |st| st.peer.tunnel().attempt_progress())
             .flatten()
             .expect("the round is open");
         let queued = ctl
@@ -947,17 +949,12 @@ impl Node {
             crate::wiretap::path(key, obs);
         }
         if key == vpn {
-            let answer = Answer::Peer(hi.clone());
-            self.tunnel_event(
-                ctl,
-                now,
-                vpn,
-                Event::Completed {
-                    round: index,
-                    answer,
-                },
-                out,
-            );
+            let answer = Answer::Peer(hi.local_index);
+            let ev = Event::Completed {
+                round: index,
+                answer,
+            };
+            self.tunnel_event_on(ctl, now, vpn, ev, &hi, out);
         } else {
             let answer = Answer::Elsewhere;
             let p = self.tunnel_event(
@@ -970,7 +967,8 @@ impl Node {
                 },
                 out,
             );
-            self.tunnel_event(ctl, now, key, Event::Install(hi.clone()), out);
+            let ev = Event::Install(hi.local_index);
+            self.tunnel_event_on(ctl, now, key, ev, &hi, out);
             if let Some(p) = p
                 && !p.packet_store.is_empty()
             {

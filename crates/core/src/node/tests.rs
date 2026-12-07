@@ -1148,13 +1148,8 @@ mod session_helpers {
         let now = sim.now;
         let mut sink = crate::node::sim::Sink::default();
         node.with_control(|ctl| {
-            node.tunnel_event(
-                ctl,
-                now,
-                vpn,
-                crate::node::tunnel::Event::Install(hi.clone()),
-                &mut sink,
-            )
+            let ev = crate::node::tunnel::Event::Install(hi.local_index);
+            node.tunnel_event_on(ctl, now, vpn, ev, &hi, &mut sink)
         });
         hi
     }

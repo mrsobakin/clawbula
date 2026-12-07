@@ -10,17 +10,11 @@ use arc_swap::{ArcSwap, Guard};
 
 pub use clawbula_machines::path::*;
 
-use super::peer::NodeTypes;
-use super::session::Session;
+/// The path machine's per-step input (its `Snapshot`, which this module's
+/// data-path [`Snapshot`] shadows).
+pub(crate) use clawbula_machines::path::Snapshot as PathFacts;
 
-#[allow(hidden_glob_reexports)]
-pub(crate) type PeerPath = clawbula_machines::path::PeerPath<NodeTypes>;
-#[allow(hidden_glob_reexports)]
-pub(crate) type Event = clawbula_machines::path::Event<NodeTypes>;
-#[allow(hidden_glob_reexports)]
-pub(crate) type Action = clawbula_machines::path::Action<NodeTypes>;
-#[allow(hidden_glob_reexports)]
-pub(crate) type Note = clawbula_machines::path::Note<NodeTypes>;
+use super::session::Session;
 use crate::time::Instant;
 
 /// Immutable data-path snapshot published after a peer state-machine step.

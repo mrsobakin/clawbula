@@ -229,7 +229,9 @@ impl ConnectionState {
 
     /// Encrypts a session packet in place: writes the header into `pkt[..HEADER_LEN]`,
     /// encrypts `len` plaintext bytes after it, appends the tag, and applies header
-    /// and optional index masking. Returns the wire length.
+    /// and optional index masking. Returns the wire length, or
+    /// [`CryptoError::BufferTooSmall`] if any of these does not fit (the
+    /// packet is then not to be sent).
     #[inline]
     pub fn seal(
         &self,
@@ -240,11 +242,18 @@ impl ConnectionState {
         pkt: &mut [u8],
         len: usize,
     ) -> Result<usize, CryptoError> {
-        wire::write_header(pkt, remote_index, counter, ack, clock);
+        if !wire::write_header(pkt, remote_index, counter, ack, clock) {
+            return Err(CryptoError::BufferTooSmall);
+        }
         let n = self.e_key.encrypt_packet(counter, pkt, len)?;
-        wire::protect(&self.hp_tx, &mut pkt[..n]);
-        if let Some(key) = &self.index_tx {
-            wire::mask_index(key, &mut pkt[..n]);
+        let sealed = pkt.get_mut(..n).ok_or(CryptoError::BufferTooSmall)?;
+        if !wire::protect(&self.hp_tx, sealed) {
+            return Err(CryptoError::BufferTooSmall);
+        }
+        if let Some(key) = &self.index_tx
+            && !wire::mask_index(key, sealed)
+        {
+            return Err(CryptoError::BufferTooSmall);
         }
         Ok(n)
     }
@@ -254,14 +263,17 @@ impl ConnectionState {
     /// workers can decrypt concurrently on the same session.
     #[inline]
     pub fn decrypt<'a>(&self, packet: &'a mut [u8]) -> Result<Opened<'a>, DecryptError> {
-        if packet.len() < wire::MIN_SESSION_PACKET {
-            return Err(DecryptError::Crypto(CryptoError::Decrypt));
-        }
-        let wire::Header {
+        let header = (packet.len() >= wire::MIN_SESSION_PACKET)
+            .then(|| wire::unprotect(&self.hp_rx, packet))
+            .flatten();
+        let Some(wire::Header {
             counter,
             ack,
             clock,
-        } = wire::unprotect(&self.hp_rx, packet);
+        }) = header
+        else {
+            return Err(DecryptError::Crypto(CryptoError::Decrypt));
+        };
         if counter >= REJECT_AFTER || !self.window.check(counter) {
             return Err(DecryptError::AlreadySeen);
         }
@@ -285,7 +297,9 @@ impl ConnectionState {
         if packet.len() < wire::MIN_SESSION_PACKET {
             return Err(CryptoError::Decrypt);
         }
-        let counter = wire::unprotect(&self.hp_rx, packet).counter;
+        let counter = wire::unprotect(&self.hp_rx, packet)
+            .ok_or(CryptoError::Decrypt)?
+            .counter;
         let out = self.d_key.decrypt_packet(counter, packet)?;
         Ok((counter, out))
     }

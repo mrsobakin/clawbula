@@ -1,162 +1,396 @@
 //! Per-peer underlay path state machine ([`PeerPath`]) and lock-free fast-path
 //! filter ([`Gates`]).
 //!
-//! [`PeerPath`] is deterministic and generic over [`Types`]: time arrives
-//! through [`Time`], randomness through [`Random`], and storage through
-//! [`store`] (sorted lists and [`Instant`](crate::Instant) in production;
-//! bitsets in `crates/spec`).
+//! All safety- and calmness-relevant state lives in the verified
+//! `kernel::Core`. The heuristics (`discovery`, `liveness`, `route`) advise it
+//! through the untrusted `kernel::Advice` trait: regardless of their answers,
+//! every step probes only allowed addresses, moves only to allowed known
+//! remotes, proves only the source of a matching reply, never follows an
+//! unechoed packet as leader, and never grows its calm budget on ticks.
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
+use core::net::SocketAddr;
 use core::time::Duration;
 
-use crate::types::{Out, Types};
+use crate::Instant;
 
+mod addr;
 mod addrs;
 mod api;
-#[cfg(all(kani, feature = "proofs"))]
-pub mod arbitrary;
 mod body;
 mod discovery;
 mod gates;
+pub(crate) mod kernel;
 mod keys;
-mod list;
 mod liveness;
 mod paths;
 mod probes;
-#[cfg(all(kani, feature = "proofs"))]
-mod proofs;
 mod recent;
 mod route;
-pub mod store;
+mod table;
 
-pub use addrs::{Address, Addrs};
+pub use addr::Addr;
+pub use addrs::{Addrs, class_of, is_v6, usable_candidate};
 pub use api::*;
 pub use body::*;
 pub use discovery::{
-    BACKOFF, BACKOFF_MAX, CHECK_INTERVAL, CLIMB_BACK, Change, IDLE_PUNCH_AFTER, MAX_CANDIDATES,
-    MAX_PATHS, MAX_PUNCHES, PROBE_TRIES, PROOF_TTL, PUNCH_WINDOW, Sent, sort_addrs,
+    BACKOFF, BACKOFF_MAX, CHECK_INTERVAL, CLIMB_BACK, IDLE_PUNCH_AFTER, MAX_CANDIDATES,
+    MAX_PUNCHES, PROOF_TTL, PUNCH_WINDOW, Sent, sort_addrs,
 };
-pub use gates::Gates;
-pub use keys::{Class, Key, RELAY_KEY, class_of, is_v6, usable_candidate};
-pub use liveness::{Challenge, DEATH, QUIET, SUSPECT};
+pub use gates::{Clock, Gates, Way};
+pub use kernel::{Change, MAX_PATHS};
+pub use keys::{Class, Key, RELAY_KEY};
+pub use liveness::{DEATH, QUIET, SUSPECT};
 pub use paths::{PathInfo, Paths};
-pub use probes::{Probe, ProbeList};
-pub use recent::Limits;
-pub use route::{Clock, MAX_MOVES, MOVE_WINDOW};
-pub use store::{Cands, Limit, Probes, Rtt, Set, Table, Tag, Time, Timer};
+pub use probes::{MAX_PROBES, PROBE_TRIES, Probe, ProbeList};
+pub use recent::{Limit, Limits};
+pub use route::{MAX_MOVES, MOVE_WINDOW};
+
+/// Active liveness challenge for the current direct remote.
+pub type Challenge = kernel::Challenge<Instant>;
+
+/// Default RTT assumed before any probe reply is measured.
+pub const RTT: Duration = Duration::from_millis(330);
 
 use discovery::*;
-pub use list::{Items, List};
-use liveness::*;
+use kernel::{Advice, Core, Effect, Ev, Facts, Suspicion};
 use route::*;
+
+vstd::prelude::verus! {
 
 /// Per-peer underlay path state machine (shared across all sessions of a peer).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PeerPath<T: Types> {
-    route: RouteState<T>,
-    life: Liveness<T>,
-    discovery: Discovery<T>,
-    limits: T::Limits,
+pub struct PeerPath {
+    /// The verified kernel: all state safety and calmness depend on.
+    pub(crate) core: Core<Instant>,
+    /// The heuristics' own state, read and updated only through `Advice`.
+    pub(crate) heur: Heur,
 }
 
-/// Marker trait for instantiations whose path state is `Copy` (used by models).
-pub trait Small:
-    Types<Set: Copy, Table: Copy, Probes: Copy, Limits: Copy, Rtt: Copy, Tag: Copy>
-{
+/// What only the heuristics read: the measured RTT and the rate limits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct Heur {
+    /// Most recent RTT sample from a genuine probe reply, in nanoseconds;
+    /// sets probe spacing and challenge deadlines.
+    rtt: Option<u64>,
+    pub(super) limits: Limits,
 }
 
-impl<T> Small for T where
-    T: Types<Set: Copy, Table: Copy, Probes: Copy, Limits: Copy, Rtt: Copy, Tag: Copy>
-{
+impl Heur {
+    /// No samples or rate-limited events yet (`Heur::default`, for verified
+    /// callers).
+    #[cfg(verus_keep_ghost)]
+    pub(crate) fn empty() -> Heur {
+        Heur { rtt: None, limits: Limits::empty() }
+    }
 }
 
-impl<T: Small> Copy for PeerPath<T> {}
-impl<T: Small> Copy for RouteState<T> {}
-impl<T: Small> Copy for Liveness<T> {}
-impl<T: Small> Copy for Challenge<T> {}
-impl<T: Small> Copy for Discovery<T> {}
+} // verus!
 
 pub(super) fn clamp(d: Duration, (lo, hi): (Duration, Duration)) -> Duration {
     d.clamp(lo, hi)
 }
 
-/// Mutable view into [`PeerPath`] fields for proofs and model checkers ([`PeerPath::parts_mut`]).
-#[cfg(feature = "parts")]
-pub struct Parts<'a, T: Types> {
-    pub remote: &'a mut Remote<T::Addr>,
-    pub leads: &'a mut bool,
-    pub class: &'a mut Option<Class>,
-    pub clock: &'a mut Clock,
-    pub followed: &'a mut Option<(Clock, Remote<T::Addr>)>,
-    pub remembered: &'a mut [Option<T::Addr>; 2],
-    pub challenge: &'a mut Option<Challenge<T>>,
-    pub answered: &'a mut Option<T::Stamp>,
-    pub rtt: &'a mut T::Rtt,
-    pub suspicion_at: &'a mut T::Stamp,
-    pub paths: &'a mut T::Table,
-    pub probes: &'a mut T::Probes,
-    pub round_at: &'a mut Option<T::Stamp>,
-    pub want_round: &'a mut bool,
-    pub seen: &'a mut T::Set,
-    pub peer: &'a mut T::Cands,
-    pub punched: &'a mut bool,
-    pub next_check: &'a mut T::Stamp,
-    pub moved: &'a mut bool,
-    pub change: &'a mut Change,
-    pub resumed: &'a mut bool,
-    pub limits: &'a mut T::Limits,
+fn token_of(t: Token) -> u128 {
+    u128::from_be_bytes(t)
 }
 
-/// Individual sub-steps of [`PeerPath::handle`], exposed for compositional Kani proofs.
-#[cfg(feature = "parts")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Part<A> {
-    /// Apply deferred network change and idle-resume challenge (first stage of a tick).
-    Use,
-    Round,
-    ProbeRound,
-    ProbeTimers,
-    ChallengeTimers,
-    Check,
-    Death,
-    Recover,
-    Climb,
-    Probe(A),
+fn token_bytes(t: u128) -> Token {
+    t.to_be_bytes()
 }
 
-impl<T: Types> PeerPath<T> {
-    pub fn new(c: &mut impl Time<T>) -> PeerPath<T> {
+#[cfg(test)]
+fn actions(effects: Vec<Effect>, out: &mut Vec<Action>) {
+    out.extend(effects.into_iter().map(action_of));
+}
+
+pub(crate) fn action_of(e: Effect) -> Action {
+    match e {
+        Effect::Probe { to, token } => Action::Probe {
+            to: to.socket(),
+            token: token_bytes(token),
+        },
+        Effect::Reply { to, token } => Action::ProbeReply {
+            to: to.socket(),
+            token: token_bytes(token),
+        },
+        Effect::Punch(r) => Action::Punch(r),
+        Effect::Rehandshake => Action::Rehandshake,
+        Effect::Keepalive => Action::Keepalive,
+        Effect::WantRelay => Action::WantRelay,
+        Effect::Wake => Action::Wake,
+        Effect::Probing(c) => Action::Note(Note::Probing {
+            candidates: Addrs::sorted(c.into_iter().map(Addr::socket).collect()),
+        }),
+        Effect::Moved { from, to, why } => Action::Note(Note::Moved {
+            from: from.remote(),
+            to: to.remote(),
+            why,
+        }),
+        Effect::Challenging(r) => Action::Note(Note::Challenging { remote: r.socket() }),
+        Effect::Ignored => Action::Note(Note::Ignored),
+        Effect::WrongAddr { from, probed } => Action::Note(Note::ReplyWrongAddr {
+            from: from.socket(),
+            probed: probed.socket(),
+        }),
+    }
+}
+
+pub(crate) fn ev_of(ev: Event) -> Ev {
+    let addr = |a: Option<SocketAddr>| a.map(Addr::of);
+    let cands = |c: Candidates| c.iter().map(Addr::of).collect();
+    match ev {
+        Event::Rx { from, clock } => Ev::Rx {
+            from: addr(from),
+            clock,
+        },
+        Event::Probe { from, token } => Ev::Probe {
+            from: addr(from),
+            token: token_of(token),
+        },
+        Event::Reply { from, token } => Ev::Reply {
+            from: addr(from),
+            token: token_of(token),
+        },
+        Event::Handshake {
+            from,
+            message2,
+            cands: c,
+            dead,
+        } => Ev::Handshake {
+            from: addr(from),
+            message2,
+            cands: cands(c),
+            dead,
+        },
+        Event::PunchRequest { cands: c } => Ev::PunchRequest { cands: cands(c) },
+        Event::NetworkChange => Ev::NetworkChange,
+        Event::OwnCandidates => Ev::OwnCandidates,
+        Event::IdleResume => Ev::IdleResume,
+        Event::TrafficCheck => Ev::TrafficCheck,
+        Event::RelayDown => Ev::RelayDown,
+        Event::Tick => Ev::Tick,
+    }
+}
+
+/// The facts the kernel decides on at `now`: the snapshot's (with an address
+/// the policy allows, for punch requests), and whether `core`'s running
+/// challenge (if any) is past its deadline.
+pub(crate) fn facts_of(v: &Snapshot, core: Option<&Core<Instant>>, now: Instant) -> Facts {
+    Facts {
+        hub: v.hub,
+        leads: v.leads,
+        relay: v.relay,
+        dead: v.dead_since.is_some(),
+        late: core
+            .and_then(Core::challenge)
+            .is_some_and(|ch| now >= ch.deadline),
+        may_punch: v.allow.witness().map(|ip| Addr::of(SocketAddr::new(ip, 0))),
+    }
+}
+
+pub(crate) fn view_of(v: &Snapshot) -> Vec<Addr> {
+    v.candidates.iter().map(Addr::of).collect()
+}
+
+/// The heuristics' answers to the kernel for one step at `now`. Owns the
+/// path's [`Heur`] for the step (`PeerPath::handle` lends it, the peer
+/// machine swaps it in, `crate::peer::Env`).
+pub(crate) struct Adv<'a, 'v, R> {
+    pub(crate) now: Instant,
+    pub(crate) v: &'a Snapshot<'v>,
+    pub(crate) rng: &'a mut R,
+    pub(crate) heur: Heur,
+}
+
+impl<R: Random> Adv<'_, '_, R> {
+    fn rtt(&self) -> Duration {
+        self.heur.rtt.map_or(RTT, Duration::from_nanos)
+    }
+}
+
+impl<R: Random> Advice<Instant> for Adv<'_, '_, R> {
+    fn now(&self) -> Instant {
+        self.now
+    }
+
+    fn token(&mut self) -> u128 {
+        token_of(self.rng.token())
+    }
+
+    fn usable(&self, a: Addr) -> bool {
+        usable_candidate(a.socket().ip())
+    }
+
+    fn public(&self, a: Addr) -> bool {
+        self.v.class(a.socket()) == Class::Public
+    }
+
+    fn on_link(&self, a: Addr) -> bool {
+        self.v.class(a.socket()) == Class::OnLink
+    }
+
+    fn below(&self, to: Way, from: Way) -> bool {
+        key_of(to, self.v) < key_of(from, self.v)
+    }
+
+    fn class(&self, c: &Core<Instant>) -> Option<Class> {
+        key(c, self.v).map(|k| k.0)
+    }
+
+    fn best(&self, c: &Core<Instant>, except: Way) -> Option<Addr> {
+        best(c, self.now, self.v, |a| Way::Direct(Addr::of(a)) != except).map(|(_, a)| Addr::of(a))
+    }
+
+    fn climb(&mut self, c: &Core<Instant>) -> Option<Addr> {
+        climb_to(c, self.now, self.v, &mut self.heur.limits)
+    }
+
+    fn probe_back(&self, c: &Core<Instant>, s: Addr) -> bool {
+        // Backed-off addresses are skipped unless we have no remote at all.
+        let a = s.socket();
+        let backed_off = backed_off(c, self.now, a) && c.remote() != Way::None;
+        !backed_off && !proven(c, self.now, a) && key_of(Way::Direct(s), self.v) > key(c, self.v)
+    }
+
+    fn hint(&self, c: &Core<Instant>, a: Addr) -> bool {
+        !proven(c, self.now, a.socket()) && key_of(Way::Direct(a), self.v) > key(c, self.v)
+    }
+
+    fn round_targets(&self, c: &Core<Instant>) -> Vec<Addr> {
+        round_targets(c, self.now, self.v)
+            .iter()
+            .map(Addr::of)
+            .collect()
+    }
+
+    fn recover_targets(&self, c: &Core<Instant>) -> Vec<Addr> {
+        capped(reachable(c, self.v), self.v)
+            .iter()
+            .map(Addr::of)
+            .collect()
+    }
+
+    fn trim(&self, c: &Core<Instant>) -> Vec<Addr> {
+        trim(c, MAX_CANDIDATES)
+    }
+
+    fn prune(&self, c: &Core<Instant>) -> Vec<Addr> {
+        prune(c, self.now, self.v)
+    }
+
+    fn spacing_next(&self) -> Instant {
+        self.now + spacing(self.rtt())
+    }
+
+    fn backoff_at(&mut self, failures: u32) -> Instant {
+        self.now + backoff(failures, self.rng)
+    }
+
+    fn challenge_start(&self) -> (Instant, Instant) {
+        liveness::challenge_start(self.now, self.rtt())
+    }
+
+    fn challenge_next(&self, ch: &kernel::Challenge<Instant>) -> Instant {
+        liveness::challenge_next(self.now, ch)
+    }
+
+    fn climb_back(&self) -> Instant {
+        self.now + CLIMB_BACK
+    }
+
+    fn poll_next(&mut self) -> Instant {
+        self.now + self.rng.jitter(CHECK_INTERVAL, 200)
+    }
+
+    fn check_next(&mut self) -> Instant {
+        self.now + self.rng.jitter(CHECK_INTERVAL, 500)
+    }
+
+    fn suspicion(&mut self, c: &Core<Instant>) -> Suspicion<Instant> {
+        liveness::suspicion(c, self.now, self.v, self.rtt())
+    }
+
+    fn round_due(&self, c: &Core<Instant>) -> bool {
+        c.round_at().is_some_and(|t| self.now >= t)
+    }
+
+    fn probe_due(&self, c: &Core<Instant>, a: Addr) -> bool {
+        c.probes()
+            .next_at(a.socket())
+            .is_some_and(|t| self.now >= t)
+    }
+
+    fn work_due(&self, c: &Core<Instant>) -> bool {
+        work_due(c, self.now)
+    }
+
+    fn deadline(&self, ch: &kernel::Challenge<Instant>) -> bool {
+        self.now >= ch.deadline
+    }
+
+    fn try_due(&self, ch: &kernel::Challenge<Instant>) -> bool {
+        self.now >= ch.next_at
+    }
+
+    fn check_due(&self, c: &Core<Instant>) -> bool {
+        self.now >= c.next_check()
+    }
+
+    fn in_use(&self) -> bool {
+        in_use(self.now, self.v)
+    }
+
+    fn took_move(&mut self) {
+        self.heur.limits.take(Limit::Moves, self.now);
+    }
+
+    fn punch_room(&mut self) -> bool {
+        if !self.heur.limits.room(Limit::Punches, self.now) {
+            return false;
+        }
+        self.heur.limits.take(Limit::Punches, self.now);
+        true
+    }
+
+    fn measured(&mut self, at: Instant) {
+        let rtt = self.now.saturating_duration_since(at).as_nanos();
+        self.heur.rtt = Some(u64::try_from(rtt).unwrap_or(u64::MAX));
+    }
+}
+
+impl<R: Random> crate::peer::Env for Adv<'_, '_, R> {
+    fn swap(&mut self, h: &mut Heur) {
+        core::mem::swap(&mut self.heur, h);
+    }
+
+    fn fresh(&mut self) -> Heur {
+        Heur::default()
+    }
+}
+
+impl<R: Random> crate::tunnel::Jitter for Adv<'_, '_, R> {
+    fn jitter_nanos(&mut self, d: u64, per_mille: u16) -> u64 {
+        crate::tunnel::Jitter::jitter_nanos(self.rng, d, per_mille)
+    }
+}
+
+fn work_due(c: &Core<Instant>, now: Instant) -> bool {
+    let round = c.round_at().is_some_and(|t| now >= t);
+    let probe = c.probes().iter().any(|(_, p)| now >= p.next_at);
+    let challenge = c
+        .challenge()
+        .is_some_and(|ch| now >= ch.next_at || now >= ch.deadline);
+    round || probe || challenge
+}
+
+impl PeerPath {
+    pub fn new(now: Instant) -> PeerPath {
         PeerPath {
-            route: RouteState {
-                remote: Remote::None,
-                leads: false,
-                class: None,
-                clock: Clock::default(),
-                // Peer starts at default clock with no observed source yet.
-                followed: Some((Clock::default(), Remote::None)),
-                remembered: [None, None],
-            },
-            life: Liveness {
-                challenge: None,
-                answered: None,
-                rtt: T::Rtt::default(),
-                resumed: false,
-                suspicion_at: c.now(Timer::Look),
-            },
-            discovery: Discovery {
-                paths: T::Table::default(),
-                probes: T::Probes::default(),
-                round_at: None,
-                want_round: false,
-                seen: T::Set::default(),
-                peer: T::Cands::default(),
-                punched: false,
-                next_check: c.now(Timer::Check),
-                moved: false,
-                change: Change::No,
-            },
-            limits: T::Limits::default(),
+            core: Core::new(now),
+            heur: Heur::default(),
         }
     }
 
@@ -169,13 +403,13 @@ impl<T: Types> PeerPath<T> {
         }
     }
 
-    /// Returns the first violated invariant without allocating (used by Kani proofs).
-    /// Covers `route.remote`, `life.challenge`, and `discovery.probes`.
-    pub fn broken_invariant(&self) -> Option<(&'static str, Option<T::Addr>)> {
-        let tries =
-            |n: u8, sent: T::Stamp, next: T::Stamp| n == 0 || n > PROBE_TRIES || sent > next;
-        if let Some(c) = &self.life.challenge {
-            let Some(r) = self.route.remote.addr() else {
+    /// Returns the first violated invariant without allocating.
+    /// Covers `remote`, `challenge`, and `probes`; the verified kernel keeps
+    /// the untimed parts, these check the timestamps too.
+    pub fn broken_invariant(&self) -> Option<(&'static str, Option<SocketAddr>)> {
+        let tries = |n: u8, sent: Instant, next: Instant| n == 0 || n > PROBE_TRIES || sent > next;
+        if let Some(c) = self.core.challenge() {
+            let Remote::Direct(r) = self.remote() else {
                 return Some(("challenge requires a direct remote", None));
             };
             if c.started > c.deadline {
@@ -188,7 +422,7 @@ impl<T: Types> PeerPath<T> {
                 return Some(("challenge's last try waits for the deadline", None));
             }
         }
-        let probes = &self.discovery.probes;
+        let probes = self.core.probes();
         if let Some(a) = probes.twice() {
             return Some(("multiple probes of one address", Some(a)));
         }
@@ -200,512 +434,284 @@ impl<T: Types> PeerPath<T> {
 
     // ---- state accessors ----------------------------------------------
 
-    pub fn remote(&self) -> Remote<T::Addr> {
-        self.route.remote
+    pub fn remote(&self) -> Remote {
+        self.core.remote().remote()
     }
 
     pub fn last_class(&self) -> Option<Class> {
-        self.route.class
+        self.core.class()
     }
 
     pub fn clock(&self) -> Clock {
-        self.route.clock
+        self.core.clock()
     }
 
     pub fn leads(&self) -> bool {
-        self.route.leads
+        self.core.leads()
     }
 
-    pub fn followed(&self) -> Option<(Clock, Remote<T::Addr>)> {
-        self.route.followed
+    pub fn followed(&self) -> Option<(Clock, Remote)> {
+        self.core.followed().map(|(c, w)| (c, w.remote()))
     }
 
     /// Most recent direct remote per address family (`[IPv4, IPv6]`).
-    pub fn remembered(&self) -> [Option<T::Addr>; 2] {
-        self.route.remembered
+    pub fn remembered(&self) -> [Option<SocketAddr>; 2] {
+        self.core.remembered().map(|a| a.map(Addr::socket))
     }
 
-    pub fn challenge(&self) -> Option<&Challenge<T>> {
-        self.life.challenge.as_ref()
+    pub fn challenge(&self) -> Option<&Challenge> {
+        self.core.challenge()
     }
 
     /// Start timestamp of the last answered challenge.
-    pub fn answered(&self) -> Option<T::Stamp> {
-        self.life.answered
+    pub fn answered(&self) -> Option<Instant> {
+        self.core.answered()
     }
 
-    pub fn paths(&self) -> &T::Table {
-        &self.discovery.paths
+    pub fn paths(&self) -> &Paths {
+        self.core.paths()
     }
 
-    pub fn probes(&self) -> &T::Probes {
-        &self.discovery.probes
+    pub fn probes(&self) -> &ProbeList {
+        self.core.probes()
     }
 
-    pub fn round_at(&self) -> Option<T::Stamp> {
-        self.discovery.round_at
+    pub fn round_at(&self) -> Option<Instant> {
+        self.core.round_at()
     }
 
     pub fn want_round(&self) -> bool {
-        self.discovery.want_round
+        self.core.want_round()
     }
 
-    pub fn seen(&self) -> T::Set {
-        self.discovery.seen.clone()
+    pub fn seen(&self) -> Addrs {
+        Addrs::sorted(self.core.seen().map(Addr::socket).collect())
     }
 
-    pub fn peer(&self) -> T::Cands {
-        self.discovery.peer
+    /// Candidates advertised in the peer's latest handshake or punch request.
+    pub fn peer(&self) -> Addrs {
+        Addrs::sorted(self.core.peer().map(Addr::socket).collect())
     }
 
     pub fn punched(&self) -> bool {
-        self.discovery.punched
+        self.core.punched()
     }
 
     pub fn moved(&self) -> bool {
-        self.discovery.moved
+        self.core.moved()
     }
 
     pub fn change(&self) -> Change {
-        self.discovery.change
+        self.core.change()
     }
 
     pub fn resumed(&self) -> bool {
-        self.life.resumed
+        self.core.resumed()
     }
 
-    pub fn limits(&self) -> &T::Limits {
-        &self.limits
+    pub fn limits(&self) -> &Limits {
+        &self.heur.limits
     }
 
-    #[cfg(feature = "parts")]
-    pub fn parts_mut(&mut self) -> Parts<'_, T> {
-        Parts {
-            remote: &mut self.route.remote,
-            leads: &mut self.route.leads,
-            class: &mut self.route.class,
-            clock: &mut self.route.clock,
-            followed: &mut self.route.followed,
-            remembered: &mut self.route.remembered,
-            challenge: &mut self.life.challenge,
-            answered: &mut self.life.answered,
-            rtt: &mut self.life.rtt,
-            suspicion_at: &mut self.life.suspicion_at,
-            paths: &mut self.discovery.paths,
-            probes: &mut self.discovery.probes,
-            round_at: &mut self.discovery.round_at,
-            want_round: &mut self.discovery.want_round,
-            seen: &mut self.discovery.seen,
-            peer: &mut self.discovery.peer,
-            punched: &mut self.discovery.punched,
-            next_check: &mut self.discovery.next_check,
-            moved: &mut self.discovery.moved,
-            change: &mut self.discovery.change,
-            resumed: &mut self.life.resumed,
-            limits: &mut self.limits,
-        }
+    pub fn rtt(&self) -> Duration {
+        self.heur.rtt.map_or(RTT, Duration::from_nanos)
     }
 
-    #[cfg(feature = "parts")]
-    pub fn part(
+    /// Sets the initial remote from the first handshake: its source if `v`
+    /// allows it, else the relay (`None` means relayed). The first discovery
+    /// round is triggered once a sendable session exists
+    /// ([`crate::peer::Peer::handle`], which starts the path itself: this
+    /// is for tests of the path alone).
+    #[cfg(test)]
+    pub(crate) fn start(
         &mut self,
-        c: &mut impl Time<T>,
-        part: Part<T::Addr>,
-        v: &impl View<T>,
-        rng: &mut impl Random<T>,
-        out: &mut impl Out<Action<T>>,
+        now: Instant,
+        from: Option<SocketAddr>,
+        v: &Snapshot,
+        out: &mut Vec<Action>,
     ) {
-        match part {
-            Part::Use => self.use_due(c, v, rng, out),
-            Part::Round => self.round(c, v, rng, out),
-            Part::ProbeRound => self.probe_round(c, v, rng, out),
-            Part::ProbeTimers => self.probe_timers(c, rng, out),
-            Part::ChallengeTimers => self.challenge_timers(c, v, rng, out),
-            Part::Check => self.check(c, v, rng, out),
-            Part::Death => self.death(c, v, out),
-            Part::Recover => self.recover(c, v, rng, out),
-            Part::Climb => self.climb(c, v, out),
-            Part::Probe(to) => self.probe(c, to, v, rng, out),
-        }
+        let allowed = |a: Addr| v.allowed(a.socket());
+        let mut effects = Vec::new();
+        self.core
+            .start(now, from.map(Addr::of), &mut effects, &allowed);
+        actions(effects, out);
     }
 
-    /// Sets the initial remote from the first handshake (`None` means relay).
-    /// The first discovery round is triggered once a sendable session exists
-    /// (`PeerMut::handle`).
-    pub fn start(
-        &mut self,
-        c: &mut impl Time<T>,
-        from: Option<T::Addr>,
-        v: &impl View<T>,
-        out: &mut impl Out<Action<T>>,
-    ) {
-        let to = from.map_or(Remote::Relay, Remote::Direct);
-        self.set_remote(c, to, Why::Handshake, v, out);
-    }
-
-    pub fn gates(&self) -> Gates<T::Addr, T::Stamp> {
+    pub fn gates(&self) -> Gates {
         Gates {
-            remote: self.route.remote,
-            clock: self.route.clock,
-            followed: self.route.followed,
-            next_check: self.discovery.next_check,
+            remote: self.remote(),
+            clock: self.core.clock(),
+            followed: self.followed(),
+            next_check: self.core.next_check(),
         }
     }
 
     pub fn challenging(&self) -> bool {
-        self.life.challenge.is_some()
+        self.core.challenge().is_some()
     }
 
     pub fn idle(&self) -> bool {
-        self.discovery.probes.is_empty()
-            && self.life.challenge.is_none()
-            && self.discovery.round_at.is_none()
-            && !self.discovery.want_round
-            && !self.life.resumed
-            && self.discovery.change != Change::Due
+        self.core.probes().is_empty()
+            && self.core.challenge().is_none()
+            && self.core.round_at().is_none()
+            && !self.core.want_round()
+            && !self.core.resumed()
+            && self.core.change() != Change::Due
     }
 
     /// Returns the earliest deadline at which [`Event::Tick`] is needed.
-    pub fn next_wake(&self) -> Option<T::Stamp> {
-        let look = matches!(self.route.remote, Remote::Direct(_)).then_some(self.life.suspicion_at);
+    pub fn next_wake(&self) -> Option<Instant> {
+        let look = matches!(self.core.remote(), Way::Direct(_)).then_some(self.core.suspicion_at());
         self.next_work().into_iter().chain(look).min()
     }
 
     /// Earliest non-polling work deadline (round, probe retry, or challenge).
-    fn next_work(&self) -> Option<T::Stamp> {
-        let challenge = self
-            .life
-            .challenge
-            .as_ref()
-            .map(|c| c.next_at.min(c.deadline));
-        let probes = &self.discovery.probes;
-        let tries = probes.out();
-        (self.discovery.round_at.into_iter())
-            .chain(tries.iter().filter_map(|a| probes.next_at(a)))
+    fn next_work(&self) -> Option<Instant> {
+        let challenge = self.core.challenge().map(|c| c.next_at.min(c.deadline));
+        let probes = self.core.probes().iter().map(|(_, p)| p.next_at);
+        (self.core.round_at().into_iter())
+            .chain(probes)
             .chain(challenge)
             .min()
     }
 
     /// Returns true if a tick has active work beyond the periodic suspicion check.
-    pub fn works(&self, c: &impl Time<T>) -> bool {
-        self.discovery.want_round || self.work_due(c)
+    pub fn works(&self, now: Instant) -> bool {
+        self.core.want_round() || work_due(&self.core, now)
     }
 
-    fn work_due(&self, c: &impl Time<T>) -> bool {
-        if self.round_due(c) {
-            return true;
-        }
-        let out = self.discovery.probes.out();
-        for a in out.iter() {
-            if self.probe_due(c, a) {
-                return true;
-            }
-        }
-        (self.life.challenge.as_ref())
-            .is_some_and(|ch| Self::try_due(ch, c) || Self::deadline(ch, c))
+    /// Known peer candidates: view candidates, peer-advertised candidates, and
+    /// remembered direct remotes.
+    pub fn candidates(&self, v: &Snapshot) -> Addrs {
+        candidates(&self.core, v)
     }
 
-    // ---- timer queries ------------------------------------------------
-    //
-    // Each `Timer` variant is queried in exactly one helper below against its
-    // corresponding stored timestamp (see `types::Clock`).
-
-    fn proven(&self, c: &impl Time<T>, a: T::Addr) -> bool {
-        (self.discovery.paths.proof(a)).is_some_and(|t| Self::fresh(c, a, t))
+    /// [`Self::candidates`] unioned with reflexive addresses that have probed us.
+    pub fn reachable(&self, v: &Snapshot) -> Addrs {
+        reachable(&self.core, v)
     }
 
-    fn fresh(c: &impl Time<T>, a: T::Addr, at: T::Stamp) -> bool {
-        !c.passed(Timer::Proof(a), at)
+    /// Returns the candidates a promotion round will probe, in address order.
+    pub fn round_targets(&self, now: Instant, v: &Snapshot) -> Addrs {
+        round_targets(&self.core, now, v)
     }
 
-    fn backed_off(&self, c: &impl Time<T>, a: T::Addr) -> bool {
-        (self.discovery.paths.retry(a)).is_some_and(|t| !c.passed(Timer::Retry(a), t))
-    }
-
-    fn probe_due(&self, c: &impl Time<T>, a: T::Addr) -> bool {
-        (self.discovery.probes.next_at(a)).is_some_and(|t| c.passed(Timer::Probe(a), t))
-    }
-
-    fn try_due(ch: &Challenge<T>, c: &impl Time<T>) -> bool {
-        c.passed(Timer::Challenge, ch.next_at)
-    }
-
-    fn deadline(ch: &Challenge<T>, c: &impl Time<T>) -> bool {
-        c.passed(Timer::Deadline, ch.deadline)
-    }
-
-    fn round_due(&self, c: &impl Time<T>) -> bool {
-        (self.discovery.round_at).is_some_and(|t| c.passed(Timer::Round, t))
-    }
-
-    fn check_due(&self, c: &impl Time<T>) -> bool {
-        c.passed(Timer::Check, self.discovery.next_check)
-    }
-
-    /// Returns true if traffic passed in either direction within [`IDLE_PUNCH_AFTER`].
-    fn in_use(c: &impl Time<T>, v: &impl View<T>) -> bool {
-        c.recent(Timer::Idle, [v.last_rx(), v.last_tx()])
-    }
-
-    fn suspected(c: &impl Time<T>, window: Duration, since: T::Stamp) -> bool {
-        c.passed(Timer::Suspect(window), since)
-    }
-
-    /// Returns true if the remote answered a challenge and no peer data has
-    /// arrived since that challenge started (quiet-peer grace applies).
-    fn quiet(&self, c: &impl Time<T>, v: &impl View<T>) -> bool {
-        self.life.answered.is_some_and(|a| {
-            v.last_peer_data()
-                .is_none_or(|d| !c.reached(Timer::Quiet, d, a))
+    /// Looks up the in-flight probe or challenge whose latest attempt carried `token`.
+    pub fn sent(&self, token: &Token) -> Option<Sent> {
+        self.core.sent(token_of(*token)).map(|s| Sent {
+            to: s.to.socket(),
+            challenge: s.challenge,
+            at: s.at,
+            after_move: s.after_move,
         })
+    }
+
+    /// Ranking key of the active remote (`None` for no path).
+    pub fn key(&self, v: &Snapshot) -> Option<Key> {
+        key(&self.core, v)
+    }
+
+    pub fn class(&self, v: &Snapshot) -> Option<Class> {
+        self.key(v).map(|k| k.0)
+    }
+
+    pub fn punches_taken(&self, now: crate::Instant) -> usize {
+        self.heur.limits.punches_taken(now)
     }
 
     // ---- events -------------------------------------------------------
 
-    pub fn handle(
+    /// One path step alone (for tests: [`crate::peer::Peer::handle`] steps
+    /// the path in production, with its hand-offs).
+    #[cfg(test)]
+    pub(crate) fn handle(
         &mut self,
-        c: &mut impl Time<T>,
-        ev: Event<T>,
-        v: &impl View<T>,
-        rng: &mut impl Random<T>,
-        out: &mut impl Out<Action<T>>,
+        now: Instant,
+        ev: Event,
+        v: &Snapshot,
+        rng: &mut impl Random,
+        out: &mut Vec<Action>,
     ) {
-        self.route.leads = v.leads();
-        let remote = self.route.remote;
-        match ev {
-            Event::Rx { from, clock } => self.roam(c, from, clock, v, out),
-            Event::Handshake {
-                from,
-                message2,
-                cands,
-                dead,
-            } => {
-                self.discovery.peer = cands;
-                self.on_handshake(c, from, message2, dead, v, rng, out)
-            }
-            Event::RelayDown => self.on_relay_down(c, v, out),
-            Event::Probe { from, token } => self.on_probe(c, from, token, v, rng, out),
-            Event::Reply { from, token } => self.on_reply(c, from, token, v, out),
-            Event::PunchRequest { cands } => self.on_punch_request(c, cands, v, rng, out),
-            Event::NetworkChange => self.on_network_change(c, v, rng, out),
-            Event::OwnCandidates => self.on_own_candidates(c, v, out),
-            Event::IdleResume => self.on_idle_resume(v, out),
-            Event::TrafficCheck => {
-                self.used(out);
-                self.on_traffic_check(c, v, rng, out)
-            }
-            Event::Tick => self.tick(c, v, rng, out),
-        }
-        if self.discovery.change == Change::No || self.route.remote != remote {
-            self.route.class = self.class(v);
-        }
-        if self.discovery.paths.crowded() {
-            self.prune(c, v);
-        }
+        let view = view_of(v);
+        let allowed = |a: Addr| v.allowed(a.socket());
+        let mut adv = Adv {
+            now,
+            v,
+            rng,
+            heur: core::mem::take(&mut self.heur),
+        };
+        let mut effects = Vec::new();
+        let facts = facts_of(v, Some(&self.core), now);
+        self.core
+            .step(ev_of(ev), facts, &view, &mut adv, &allowed, &mut effects);
+        self.heur = adv.heur;
+        actions(effects, out);
     }
 
-    fn tick(
+    // ---- test access ---------------------------------------------------
+
+    /// Runs `f` on the kernel with this path's advice (for tests).
+    #[cfg(test)]
+    fn advised<R: Random, T>(
         &mut self,
-        c: &mut impl Time<T>,
-        v: &impl View<T>,
-        rng: &mut impl Random<T>,
-        out: &mut impl Out<Action<T>>,
-    ) {
-        self.use_due(c, v, rng, out);
-        // If only the periodic suspicion poll is due, skip round/timer work.
-        if !self.discovery.want_round && !self.work_due(c) {
-            self.check(c, v, rng, out);
-            return;
-        }
-        self.round(c, v, rng, out);
-        self.probe_timers(c, rng, out);
-        self.challenge_timers(c, v, rng, out);
-        self.check(c, v, rng, out);
+        now: Instant,
+        v: &Snapshot,
+        rng: &mut R,
+        f: impl FnOnce(&mut Core<Instant>, &mut Adv<'_, '_, R>) -> T,
+    ) -> T {
+        let mut adv = Adv {
+            now,
+            v,
+            rng,
+            heur: core::mem::take(&mut self.heur),
+        };
+        let r = f(&mut self.core, &mut adv);
+        self.heur = adv.heur;
+        r
     }
 
-    /// Applies deferred work queued from the data path: a held network change
-    /// and/or an idle-resume remote challenge.
-    fn use_due(
+    #[cfg(test)]
+    pub(super) fn probe(
         &mut self,
-        c: &mut impl Time<T>,
-        v: &impl View<T>,
-        rng: &mut impl Random<T>,
-        out: &mut impl Out<Action<T>>,
+        now: Instant,
+        to: SocketAddr,
+        v: &Snapshot,
+        rng: &mut impl Random,
+        out: &mut Vec<Action>,
     ) {
-        let resumed = core::mem::take(&mut self.life.resumed);
-        if self.change_due(c, v) {
-            self.network_changed(c, resumed, v, rng, out);
-        }
-        if resumed {
-            self.challenge_remote(c, v, rng, out);
-        }
+        let allowed = |a: Addr| v.allowed(a.socket());
+        let mut effects = Vec::new();
+        self.advised(now, v, rng, |core, adv| {
+            core.test_probe(Addr::of(to), adv, &mut effects, &allowed)
+        });
+        actions(effects, out);
     }
-}
 
-impl<T: Types<Limits = Limits>> PeerPath<T> {
-    pub fn punches_taken(&self, now: crate::Instant) -> usize {
-        self.limits.punches_taken(now)
-    }
-}
-
-// Manual `kani::Arbitrary` impls because bounds depend on `T`'s associated types.
-#[cfg(kani)]
-mod any {
-    use super::*;
-    use kani::Arbitrary;
-
-    impl<T: Types> Arbitrary for Challenge<T>
-    where
-        T::Stamp: Arbitrary,
-        T::Tag: Arbitrary,
-    {
-        fn any() -> Self {
-            Challenge {
-                started: kani::any(),
-                deadline: kani::any(),
-                tag: kani::any(),
-                tries: kani::any(),
-                sent_at: kani::any(),
-                next_at: kani::any(),
-                after_move: kani::any(),
+    #[cfg(test)]
+    pub(super) fn climb(&mut self, now: Instant, v: &Snapshot, out: &mut Vec<Action>) {
+        struct NoRandom;
+        impl Random for NoRandom {
+            fn token(&mut self) -> Token {
+                unreachable!("climbing draws no token")
+            }
+            fn between(&mut self, _: Duration, _: Duration) -> Duration {
+                unreachable!("climbing draws no time")
             }
         }
+        let allowed = |a: Addr| v.allowed(a.socket());
+        let mut effects = Vec::new();
+        self.advised(now, v, &mut NoRandom, |core, adv| {
+            core.test_climb(facts_of(v, None, now), adv, &mut effects, &allowed)
+        });
+        actions(effects, out);
     }
 
-    impl<T: Types> Arbitrary for PeerPath<T>
-    where
-        T::Addr: Arbitrary,
-        T::Stamp: Arbitrary,
-        T::Tag: Arbitrary,
-        T::Rtt: Arbitrary,
-        T::Table: Arbitrary,
-        T::Probes: Arbitrary,
-        T::Set: Arbitrary,
-        T::Cands: Arbitrary,
-        T::Limits: Arbitrary,
-    {
-        fn any() -> Self {
-            PeerPath {
-                route: RouteState {
-                    remote: kani::any(),
-                    leads: kani::any(),
-                    class: kani::any(),
-                    clock: kani::any(),
-                    followed: kani::any(),
-                    remembered: kani::any(),
-                },
-                life: Liveness {
-                    challenge: kani::any(),
-                    answered: kani::any(),
-                    rtt: kani::any(),
-                    resumed: kani::any(),
-                    suspicion_at: kani::any(),
-                },
-                discovery: Discovery {
-                    paths: kani::any(),
-                    probes: kani::any(),
-                    round_at: kani::any(),
-                    want_round: kani::any(),
-                    seen: kani::any(),
-                    peer: kani::any(),
-                    punched: kani::any(),
-                    next_check: kani::any(),
-                    moved: kani::any(),
-                    change: kani::any(),
-                },
-                limits: kani::any(),
-            }
-        }
-    }
-
-    impl<T: Types> Arbitrary for Note<T>
-    where
-        T::Addr: Arbitrary,
-        T::Set: Arbitrary,
-    {
-        fn any() -> Self {
-            match kani::any::<u8>() {
-                0 => Note::Probing {
-                    candidates: kani::any(),
-                },
-                1 => Note::Moved {
-                    from: kani::any(),
-                    to: kani::any(),
-                    why: kani::any(),
-                },
-                2 => Note::Challenging {
-                    remote: kani::any(),
-                },
-                3 => Note::Ignored,
-                _ => Note::ReplyWrongAddr {
-                    from: kani::any(),
-                    probed: kani::any(),
-                },
-            }
-        }
-    }
-
-    impl<T: Types> Arbitrary for Action<T>
-    where
-        T::Addr: Arbitrary,
-        T::Token: Arbitrary,
-        T::Set: Arbitrary,
-    {
-        fn any() -> Self {
-            match kani::any::<u8>() {
-                0 => Action::Probe {
-                    to: kani::any(),
-                    token: kani::any(),
-                },
-                1 => Action::ProbeReply {
-                    to: kani::any(),
-                    token: kani::any(),
-                },
-                2 => Action::Punch(kani::any()),
-                3 => Action::Rehandshake,
-                4 => Action::Keepalive,
-                5 => Action::WantRelay,
-                6 => Action::Wake,
-                _ => Action::Note(kani::any()),
-            }
-        }
-    }
-
-    impl<T: Types> Arbitrary for Event<T>
-    where
-        T::Addr: Arbitrary,
-        T::Token: Arbitrary,
-        T::Cands: Arbitrary,
-    {
-        fn any() -> Self {
-            match kani::any::<u8>() {
-                0 => Event::Rx {
-                    from: kani::any(),
-                    clock: kani::any(),
-                },
-                1 => Event::Probe {
-                    from: kani::any(),
-                    token: kani::any(),
-                },
-                2 => Event::Reply {
-                    from: kani::any(),
-                    token: kani::any(),
-                },
-                3 => Event::Handshake {
-                    from: kani::any(),
-                    message2: kani::any(),
-                    cands: kani::any(),
-                    dead: kani::any(),
-                },
-                4 => Event::PunchRequest { cands: kani::any() },
-                5 => Event::NetworkChange,
-                6 => Event::OwnCandidates,
-                7 => Event::IdleResume,
-                8 => Event::TrafficCheck,
-                9 => Event::RelayDown,
-                _ => Event::Tick,
-            }
-        }
+    #[cfg(test)]
+    pub(super) fn set_remote(&mut self, now: Instant, to: Remote, why: Why, out: &mut Vec<Action>) {
+        let mut effects = Vec::new();
+        self.core
+            .test_set_remote(now, Way::of(to), why, &mut effects);
+        actions(effects, out);
     }
 }
 
@@ -721,9 +727,6 @@ mod tests {
 
     use super::*;
     use crate::Instant;
-    use crate::types::{Now, Test};
-
-    type PeerPath = super::PeerPath<Test>;
 
     fn sa(s: &str) -> SocketAddr {
         s.parse().unwrap()
@@ -733,59 +736,61 @@ mod tests {
         s.parse().unwrap()
     }
 
-    struct TestView {
-        since: Option<Instant>,
-    }
-    impl View<Test> for TestView {
-        fn hub(&self) -> bool {
-            true
-        }
-        fn leads(&self) -> bool {
-            false
-        }
-        fn class(&self, _: SocketAddr) -> Class {
-            Class::Public
-        }
-        fn v6(&self, a: SocketAddr) -> bool {
-            is_v6(a)
-        }
-        fn usable(&self, a: SocketAddr) -> bool {
-            usable_candidate(a.ip())
-        }
-        fn candidates(&self) -> Addrs {
-            Addrs::default()
-        }
-        fn allowed(&self, _: SocketAddr) -> bool {
-            true
-        }
-        fn relay(&self) -> bool {
-            false
-        }
-        fn dead_since(&self) -> Option<Instant> {
-            self.since
-        }
-        fn last_peer_data(&self) -> Option<Instant> {
-            None
-        }
-        fn last_tx(&self) -> Option<Instant> {
-            self.since
-        }
-        fn last_rx(&self) -> Option<Instant> {
-            None
+    fn snap(since: Option<Instant>) -> Snapshot<'static> {
+        Snapshot {
+            hub: true,
+            leads: false,
+            relay: false,
+            candidates: Addrs::default(),
+            dead_since: since,
+            last_peer_data: None,
+            last_tx: since,
+            last_rx: None,
+            local: &[],
+            allow: Allow::Any,
         }
     }
+
     #[derive(Default)]
     struct TestRandom(u8);
-    impl Random<Test> for TestRandom {
-        fn token(&mut self, _to: SocketAddr, _challenge: bool) -> (Token, Token) {
+    impl Random for TestRandom {
+        fn token(&mut self) -> Token {
             self.0 += 1;
-            ([self.0; PROBE_TOKEN_LEN], [self.0; PROBE_TOKEN_LEN])
+            [self.0; PROBE_TOKEN_LEN]
         }
         fn between(&mut self, lo: Duration, hi: Duration) -> Duration {
             (lo + hi) / 2
         }
-        fn jitter(&mut self, d: Duration, _: f64) -> Duration {
-            d
+    }
+
+    /// `Adv::deadline` checks `now >= ch.deadline` for challenges started
+    /// mid-tick (running challenges at tick start use `Facts::late`).
+    #[test]
+    fn a_challenge_expires_at_its_deadline() {
+        let at = Instant::from_nanos(1 << 40);
+        let ch = kernel::Challenge {
+            started: Instant::from_nanos((1 << 40) - 3_000),
+            deadline: at,
+            token: 7,
+            tries: 1,
+            sent_at: Instant::from_nanos((1 << 40) - 3_000),
+            next_at: at,
+            after_move: false,
+        };
+        let v = snap(None);
+        let mut rng = TestRandom::default();
+        for (now, expired) in [
+            ((1 << 40) - 1, false),
+            (1 << 40, true),
+            ((1 << 40) + 1, true),
+        ] {
+            let adv = Adv {
+                now: Instant::from_nanos(now),
+                v: &v,
+                rng: &mut rng,
+                heur: Heur::default(),
+            };
+            assert_eq!(adv.deadline(&ch), expired, "now {now}");
         }
     }
 
@@ -793,23 +798,22 @@ mod tests {
     fn next_wake_covers_idle_observation_and_suspicion() {
         let now = Instant::now();
         let remote = sa("192.0.2.1:4242");
-        let mut m = PeerPath::new(&mut Now(now));
-        let mut v = TestView { since: None };
+        let mut m = PeerPath::new(now);
         let mut rng = TestRandom::default();
         let mut out = Vec::new();
-        m.start(&mut Now(now), Some(remote), &v, &mut out);
-        m.handle(&mut Now(now), Event::Tick, &v, &mut rng, &mut out);
+        m.start(now, Some(remote), &snap(None), &mut out);
+        m.handle(now, Event::Tick, &snap(None), &mut rng, &mut out);
         assert_eq!(m.next_wake(), Some(now + CHECK_INTERVAL));
         // Outbound data updates `dead_since` outside the path machine; the
         // next poll observes it and schedules the exact suspicion deadline.
         let sent = now + CHECK_INTERVAL - Duration::from_millis(100);
-        v.since = Some(sent);
+        let v = snap(Some(sent));
         let observe = m.next_wake().unwrap();
-        m.handle(&mut Now(observe), Event::Tick, &v, &mut rng, &mut out);
+        m.handle(observe, Event::Tick, &v, &mut rng, &mut out);
         let due = sent + SUSPECT.0;
         assert_eq!(m.next_wake(), Some(due));
         assert!(!m.challenging());
-        m.handle(&mut Now(due), Event::Tick, &v, &mut rng, &mut out);
+        m.handle(due, Event::Tick, &v, &mut rng, &mut out);
         assert!(m.challenging());
         assert_eq!(m.next_wake(), Some(due + clamp(m.rtt() * 10, DEATH) / 3));
         assert!(m.check_invariants().is_ok());
@@ -818,12 +822,12 @@ mod tests {
     #[test]
     fn broken_invariants_are_detected() {
         let now = Instant::now();
-        let mut m = PeerPath::new(&mut Now(now));
+        let mut m = PeerPath::new(now);
         assert!(m.check_invariants().is_ok());
-        m.life.challenge = Some(Challenge {
+        *m.core.challenge_mut() = Some(Challenge {
             started: now,
             deadline: now,
-            tag: [0; PROBE_TOKEN_LEN],
+            token: 0,
             tries: 1,
             sent_at: now,
             next_at: now,
@@ -834,19 +838,19 @@ mod tests {
                 .unwrap_err()
                 .contains("challenge requires a direct remote")
         );
-        m.life.challenge = None;
+        *m.core.challenge_mut() = None;
         let p = Probe {
-            token: [0; PROBE_TOKEN_LEN],
-            to: sa("192.0.2.1:4242"),
+            token: 0,
             tries: 1,
             sent_at: now,
             next_at: now,
             after_move: false,
             renewed: false,
         };
-        m.discovery.probes.put(p);
+        let to = sa("192.0.2.1:4242");
+        m.core.probes_mut().put(to, p);
         assert!(m.check_invariants().is_ok());
-        m.discovery.probes.put(p);
+        m.core.probes_mut().put(to, Probe { token: 1, ..p });
         assert!(
             m.check_invariants()
                 .unwrap_err()

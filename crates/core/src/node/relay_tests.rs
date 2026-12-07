@@ -509,7 +509,7 @@ fn seal(sim: &Sim, from: usize, to_vpn: IpAddr, plain: &[u8]) -> Vec<u8> {
 
 fn prefix(a: IpAddr) -> Vec<u8> {
     let mut v = vec![0u8; crate::wire::RELAY_PREFIX];
-    crate::wire::put_relay_prefix(&mut v, a);
+    assert!(crate::wire::put_relay_prefix(&mut v, a));
     v
 }
 

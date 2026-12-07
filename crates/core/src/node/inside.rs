@@ -326,7 +326,7 @@ impl Node {
         };
         entry.with(|st| {
             let sending = st.sends(now.mono).then_some(());
-            match clawbula_machines::node::app(sending, st.peer.tunnel.attempt_payload()) {
+            match clawbula_machines::node::app(sending, st.pending()) {
                 App::Wait(p) => {
                     for cp in cps {
                         p.cache_packet(cp, &self.stats);

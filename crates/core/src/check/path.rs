@@ -113,14 +113,6 @@ impl PathCheck {
         self.sides[x].sent_tokens.insert((token, to));
     }
 
-    /// Drops recorded probe tokens that can no longer be replied to (used by
-    /// model checkers to keep state canonical without weakening checks).
-    pub fn retain_tokens(&mut self, keep: impl Fn(usize, &Token) -> bool) {
-        for x in SIDES {
-            self.sides[x].sent_tokens.retain(|(t, _)| keep(x, t));
-        }
-    }
-
     /// Marks `from` as proven only if `token` was previously sent to `from`.
     pub fn reply(&mut self, x: usize, token: Token, from: SocketAddr) {
         let f = &mut self.sides[x];

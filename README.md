@@ -12,7 +12,7 @@ So I built my own, taking Slack's [nebula](https://github.com/slackhq/nebula) as
 - **Automatic path selection:** seamless roaming between LAN, private and public addresses, and relayed paths with zero configuration.
 - **Built-in networking & policy:** default-deny firewall, per-peer isolation, subnet routing and exit nodes, and authoritative overlay DNS.
 - **Stealthy wire protocol:** zero fixed wire bytes, no keepalives on idle tunnels, and optional DPI obfuscation.
-- **Formally verified core:** path/session state machines and handshake properties are checked with Stateright, Kani, and ProVerif.
+- **Formally verified core:** state-machine contracts are proved with Verus, the handshake with ProVerif, and the real node runs thousands of simulated scenarios.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for protocol and design details, and [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md) for current limitations and proof boundaries.
 
@@ -90,7 +90,7 @@ See [examples/config.toml](examples/config.toml) for all options (subnet routing
 
 Designing distributed protocols is hard. Harder still is verifying that the stuff you've proved in Lean or TLA+ holds for the actual implementation, and that code that gets run in release builds is correct. That's why we try to prove as much as possible directly on the code instead of abstract specifications.
 
-The core protocol decision logic is isolated into generic sans-io state machines, and formally verified with Stateright and Kani. Invariants and behaviour are proven for compact variants, and Kani refinement lemmas prove that these theorems hold for the full types.
+The core protocol decision logic is isolated into concrete `no_std` sans-io state machines (`crates/machines`) whose contracts are proved with Verus directly on the code that ships. The real node runs them in a deterministic simulator against protocol invariants, and the packet decoders deny Clippy's indexing, slicing, unchecked-arithmetic, and `unwrap`/`expect` lints and are checked by seeded mutation tests (every truncation and random mutations of valid encodings).
 
 The cryptographic handshake is checked separately with ProVerif.
 
@@ -98,9 +98,7 @@ The cryptographic handshake is checked separately with ProVerif.
 cargo xtask ci        # fmt, clippy, unit and integration tests
 cargo xtask e2e       # e2e test with real daemons
 cargo xtask explore   # randomized simulator scenarios and outage regression guard
-cargo xtask model     # Stateright model checks on the real state machines
-cargo xtask spec      # abstract spec checks, mutation testing, and spec Kani proofs
-cargo xtask kani      # Kani bounded model checking proofs on the real code
+cargo xtask verus     # Verus proofs of crates/machines, and their trust audit
 cargo xtask proverif  # ProVerif cryptographic handshake models
 ```
 

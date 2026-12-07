@@ -30,8 +30,5 @@ pub mod overlay;
 pub mod packet;
 pub mod ratelimit;
 
-#[cfg(kani)]
-mod proofs;
-
 #[cfg(test)]
 pub(crate) mod wiretap;

@@ -13,11 +13,14 @@
 //! the authenticated sender address from the incoming session and re-encrypts
 //! in place for the destination hop, keeping no per-pair state.
 //!
-//! Forwarding rules ([`forward`], [`accept`], [`pick`]) are pure functions
-//! model-checked by `crates/model`. [`super::HEADROOM`] and [`super::TAILROOM`]
+//! Forwarding rules ([`forward`], [`accept`], [`notice`], [`pick`]) are pure
+//! functions verified in [`clawbula_machines::relay`]; this module supplies
+//! the node's view (settings, PKI, sessions) as their arguments.
+//! [`super::HEADROOM`] and [`super::TAILROOM`]
 //! reserve space for the fixed-size hop header, prefix, and tag so every hop
 //! operates in place.
 
+use std::cell::RefCell;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +30,7 @@ use arc_swap::Guard;
 use super::hostmap::HostMap;
 use super::path::Snapshot;
 use super::send::Msg;
-use super::session::Session;
+use super::session::{RelaySnapshot, Session};
 use super::worker::{GenCache, HostCache};
 use super::{Control, Node, Transmit, inc};
 use crate::codec::{decode_relay_control, encode_relay_control};
@@ -42,113 +45,9 @@ pub const NOTICE_GAP: Duration = Duration::from_millis(250);
 pub const CONNECTS_PER_SEC: usize = 4;
 pub const MAX_CONNECT_QUEUE: usize = 64;
 
-/// Fault-injection mutants used by `crates/model`; always false in production.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Mutant {
-    StampDestination,
-    NoNetworkCheck,
-    ForwardWithoutPath,
-    NoBudget,
-    NoNotice,
-    NoNoticeGate,
-    AnyRelay,
-    NoStampCheck,
-    NoHold,
-}
+pub use clawbula_machines::relay::{Reach, Why, accept, forward, notice, pick};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Reach {
-    Missing,
-    /// Session exists but has no direct remote.
-    NoPath,
-    Direct,
-}
-
-pub trait ForwardView {
-    fn am_relay(&self) -> bool;
-    fn is_me(&self, addr: IpAddr) -> bool;
-    fn in_networks(&self, addr: IpAddr) -> bool;
-    fn reach(&self, addr: IpAddr) -> Reach;
-    /// Consumes one packet from the sender's relay budget; returns false if exhausted.
-    fn budget(&self) -> bool;
-    fn mutant(&self, _m: Mutant) -> bool {
-        false
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Forward {
-    Send {
-        stamp: IpAddr,
-    },
-    Drop(&'static str),
-    /// Drop and notify sender; if `connect` is true, initiate a handshake to the destination.
-    Unreachable {
-        connect: bool,
-    },
-}
-
-/// Evaluates relay forwarding rules for a packet from `sender` to `dest`.
-#[inline]
-pub fn forward(v: &impl ForwardView, sender: &[IpAddr], dest: IpAddr) -> Forward {
-    if !v.am_relay() {
-        return Forward::Drop("not a relay");
-    }
-    if (!v.in_networks(dest) && !v.mutant(Mutant::NoNetworkCheck))
-        || v.is_me(dest)
-        || sender.contains(&dest)
-    {
-        return Forward::Drop("not a destination");
-    }
-    match v.reach(dest) {
-        Reach::Direct => {}
-        Reach::NoPath if v.mutant(Mutant::ForwardWithoutPath) => {}
-        Reach::NoPath => return Forward::Unreachable { connect: false },
-        Reach::Missing => return Forward::Unreachable { connect: true },
-    }
-    if !v.budget() && !v.mutant(Mutant::NoBudget) {
-        return Forward::Drop("over the sender's budget");
-    }
-    let stamp = if v.mutant(Mutant::StampDestination) {
-        dest
-    } else {
-        sender[0]
-    };
-    Forward::Send { stamp }
-}
-
-/// Returns whether to emit an unreachable notice (gated per sender).
-#[inline]
-pub fn notice(gate_open: bool, m: impl Fn(Mutant) -> bool) -> bool {
-    !m(Mutant::NoNotice) && (gate_open || m(Mutant::NoNoticeGate))
-}
-
-/// Evaluates receiver-side acceptance of a relayed packet after inner AEAD
-/// authentication, verifying the relay is trusted and its stamped sender matches.
-#[inline]
-pub fn accept(
-    own: bool,
-    ours_for_peer: bool,
-    stamp: IpAddr,
-    peer_addrs: &[IpAddr],
-    m: impl Fn(Mutant) -> bool,
-) -> bool {
-    (own || ours_for_peer || m(Mutant::AnyRelay))
-        && (peer_addrs.contains(&stamp) || m(Mutant::NoStampCheck))
-}
-
-/// Selects the first usable relay in `relays` that is not held back at `now`.
-#[inline]
-pub fn pick(
-    relays: &[IpAddr],
-    held_until: impl Fn(IpAddr) -> Option<Instant>,
-    now: Instant,
-    mut usable: impl FnMut(IpAddr) -> bool,
-    m: impl Fn(Mutant) -> bool,
-) -> Option<IpAddr> {
-    let held = |r: IpAddr| !m(Mutant::NoHold) && held_until(r).is_some_and(|t| now < t);
-    relays.iter().copied().find(|&r| !held(r) && usable(r))
-}
+pub type Forward = clawbula_machines::relay::Forward<IpAddr>;
 
 /// Packet origin: underlay source address plus optional relay hop metadata.
 #[derive(Clone, Copy)]
@@ -198,7 +97,6 @@ impl<'a> Via<'a> {
                 r.hop.vpn_addrs.iter().any(|a| peer_relays.contains(a)),
                 r.stamp,
                 peer_addrs,
-                |_| false,
             ),
         }
     }
@@ -243,38 +141,38 @@ fn hop(s: &Session, now: Instant) -> Option<Hop> {
     snap.hop(now).is_some().then_some(snap)
 }
 
-struct NodeForward<'a> {
-    node: &'a Node,
-    sender: &'a Session,
-    dest: Option<&'a Snapshot>,
-    now: Now,
+/// Returns the hop for the first relay in `ours` not held back at `now` for
+/// which `hop` returns `Some`. Because [`pick`] stops on the first `usable`
+/// relay, `found` holds the picked relay's hop without a second lookup.
+#[inline]
+pub(crate) fn pick_hop(
+    ours: &RelaySnapshot,
+    now: Instant,
+    hop: impl FnMut(IpAddr) -> Option<Hop>,
+) -> Option<Hop> {
+    // `pick` requires `Fn`, while `hop` may update a worker cache.
+    let hop = RefCell::new(hop);
+    let found = RefCell::new(None);
+    pick(
+        ours.relays(),
+        |r| ours.held_until(r).map(Instant::as_nanos),
+        now.as_nanos(),
+        |r| {
+            let h = (hop.borrow_mut())(r);
+            let usable = h.is_some();
+            *found.borrow_mut() = h;
+            usable
+        },
+    )
+    .and_then(|_| found.into_inner())
 }
 
-impl ForwardView for NodeForward<'_> {
-    #[inline]
-    fn am_relay(&self) -> bool {
-        self.node.settings.load().am_lighthouse
-    }
-    #[inline]
-    fn is_me(&self, addr: IpAddr) -> bool {
-        self.node.pki.load().state.is_vpn_addr(addr)
-    }
-    #[inline]
-    fn in_networks(&self, addr: IpAddr) -> bool {
-        self.node.pki.load().state.in_vpn_networks(addr)
-    }
-    #[inline]
-    fn reach(&self, _addr: IpAddr) -> Reach {
-        match self.dest {
-            Some(d) if d.hop(self.now.mono).is_some() => Reach::Direct,
-            Some(d) if d.sending(self.now.mono).is_some() => Reach::NoPath,
-            _ => Reach::Missing,
-        }
-    }
-    #[inline]
-    fn budget(&self) -> bool {
-        let limit = self.node.settings.load().relay_pps;
-        self.sender.relay.take(self.now.mono, limit)
+#[inline]
+fn reach(dest: Option<&Snapshot>, now: Instant) -> Reach {
+    match dest {
+        Some(d) if d.hop(now).is_some() => Reach::Direct,
+        Some(d) if d.sending(now).is_some() => Reach::NoPath,
+        _ => Reach::Missing,
     }
 }
 
@@ -317,7 +215,9 @@ impl Node {
                 return None;
             }
         };
-        wire::put_relay_prefix(&mut buf[HEADER_LEN..], other);
+        if !wire::put_relay_prefix(&mut buf[HEADER_LEN..], other) {
+            return None;
+        }
         let fresh = match to_remote {
             Some(epoch) => via_hi
                 .timers
@@ -408,19 +308,7 @@ impl Node {
 
     /// Returns the first non-held relay hop currently usable for `hi`'s peer.
     pub(crate) fn find_relay(&self, hi: &Session, now: Instant) -> Option<Hop> {
-        let ours = hi.relay_state.load();
-        let mut found = None;
-        pick(
-            ours.relays(),
-            |r| ours.held_until(r),
-            now,
-            |r| {
-                found = self.relay_hop(r, now);
-                found.is_some()
-            },
-            |_| false,
-        );
-        found
+        pick_hop(&hi.relay_state.load(), now, |r| self.relay_hop(r, now))
     }
 
     /// Handles a decrypted `RelayForward` on `hi`: returns `Some((sender, start, len))`
@@ -446,17 +334,26 @@ impl Node {
             return None;
         }
         let inner_len = plain_len - prefix;
-        if !self.settings.load().am_lighthouse {
+        let am_relay = self.settings.load().am_lighthouse;
+        if !am_relay {
             return Some((addr, HEADER_LEN + prefix, inner_len));
         }
         let dest = cache.by_vpn(&self.hostmap, addr).map(|d| d.path.load());
-        let v = NodeForward {
-            node: self,
-            sender: hi,
-            dest: dest.as_deref().map(|d| &**d),
-            now,
-        };
-        let decision = forward(&v, &hi.vpn_addrs, addr);
+        let pki = self.pki.load();
+        let mut budget = Some(|| {
+            let limit = self.settings.load().relay_pps;
+            hi.relay.take(now.mono, limit)
+        });
+        let decision = forward(
+            am_relay,
+            pki.state.in_vpn_networks(addr),
+            pki.state.is_vpn_addr(addr),
+            reach(dest.as_deref().map(|d| &**d), now.mono),
+            &hi.vpn_addrs,
+            addr,
+            &mut budget,
+        );
+        drop(pki);
         #[cfg(test)]
         if let Forward::Send { stamp } = decision {
             crate::wiretap::relay(crate::wiretap::RelayObs::Forwarded {
@@ -477,7 +374,7 @@ impl Node {
             }
             Forward::Drop(why) => {
                 inc(&self.stats.relay_drops);
-                crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "dropping relay packets", peer = %hi.peer(), to = %addr, why);
+                crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "dropping relay packets", peer = %hi.peer(), to = %addr, why = why.as_str());
             }
             Forward::Unreachable { connect } => {
                 inc(&self.stats.relay_drops);
@@ -485,14 +382,13 @@ impl Node {
                 if connect {
                     self.queue_relay_connect(now, addr);
                 }
-                let gate = hi.relay.notice_due(now.mono, NOTICE_GAP);
-                let noticed = notice(gate, |_| false);
+                let noticed = hi.relay.notice_due(now.mono, NOTICE_GAP);
                 #[cfg(test)]
                 crate::wiretap::relay(crate::wiretap::RelayObs::Unforwardable {
                     sender: hi.vpn_addrs[0],
                     noticed,
                 });
-                if noticed {
+                if notice(&decision, noticed) {
                     self.send_unreachable(now, hi, addr, out);
                 }
             }
@@ -640,87 +536,70 @@ pub(crate) const RELAY_HEAD: usize = HEADER_LEN + wire::RELAY_PREFIX;
 mod tests {
     use super::*;
 
-    struct V {
-        relay: bool,
-        reach: Reach,
-        budget: bool,
-    }
-
-    impl ForwardView for V {
-        fn am_relay(&self) -> bool {
-            self.relay
-        }
-        fn is_me(&self, a: IpAddr) -> bool {
-            a == ip("10.0.0.50")
-        }
-        fn in_networks(&self, a: IpAddr) -> bool {
-            matches!(a, IpAddr::V4(v) if v.octets()[0] == 10)
-        }
-        fn reach(&self, _a: IpAddr) -> Reach {
-            self.reach
-        }
-        fn budget(&self) -> bool {
-            self.budget
-        }
-    }
-
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()
     }
 
+    /// Our networks are 10/8 and we are 10.0.0.50.
+    fn fwd(relay: bool, reach: Reach, budget: bool, sender: &[IpAddr], dest: IpAddr) -> Forward {
+        let in_networks = matches!(dest, IpAddr::V4(v) if v.octets()[0] == 10);
+        let mut b = Some(|| budget);
+        forward(
+            relay,
+            in_networks,
+            dest == ip("10.0.0.50"),
+            reach,
+            sender,
+            dest,
+            &mut b,
+        )
+    }
+
     #[test]
     fn the_relays_rules() {
-        let ok = V {
-            relay: true,
-            reach: Reach::Direct,
-            budget: true,
-        };
         let (a, b) = (ip("10.0.0.1"), ip("10.0.0.2"));
-        assert_eq!(forward(&ok, &[a], b), Forward::Send { stamp: a });
-        let not = V { relay: false, ..ok };
-        assert!(matches!(forward(&not, &[a], b), Forward::Drop(_)));
-        for d in [ip("192.168.1.1"), ip("10.0.0.50"), a] {
-            assert!(matches!(forward(&ok, &[a], d), Forward::Drop(_)), "{d}");
-        }
-        let missing = V {
-            reach: Reach::Missing,
-            ..ok
-        };
+        let direct = Reach::Direct;
+        assert_eq!(fwd(true, direct, true, &[a], b), Forward::Send { stamp: a });
         assert_eq!(
-            forward(&missing, &[a], b),
+            fwd(false, direct, true, &[a], b),
+            Forward::Drop(Why::NotRelay)
+        );
+        for d in [ip("192.168.1.1"), ip("10.0.0.50"), a] {
+            assert_eq!(
+                fwd(true, direct, true, &[a], d),
+                Forward::Drop(Why::NotDestination),
+                "{d}"
+            );
+        }
+        assert_eq!(
+            fwd(true, Reach::Missing, true, &[a], b),
             Forward::Unreachable { connect: true }
         );
-        let relayed = V {
-            reach: Reach::NoPath,
-            ..ok
-        };
         assert_eq!(
-            forward(&relayed, &[a], b),
+            fwd(true, Reach::NoPath, true, &[a], b),
             Forward::Unreachable { connect: false }
         );
-        let spent = V {
-            budget: false,
-            ..ok
-        };
-        assert!(matches!(forward(&spent, &[a], b), Forward::Drop(_)));
+        assert_eq!(
+            fwd(true, direct, false, &[a], b),
+            Forward::Drop(Why::OverBudget)
+        );
     }
 
     #[test]
     fn the_ends_rules() {
         let (a, x) = (ip("10.0.0.1"), ip("10.0.0.66"));
-        let none = |_| false;
-        assert!(accept(true, false, a, &[a], none));
-        assert!(accept(false, true, a, &[a], none));
-        assert!(!accept(false, false, a, &[a], none), "not our relay");
-        assert!(
-            !accept(true, false, x, &[a], none),
-            "stamped as someone else"
-        );
+        assert!(accept(true, false, a, &[a]));
+        assert!(accept(false, true, a, &[a]));
+        assert!(!accept(false, false, a, &[a]), "not our relay");
+        assert!(!accept(true, false, x, &[a]), "stamped as someone else");
         let (r1, r2) = (ip("10.0.0.50"), ip("10.0.0.51"));
         let t = Instant::now();
-        let held = |r: IpAddr| (r == r1).then_some(t + HOLD);
-        assert_eq!(pick(&[r1, r2], held, t, |_| true, none), Some(r2));
-        assert_eq!(pick(&[r1, r2], held, t + HOLD, |_| true, none), Some(r1));
-        assert_eq!(pick(&[r1, r2], held, t, |r| r == r1, none), None);
+        let held = |r: IpAddr| (r == r1).then_some((t + HOLD).as_nanos());
+        assert_eq!(pick(&[r1, r2], held, t.as_nanos(), |_| true), Some(1));
+        assert_eq!(
+            pick(&[r1, r2], held, (t + HOLD).as_nanos(), |_| true),
+            Some(0)
+        );
+        assert_eq!(pick(&[r1, r2], held, t.as_nanos(), |r| r == r1), None);
     }
 }

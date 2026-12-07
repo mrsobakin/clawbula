@@ -12,120 +12,56 @@ use std::sync::Arc;
 
 use clawbula_machines::node::Probed;
 
-use super::handshake_mgr::Pending;
-use super::path::{self, Candidates, Class, Mutant, Snapshot};
-use super::path_io::{NodeRandom, NodeView};
-use super::peer::{Action, Event, NodeTypes, PeerEntry, PeerState, View};
+use super::handshake_mgr::{Pending, Round};
+use super::path::{self, Snapshot};
+use super::path_io::{NodeRandom, PathInputs};
+use super::peer::{Action, Event, PeerEntry, PeerState, Tracked};
 use super::session::Session;
 use super::tunnel;
-use super::tunnel_io::TunnelView;
 use super::{Control, Node, Transmit};
 use crate::time::{Instant, Now};
+use clawbula_machines::peer::Snapshot as PeerFacts;
 
-/// Combined view of node state for a peer's session and path machines.
-pub(crate) struct PeerView<'a> {
-    pub tunnel: TunnelView<'a>,
-    pub path: Option<NodeView<'a>>,
+/// What a tunnel event's new IDs stand for: the session handed over by
+/// `Answered`, `Install`, or `Completed`, and the payload of the round
+/// `Built` hands over.
+#[derive(Default)]
+pub(crate) struct Brought {
+    pub session: Option<Arc<Session>>,
+    pub round: Option<Round>,
 }
 
-impl PeerView<'_> {
-    fn path(&self) -> &NodeView<'_> {
-        self.path
-            .as_ref()
-            .expect("the path asks only while there is a session")
-    }
+/// The node state a peer step's machine snapshots are built from: loaded once
+/// per lock acquisition, read again for each event.
+pub(crate) struct Inputs<'a> {
+    node: &'a Node,
+    now: Now,
+    /// Any session of the peer, for the path machine's inputs (none before
+    /// the first session, when there is no path either).
+    any: Option<&'a Session>,
+    path: PathInputs,
 }
 
-impl tunnel::View<NodeTypes> for PeerView<'_> {
-    fn index(&self, s: &Arc<Session>) -> u32 {
-        self.tunnel.index(s)
+impl<'a> Inputs<'a> {
+    pub(crate) fn new(node: &'a Node, now: Now, any: Option<&'a Session>) -> Inputs<'a> {
+        Inputs {
+            node,
+            now,
+            any,
+            path: PathInputs::new(node),
+        }
     }
-    fn initiator(&self, s: &Arc<Session>) -> bool {
-        self.tunnel.initiator(s)
-    }
-    fn created(&self, s: &Arc<Session>) -> Instant {
-        self.tunnel.created(s)
-    }
-    fn last_rx(&self, s: &Arc<Session>) -> Option<Instant> {
-        tunnel::View::last_rx(&self.tunnel, s)
-    }
-    fn expires(&self, s: &Arc<Session>) -> Option<Instant> {
-        self.tunnel.expires(s)
-    }
-    fn spent(&self, s: &Arc<Session>) -> bool {
-        self.tunnel.spent(s)
-    }
-    fn invalid(&self, s: &Arc<Session>) -> Option<&'static str> {
-        self.tunnel.invalid(s)
-    }
-    fn counter_rekey(&self, s: &Arc<Session>) -> bool {
-        self.tunnel.counter_rekey(s)
-    }
-    fn dead_since(&self) -> Option<Instant> {
-        tunnel::View::dead_since(&self.tunnel)
-    }
-    fn keepalive_since(&self) -> Option<Instant> {
-        self.tunnel.keepalive_since()
-    }
-    fn last_tx(&self) -> Option<Instant> {
-        tunnel::View::last_tx(&self.tunnel)
-    }
-    fn last_peer_rx(&self) -> Option<Instant> {
-        self.tunnel.last_peer_rx()
-    }
-}
 
-impl path::View<NodeTypes> for PeerView<'_> {
-    fn hub(&self) -> bool {
-        self.path().hub()
-    }
-    fn leads(&self) -> bool {
-        self.path().leads()
-    }
-    fn class(&self, addr: SocketAddr) -> Class {
-        self.path().class(addr)
-    }
-    fn v6(&self, addr: SocketAddr) -> bool {
-        self.path().v6(addr)
-    }
-    fn usable(&self, addr: SocketAddr) -> bool {
-        self.path().usable(addr)
-    }
-    fn candidates(&self) -> path::Addrs {
-        self.path().candidates()
-    }
-    fn allowed(&self, addr: SocketAddr) -> bool {
-        self.path().allowed(addr)
-    }
-    fn relay(&self) -> bool {
-        self.path().relay()
-    }
-    fn dead_since(&self) -> Option<Instant> {
-        path::View::dead_since(self.path())
-    }
-    fn last_peer_data(&self) -> Option<Instant> {
-        self.path().last_peer_data()
-    }
-    fn last_tx(&self) -> Option<Instant> {
-        path::View::last_tx(self.path())
-    }
-    fn last_rx(&self) -> Option<Instant> {
-        path::View::last_rx(self.path())
-    }
-    fn mutant(&self, m: Mutant) -> bool {
-        path::View::mutant(self.path(), m)
-    }
-}
-
-impl View<NodeTypes> for PeerView<'_> {
-    fn handshake_from(&self, s: &Arc<Session>) -> Option<SocketAddr> {
-        s.from
-    }
-    fn handshake_cands(&self, s: &Arc<Session>) -> Candidates {
-        s.cands
-    }
-    fn declared_dead(&self) -> bool {
-        self.tunnel.declared_dead()
+    /// The machines' view of the peer at this moment.
+    fn snapshot(&self, st: &PeerState, brought: Option<&Arc<Session>>) -> PeerFacts<'_> {
+        let timers = st.shared.as_ref().map(|s| &*s.timers);
+        PeerFacts {
+            tunnel: self.node.tunnel_snapshot(self.now, st, timers, brought),
+            path: self
+                .any
+                .map(|hi| self.path.snapshot(self.node, hi, self.now.mono)),
+            declared_dead: timers.is_some_and(|t| t.declared_dead()),
+        }
     }
 }
 
@@ -135,6 +71,9 @@ pub(crate) struct Decided {
     snap: Option<Arc<Snapshot>>,
     pub heard: bool,
     pub peer_has: bool,
+    /// The dead-peer arming the event's snapshot observed, so
+    /// [`tunnel::Action::Dead`] only disarms that exact arming.
+    pub dead: Option<Instant>,
 }
 
 impl Decided {
@@ -152,26 +91,39 @@ impl Decided {
 /// ([`Node::peer_step`]). Only the final snapshot is published on unlock.
 pub(crate) struct Step<'a, 'n> {
     st: &'a mut PeerState,
-    v: &'a PeerView<'n>,
+    inputs: &'a Inputs<'n>,
     /// Target session for the step, or any active session of the peer.
     hi: Option<&'a Session>,
+    brought: Brought,
     now: Instant,
     #[cfg(debug_assertions)]
     key: IpAddr,
-    acts: Vec<(Action<NodeTypes>, usize)>,
+    acts: Vec<(Action, usize, Tracked)>,
     decided: Vec<Decided>,
 }
 
 impl Step<'_, '_> {
-    pub(crate) fn event(&mut self, ev: Event<NodeTypes>) {
+    pub(crate) fn event(&mut self, ev: Event) {
+        let brought = self.brought.session.take();
+        if let (Some(r), Event::Tunnel(tunnel::Event::Built { round: Some(b), .. })) =
+            (self.brought.round.take(), ev)
+        {
+            self.st.add_round(b.index, r);
+        }
+        let snap = self.inputs.snapshot(self.st, brought.as_ref());
         let mut acts = Vec::new();
         #[cfg(debug_assertions)]
         let path_only = matches!(ev, Event::Path(_));
-        let c = &mut clawbula_machines::types::Now(self.now);
         self.st
             .peer
-            .handle(c, ev, self.v, &mut NodeRandom, &mut acts);
-        self.st.note(&acts);
+            .handle(self.now, ev, &snap, &mut NodeRandom, &mut acts);
+        let tracked: Vec<Tracked> = acts
+            .iter()
+            .map(|a| match a {
+                Action::Tunnel(a) => self.st.track(a, brought.as_ref()),
+                Action::Path(_) => Tracked::default(),
+            })
+            .collect();
         // Session-machine invariants are only checked when the session machine
         // actually ran; path-only events may observe expired timers until the next tick.
         #[cfg(debug_assertions)]
@@ -179,11 +131,13 @@ impl Step<'_, '_> {
             && let Err(e) = self
                 .st
                 .peer
-                .tunnel
-                .check_invariants(&clawbula_machines::types::Now(self.now), self.v)
+                .tunnel()
+                .check_invariants(self.now, &snap.tunnel)
         {
             panic!("session machine of {}: {e}", self.key);
         }
+        let dead = snap.tunnel.dead_since;
+        drop(snap);
         let snap = self.st.snapshot();
         let heard = match (&snap, &self.st.shared) {
             (Some(s), Some(sh)) => sh.path.move_heard(s),
@@ -195,13 +149,15 @@ impl Step<'_, '_> {
             snap,
             heard,
             peer_has,
+            dead,
         });
-        self.acts.extend(acts.into_iter().map(|a| (a, i)));
+        self.acts
+            .extend(acts.into_iter().zip(tracked).map(|(a, t)| (a, i, t)));
     }
 
     /// Returns metadata for the in-flight probe matching `token`, if any.
     pub(crate) fn probed(&self, token: &path::Token) -> Option<Probed<SocketAddr>> {
-        let p = self.st.peer.path.as_ref()?.sent(token)?;
+        let p = self.st.peer.path()?.sent(token)?;
         Some(Probed {
             to: p.to,
             challenge: p.challenge,
@@ -214,6 +170,7 @@ impl Step<'_, '_> {
 }
 
 impl Node {
+    /// Feeds one event to `key`'s peer; `brought` names the event's new IDs.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn peer_event(
         &self,
@@ -222,26 +179,14 @@ impl Node {
         key: IpAddr,
         entry: &Arc<PeerEntry>,
         hi: Option<&Session>,
-        ev: Event<NodeTypes>,
+        ev: Event,
+        brought: Brought,
         out: &mut dyn Transmit,
     ) -> Option<Pending> {
-        // Extract a session carried by the event when it is not yet installed.
-        let brought = match (hi, &ev) {
-            (
-                None,
-                Event::Tunnel(
-                    tunnel::Event::Answered(s)
-                    | tunnel::Event::Install(s)
-                    | tunnel::Event::Completed {
-                        answer: tunnel::Answer::Peer(s),
-                        ..
-                    },
-                ),
-            ) => Some(s.clone()),
-            _ => None,
-        };
-        let hi = hi.or(brought.as_deref());
-        self.peer_step(ctl, now, key, entry, hi, out, |s| s.event(ev))
+        // A session carried by the event stands in for `hi` until installed.
+        let session = brought.session.clone();
+        let hi = hi.or(session.as_deref());
+        self.peer_step_with(ctl, now, key, entry, hi, brought, out, |s| s.event(ev))
             .1
     }
 
@@ -259,21 +204,34 @@ impl Node {
         out: &mut dyn Transmit,
         f: impl FnOnce(&mut Step<'_, '_>) -> R,
     ) -> (R, Option<Pending>) {
-        let (r, owned, acts, decided, wake, started, dead) = entry.with(|st| {
+        self.peer_step_with(ctl, now, key, entry, hi, Brought::default(), out, f)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn peer_step_with<R>(
+        &self,
+        ctl: Option<&mut Control>,
+        now: Now,
+        key: IpAddr,
+        entry: &Arc<PeerEntry>,
+        hi: Option<&Session>,
+        brought: Brought,
+        out: &mut dyn Transmit,
+        f: impl FnOnce(&mut Step<'_, '_>) -> R,
+    ) -> (R, Option<Pending>) {
+        let (r, owned, acts, decided, wake, started) = entry.with(|st| {
             let owned = match hi {
                 Some(_) => None,
-                None => st.peer.tunnel.sessions().next().cloned(),
+                None => st.sessions().first().cloned(),
             };
             let any = hi.or(owned.as_deref());
-            let had_path = st.peer.path.is_some();
-            let v = PeerView {
-                tunnel: TunnelView::new(self, now, st.shared.as_ref().map(|s| s.timers.clone())),
-                path: any.map(|h| NodeView::new(self, h, now.mono)),
-            };
+            let had_path = st.peer.path().is_some();
+            let inputs = Inputs::new(self, now, any);
             let mut step = Step {
                 st,
-                v: &v,
+                inputs: &inputs,
                 hi: any,
+                brought,
                 now: now.mono,
                 #[cfg(debug_assertions)]
                 key,
@@ -284,16 +242,9 @@ impl Node {
             let Step {
                 st, acts, decided, ..
             } = step;
-            let started = st
-                .peer
-                .path
-                .as_ref()
-                .filter(|_| !had_path)
-                .map(|p| p.remote());
-            let wake = st.peer.tunnel.next_wake();
-            let dead = v.tunnel.judged_dead();
-            drop(v);
-            (r, owned, acts, decided, wake, started, dead)
+            let started = st.peer.path().filter(|_| !had_path).map(|p| p.remote());
+            let wake = st.peer.tunnel().next_wake();
+            (r, owned, acts, decided, wake, started)
         });
         let any = hi.or(owned.as_deref());
         #[cfg(test)]
@@ -302,7 +253,7 @@ impl Node {
         }
         #[cfg(not(test))]
         let _ = started;
-        let tunnel = acts.iter().any(|(a, _)| matches!(a, Action::Tunnel(_)));
+        let tunnel = acts.iter().any(|(a, ..)| matches!(a, Action::Tunnel(_)));
         let mut guard = None;
         let mut ctl = match ctl {
             Some(c) => Some(c),
@@ -327,12 +278,12 @@ impl Node {
         let mut gone = None;
         let mut punches = Vec::new();
         let mut buf = Vec::new();
-        for (a, i) in acts {
+        for (a, i, t) in acts {
             let d = &decided[i];
             match a {
                 Action::Tunnel(a) => {
                     let c = ctl.as_deref_mut().expect("the control mutex");
-                    if let Some(p) = self.tunnel_action(c, now, key, d, a, dead, &mut gone, out) {
+                    if let Some(p) = self.tunnel_action(c, now, key, d, a, t, &mut gone, out) {
                         elsewhere = Some(p);
                     }
                 }
@@ -350,7 +301,7 @@ impl Node {
                     self.request_punch(c, now, h.vpn_addrs[0], reason, out);
                 }
             }
-            if entry.with(|st| st.peer.tunnel.is_empty()) {
+            if entry.with(|st| st.peer.tunnel().is_empty()) {
                 c.tunnels.remove(key, entry);
             }
         }

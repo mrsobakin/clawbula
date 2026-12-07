@@ -37,11 +37,11 @@ use parking_lot::Mutex;
 use crate::config::DnsConfig;
 use crate::node::Node;
 use crate::pki::PkiState;
-use crate::ratelimit::{Full, Keyed};
+use crate::ratelimit::{Full, Keyed, Rate};
 use crate::time::{Instant, Now};
 
-/// Per-client query rate limit `(queries/sec, burst)`; excess queries are dropped.
-pub const QUERY_RATE: (f64, f64) = (20.0, 50.0);
+/// Per-client query rate limit; excess queries are dropped.
+pub const QUERY_RATE: Rate = Rate::new(20, 50);
 /// Maximum per-client buckets tracked before clearing the table.
 pub const MAX_CLIENTS: usize = 1024;
 /// Maximum time a query waits for an in-flight certificate lookup before
@@ -127,12 +127,7 @@ impl NodeDns {
                 clock: 0,
                 serial: 0,
             }),
-            clients: Mutex::new(Keyed::new(
-                QUERY_RATE.0,
-                QUERY_RATE.1,
-                MAX_CLIENTS,
-                Full::Clear,
-            )),
+            clients: Mutex::new(Keyed::new(QUERY_RATE, MAX_CLIENTS, Full::Clear)),
             held: Arc::default(),
         };
         d.refresh(Now::system());

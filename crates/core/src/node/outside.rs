@@ -99,8 +99,10 @@ impl Node {
             );
         }
         if let (Some(hi), Some(idx)) = (hi, idx) {
-            wire::put_index(buf, idx);
-            self.handle_session(cache, relays, bufs, now, via, &hi, buf, out);
+            // `idx` was read from `buf`, so it fits back.
+            if wire::put_index(buf, idx) {
+                self.handle_session(cache, relays, bufs, now, via, &hi, buf, out);
+            }
             return;
         }
         // Pending message 2 (masked or unmasked) or cert reply (never masked).
@@ -353,7 +355,7 @@ impl Node {
             }
         }
         if let Some(ev) = then.path {
-            self.path_event(None, now, hi, out, ev);
+            self.path_event(None, now, hi, out, ev.event());
         }
     }
 

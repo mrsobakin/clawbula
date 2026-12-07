@@ -1,5 +1,7 @@
 //! Lock-free WireGuard-style sliding replay window using only 32-bit atomics
-//! (for 32-bit router targets).
+//! (for 32-bit router targets). The slot, mark, and window-edge math is
+//! [`clawbula_machines::replay`], verified there along with a sequential
+//! model of this window's transition (each counter accepted at most once).
 //!
 //! Each counter `c < LIMIT` within `REPLAY_WINDOW` of the highest accepted
 //! counter is accepted at most once. Slot `c % REPLAY_WINDOW` stores
@@ -22,12 +24,11 @@
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::Relaxed;
 
-/// Sliding replay window size (WireGuard default).
-pub const REPLAY_WINDOW: u64 = 8192;
-
-/// First counter refused because its slot mark would overflow `u32` (~2^45;
-/// well above [`REJECT_AFTER`](super::conn_state::REJECT_AFTER)).
-pub const LIMIT: u64 = u32::MAX as u64 * REPLAY_WINDOW;
+/// [`LIMIT`] is the first counter refused because its slot mark would
+/// overflow `u32` (~2^45; well above
+/// [`REJECT_AFTER`](super::conn_state::REJECT_AFTER)).
+pub use clawbula_machines::replay::{LIMIT, REPLAY_WINDOW};
+use clawbula_machines::replay::{raises, slot_index, slot_mark, too_old};
 
 pub struct ReplayWindow {
     slots: Box<[AtomicU32]>,
@@ -50,8 +51,7 @@ impl ReplayWindow {
 
     #[inline]
     fn slot(&self, c: u64) -> (&AtomicU32, u32) {
-        let mark = 1 + (c / REPLAY_WINDOW) as u32;
-        (&self.slots[(c % REPLAY_WINDOW) as usize], mark)
+        (&self.slots[slot_index(c)], slot_mark(c))
     }
 
     /// Returns true if `c` trails `top` by at least `REPLAY_WINDOW`. A slightly
@@ -59,8 +59,7 @@ impl ReplayWindow {
     /// guarantee at-most-once acceptance.
     #[inline]
     fn behind(&self, c: u64) -> bool {
-        let lag = self.top.load(Relaxed).wrapping_sub(c as u32) as i32;
-        lag >= REPLAY_WINDOW as i32
+        too_old(self.top.load(Relaxed), c)
     }
 
     /// Pre-AEAD check returning true if `c` has not yet been seen and is in window.
@@ -84,8 +83,7 @@ impl ReplayWindow {
         if slot.fetch_max(mark, Relaxed) >= mark {
             return None;
         }
-        let low = c as u32;
-        let above = |top: u32| (low.wrapping_sub(top) as i32 > 0).then_some(low);
+        let above = |top: u32| raises(top, c).then_some(c as u32);
         Some(self.top.try_update(Relaxed, Relaxed, above).is_ok())
     }
 }
@@ -161,6 +159,49 @@ mod tests {
         assert_eq!(w.take(wrap + 3), Some(true));
         assert_eq!(w.take(wrap - 1), Some(false));
         assert_eq!(w.take(wrap + 4), Some(true));
+    }
+
+    /// Sequentially, the window answers as the verified model does, over
+    /// counters scattered around a moving edge (with jumps past 2^31 and
+    /// counters at the limit); every outcome is reached.
+    #[test]
+    fn matches_the_verified_model() {
+        use clawbula_machines::replay::ReplayModel;
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x7e91a);
+        let mut seen = [0usize; 3];
+        for _ in 0..16 {
+            let w = ReplayWindow::new(0);
+            let mut m = ReplayModel::new();
+            assert_eq!(m.take(0), Some(false), "as `ReplayWindow::new(0)` did");
+            let mut edge: u64 = 0;
+            for _ in 0..4000 {
+                let c = match rng.random_range(0..64) {
+                    0 => LIMIT - 1 + rng.random_range(0..3),
+                    1 => {
+                        edge = rng.random_range(0..LIMIT);
+                        edge
+                    }
+                    2 => {
+                        edge = edge.saturating_add(rng.random_range(1 << 30..1 << 33)) % LIMIT;
+                        edge
+                    }
+                    _ => (edge + rng.random_range(0..3 * REPLAY_WINDOW))
+                        .saturating_sub(2 * REPLAY_WINDOW),
+                };
+                if rng.random_range(0..8) == 0 {
+                    edge += rng.random_range(0..REPLAY_WINDOW);
+                }
+                let got = w.take(c);
+                assert_eq!(got, m.take(c), "counter {c}");
+                seen[match got {
+                    Some(true) => 0,
+                    Some(false) => 1,
+                    None => 2,
+                }] += 1;
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 100), "{seen:?}");
     }
 
     #[test]

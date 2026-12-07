@@ -32,6 +32,15 @@
 //!   (requests are anonymous, so the responder lacks the sender's static key).
 //!
 //! All other datagrams are silently dropped as junk.
+//!
+//! Parsers here handle untrusted input, so this module denies indexing,
+//! slicing, unchecked arithmetic, and `unwrap`/`expect`.
+#![deny(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
 
 use crate::crypto::TAG_LEN;
 use crate::crypto::hp::{HP_MASK_LEN, HP_SAMPLE_LEN, HpKey};
@@ -78,10 +87,20 @@ pub const RELAY_PREFIX: usize = 1 + VPN_ADDR_LEN;
 pub const RELAY_FORWARD: u8 = 0x04;
 pub const RELAY_OVERHEAD: usize = HEADER_LEN + RELAY_PREFIX + TAG_LEN;
 
+/// Writes the relay-forward prefix to the start of `out`. Returns `false`
+/// without writing if `out.len() < RELAY_PREFIX`.
 #[inline]
-pub fn put_relay_prefix(out: &mut [u8], addr: std::net::IpAddr) {
-    out[0] = RELAY_FORWARD;
-    out[1..RELAY_PREFIX].copy_from_slice(&put_vpn_addr(addr));
+#[must_use]
+pub fn put_relay_prefix(out: &mut [u8], addr: std::net::IpAddr) -> bool {
+    let Some((t, a)) = out.split_first_mut() else {
+        return false;
+    };
+    let Some(a) = a.first_chunk_mut::<VPN_ADDR_LEN>() else {
+        return false;
+    };
+    *t = RELAY_FORWARD;
+    *a = put_vpn_addr(addr);
+    true
 }
 
 /// Extracts the peer VPN address from a relay-forward plaintext prefix.
@@ -254,38 +273,50 @@ pub const FRAME_LEN: usize = 3;
 /// padding, or `None` if truncated.
 #[inline]
 pub fn frame_body(plaintext: &[u8]) -> Option<&[u8]> {
-    let len = u16::from_be_bytes([*plaintext.get(1)?, *plaintext.get(2)?]) as usize;
-    plaintext.get(FRAME_LEN..FRAME_LEN + len)
+    let (_, rest) = plaintext.split_first()?;
+    let (len, body) = rest.split_first_chunk::<2>()?;
+    body.get(..usize::from(u16::from_be_bytes(*len)))
 }
 
 // ---- session header ----------------------------------------------------
 
 pub use clawbula_machines::path::Clock;
 
-/// Writes an *unmasked* session header (the form authenticated as AEAD AAD).
-/// Call [`protect`] after encryption. `counter` must be `< COUNTER_LIMIT`;
-/// `ack` is `newest_peer_counter + 1` (`0` for none) and is truncated to 24 bits.
-///
-/// Panics if `buf.len() < HEADER_LEN`.
+const FOLLOWS: u16 = !Clock::MOVES;
+
+/// Writes an *unmasked* session header (the form authenticated as AEAD AAD)
+/// to the start of `buf`, returning `false` without writing if
+/// `buf.len() < HEADER_LEN`. Call [`protect`] after encryption. `counter` must
+/// be `< COUNTER_LIMIT`; `ack` is `newest_peer_counter + 1` (`0` for none) and
+/// is truncated to 24 bits.
 #[inline]
-pub fn write_header(buf: &mut [u8], index: u32, counter: u64, ack: u64, clock: Clock) {
+#[must_use]
+pub fn write_header(buf: &mut [u8], index: u32, counter: u64, ack: u64, clock: Clock) -> bool {
     debug_assert!(counter < COUNTER_LIMIT);
-    put_index(buf, index);
-    let c = INDEX_LEN + COUNTER_LEN;
-    buf[INDEX_LEN..c].copy_from_slice(&counter.to_be_bytes()[8 - COUNTER_LEN..]);
-    let a = c + ACK_LEN;
-    buf[c..a].copy_from_slice(&(ack as u32 & ACK_MASK).to_be_bytes()[4 - ACK_LEN..]);
-    let moves = clock.moves & Clock::MOVES | u16::from(clock.follows) << 15;
-    buf[a..a + 2].copy_from_slice(&moves.to_be_bytes());
-    buf[a + 2..HEADER_LEN].copy_from_slice(&(clock.echo & Clock::MOVES).to_be_bytes());
+    let [i0, i1, i2, i3] = index.to_be_bytes();
+    let [_, _, _, c0, c1, c2, c3, c4] = counter.to_be_bytes();
+    let [_, a0, a1, a2] = (ack as u32 & ACK_MASK).to_be_bytes();
+    let follows = if clock.follows { FOLLOWS } else { 0 };
+    let [m0, m1] = (clock.moves & Clock::MOVES | follows).to_be_bytes();
+    let [e0, e1] = (clock.echo & Clock::MOVES).to_be_bytes();
+    let h = [
+        i0, i1, i2, i3, c0, c1, c2, c3, c4, a0, a1, a2, m0, m1, e0, e1,
+    ];
+    let Some(b) = buf.first_chunk_mut::<HEADER_LEN>() else {
+        return false;
+    };
+    *b = h;
+    true
 }
+
+const ACK_HALF: u32 = 1 << (8 * ACK_LEN - 1);
 
 /// Returns true if a 24-bit wire `ack` ([`write_header`]) acknowledges
 /// `counter` (using modular half-range comparison, assuming fewer than 2^23
 /// packets in flight).
 #[inline]
 pub fn acks(ack: u32, counter: u64) -> bool {
-    ack.wrapping_sub((counter as u32).wrapping_add(1)) & ACK_MASK < 1 << (8 * ACK_LEN - 1)
+    ack.wrapping_sub((counter as u32).wrapping_add(1)) & ACK_MASK < ACK_HALF
 }
 
 /// Derives a node's index-masking key from its static public key. Senders
@@ -296,7 +327,11 @@ pub fn index_key(static_public: &[u8]) -> HpKey {
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     ctx.update(b"clawbula index mask");
     ctx.update(static_public);
-    HpKey::new(ctx.finish().as_ref()[..16].try_into().expect("16 bytes"))
+    let mut key = [0u8; 16];
+    for (k, d) in key.iter_mut().zip(ctx.finish().as_ref()) {
+        *k = *d;
+    }
+    HpKey::new(&key)
 }
 
 /// Minimum datagram length that contains both an index and its 16-byte mask sample.
@@ -309,19 +344,17 @@ const _: () = assert!(MIN_SESSION_PACKET >= INDEX_MASKED_MIN);
 /// does not overlap the bytes modified by header protection.
 #[inline]
 fn index_mask(key: &HpKey, buf: &[u8]) -> Option<u32> {
-    let s = buf.get(HEADER_LEN..INDEX_MASKED_MIN)?;
-    let m = key.mask(s.try_into().expect("16-byte sample"));
-    Some(u32::from_be_bytes([m[0], m[1], m[2], m[3]]))
+    let m = key.mask(sample(buf)?);
+    Some(u32::from_be_bytes(*m.first_chunk()?))
 }
 
 /// Masks the 4-byte index in place using the receiver's index key once the
-/// sample bytes (`buf[16..32]`) are finalized.
-///
-/// Panics if `buf.len() < INDEX_MASKED_MIN`.
+/// sample bytes (`buf[16..32]`) are finalized. Returns `false` without writing
+/// if `buf.len() < INDEX_MASKED_MIN`.
 #[inline]
-pub fn mask_index(key: &HpKey, buf: &mut [u8]) {
-    let idx = unmasked_index(key, buf).expect("a datagram with an index");
-    put_index(buf, idx);
+#[must_use]
+pub fn mask_index(key: &HpKey, buf: &mut [u8]) -> bool {
+    unmasked_index(key, buf).is_some_and(|idx| put_index(buf, idx))
 }
 
 /// Computes the unmasked index from `buf` without mutating it, returning `None`
@@ -331,34 +364,42 @@ pub fn unmasked_index(key: &HpKey, buf: &[u8]) -> Option<u32> {
     Some(index(buf)? ^ index_mask(key, buf)?)
 }
 
+/// Writes `index` to the first 4 bytes of `buf`, returning `false` without
+/// writing if `buf` is shorter.
 #[inline]
-pub fn put_index(buf: &mut [u8], index: u32) {
-    buf[..INDEX_LEN].copy_from_slice(&index.to_be_bytes());
+#[must_use]
+pub fn put_index(buf: &mut [u8], index: u32) -> bool {
+    let Some(b) = buf.first_chunk_mut::<INDEX_LEN>() else {
+        return false;
+    };
+    *b = index.to_be_bytes();
+    true
 }
 
 /// Reads the first 4 bytes of `buf` as a big-endian `u32`.
 #[inline]
 pub fn index(buf: &[u8]) -> Option<u32> {
-    Some(u32::from_be_bytes(buf.get(..INDEX_LEN)?.try_into().ok()?))
+    Some(u32::from_be_bytes(*buf.first_chunk()?))
 }
 
 #[inline]
-fn sample(buf: &[u8]) -> &[u8; HP_SAMPLE_LEN] {
-    buf[HEADER_LEN..HEADER_LEN + HP_SAMPLE_LEN]
-        .try_into()
-        .expect("16-byte sample")
+fn sample(buf: &[u8]) -> Option<&[u8; HP_SAMPLE_LEN]> {
+    buf.get(HEADER_LEN..)?.first_chunk()
 }
 
 /// Applies header protection to an encrypted session packet by XORing
 /// `counter`, `ack`, and `clock` with the mask derived from `buf[16..32]`.
-///
-/// Panics if `buf.len() < HEADER_LEN + HP_SAMPLE_LEN`.
+/// Returns `false` without writing if `buf.len() < HEADER_LEN + HP_SAMPLE_LEN`.
 #[inline]
-pub fn protect(hp: &HpKey, buf: &mut [u8]) {
-    let m = hp.mask(sample(buf));
-    for (b, m) in buf[INDEX_LEN..HEADER_LEN].iter_mut().zip(m) {
+#[must_use]
+pub fn protect(hp: &HpKey, buf: &mut [u8]) -> bool {
+    let Some(m) = sample(buf).map(|s| hp.mask(s)) else {
+        return false;
+    };
+    for (b, m) in buf.iter_mut().skip(INDEX_LEN).zip(m) {
         *b ^= m;
     }
+    true
 }
 
 /// Decoded session header returned by [`unprotect`].
@@ -369,35 +410,80 @@ pub struct Header {
     pub clock: Clock,
 }
 
-/// Removes header protection in place and decodes the session header.
-/// Caller must ensure `buf.len() >= MIN_SESSION_PACKET`.
+/// Removes header protection in place and decodes the session header, or
+/// returns `None` (leaving `buf` alone) if `buf` is too short to carry one.
 #[inline]
-pub fn unprotect(hp: &HpKey, buf: &mut [u8]) -> Header {
-    protect(hp, buf);
-    let be16 = |i: usize| u16::from_be_bytes([buf[i], buf[i + 1]]);
-    let c = INDEX_LEN + COUNTER_LEN;
-    let mut counter = [0u8; 8];
-    counter[8 - COUNTER_LEN..].copy_from_slice(&buf[INDEX_LEN..c]);
-    let a = c + ACK_LEN;
-    let mut ack = [0u8; 4];
-    ack[4 - ACK_LEN..].copy_from_slice(&buf[c..a]);
-    let moves = be16(a);
-    Header {
-        counter: u64::from_be_bytes(counter),
-        ack: u32::from_be_bytes(ack),
+pub fn unprotect(hp: &HpKey, buf: &mut [u8]) -> Option<Header> {
+    if !protect(hp, buf) {
+        return None;
+    }
+    let [_, _, _, _, c0, c1, c2, c3, c4, a0, a1, a2, m0, m1, e0, e1] = *buf.first_chunk()?;
+    let moves = u16::from_be_bytes([m0, m1]);
+    Some(Header {
+        counter: u64::from_be_bytes([0, 0, 0, c0, c1, c2, c3, c4]),
+        ack: u32::from_be_bytes([0, a0, a1, a2]),
         clock: Clock {
             moves: moves & Clock::MOVES,
-            echo: be16(a + 2) & Clock::MOVES,
-            follows: moves > Clock::MOVES,
+            echo: u16::from_be_bytes([e0, e1]) & Clock::MOVES,
+            follows: moves & FOLLOWS != 0,
         },
-    }
+    })
 }
 
 pub use clawbula_machines::path::PROBE_TOKEN_LEN;
 
 #[cfg(test)]
+#[allow(
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::unwrap_used,
+    clippy::expect_used
+)]
 mod tests {
     use super::*;
+
+    /// Untrusted datagrams of any length: no panic, and a header or index
+    /// exactly when long enough to carry one.
+    #[test]
+    fn short_datagrams() {
+        let hp = HpKey::new(&[3; 16]);
+        for n in 0..=2 * INDEX_MASKED_MIN {
+            let mut b = vec![0xa5; n];
+            assert_eq!(index(&b).is_some(), n >= INDEX_LEN);
+            assert_eq!(unmasked_index(&hp, &b).is_some(), n >= INDEX_MASKED_MIN);
+            assert_eq!(unprotect(&hp, &mut b).is_some(), n >= INDEX_MASKED_MIN);
+        }
+    }
+
+    /// The writers on buffers of any length: each writes all of its part,
+    /// or reports `false` and leaves the buffer alone.
+    #[test]
+    fn short_buffers() {
+        let hp = HpKey::new(&[3; 16]);
+        let addr = std::net::IpAddr::from([10, 0, 0, 1]);
+        for n in 0..=2 * INDEX_MASKED_MIN {
+            let clear = vec![0xa5; n];
+            let check = |ok: bool, b: &[u8], need: usize, what: &str| {
+                assert_eq!(ok, n >= need, "{what} at {n}");
+                assert_eq!(ok, b != clear, "{what} at {n}");
+            };
+            let mut b = clear.clone();
+            check(
+                write_header(&mut b, 1, 2, 3, Clock::default()),
+                &b,
+                HEADER_LEN,
+                "header",
+            );
+            let mut b = clear.clone();
+            check(put_index(&mut b, 0), &b, INDEX_LEN, "index");
+            let mut b = clear.clone();
+            check(put_relay_prefix(&mut b, addr), &b, RELAY_PREFIX, "prefix");
+            let mut b = clear.clone();
+            check(protect(&hp, &mut b), &b, INDEX_MASKED_MIN, "protect");
+            let mut b = clear.clone();
+            check(mask_index(&hp, &mut b), &b, INDEX_MASKED_MIN, "mask");
+        }
+    }
 
     #[test]
     fn rule_kinds_agree() {
@@ -440,7 +526,13 @@ mod tests {
             echo: 9,
             follows: true,
         };
-        write_header(&mut p, 0xdeadbeef, 77, (1 << 24) + 0x0a0b0c, clock);
+        assert!(write_header(
+            &mut p,
+            0xdeadbeef,
+            77,
+            (1 << 24) + 0x0a0b0c,
+            clock
+        ));
         assert_eq!(&p[4..9], &[0, 0, 0, 0, 77], "the counter's 40 bits");
         assert_eq!(
             &p[9..12],
@@ -452,7 +544,7 @@ mod tests {
             *b = i as u8 * 7;
         }
         let clear = p.clone();
-        protect(&hp, &mut p);
+        assert!(protect(&hp, &mut p));
         assert_eq!(&p[..4], &clear[..4], "the index stays");
         assert_ne!(&p[4..12], &clear[4..12]);
         assert_ne!(&p[12..16], &clear[12..16]);
@@ -462,7 +554,7 @@ mod tests {
             ack: 0x0a0b0c,
             clock,
         };
-        assert_eq!(unprotect(&hp, &mut p), h);
+        assert_eq!(unprotect(&hp, &mut p), Some(h));
         assert_eq!(p, clear);
     }
 
@@ -470,13 +562,13 @@ mod tests {
     fn index_masking() {
         let key = index_key(&[7; 32]);
         let mut a = vec![0u8; MIN_SESSION_PACKET];
-        put_index(&mut a, 0xdeadbeef);
+        assert!(put_index(&mut a, 0xdeadbeef));
         a[INDEX_LEN..].fill(1);
         let mut b = a.clone();
         b[INDEX_MASKED_MIN - 1] = 2;
         let clear = a.clone();
-        mask_index(&key, &mut a);
-        mask_index(&key, &mut b);
+        assert!(mask_index(&key, &mut a));
+        assert!(mask_index(&key, &mut b));
         assert_ne!(index(&a), index(&clear));
         assert_ne!(index(&a), index(&b), "another sample, another mask");
         assert_eq!(&a[INDEX_LEN..], &clear[INDEX_LEN..]);

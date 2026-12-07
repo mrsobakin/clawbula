@@ -41,21 +41,27 @@ fn bench(name: &str, key: &AeadKey, hp: &HpKey, threads: usize) {
     };
 
     let enc = run(&|c, buf| {
-        wire::write_header(buf, 1, c, 0, wire::Clock::default());
+        assert!(wire::write_header(buf, 1, c, 0, wire::Clock::default()));
         let n = key.encrypt_packet(c, buf, PAYLOAD).unwrap();
-        wire::protect(hp, &mut buf[..n]);
+        assert!(wire::protect(hp, &mut buf[..n]));
         std::hint::black_box(n);
     });
 
     // Decrypt a fixed valid packet (copy back each time, the copy is cheap
     // relative to the AEAD and is included in the figure).
     let mut pkt = vec![0u8; wire::HEADER_LEN + PAYLOAD + TAG_LEN];
-    wire::write_header(&mut pkt, 1, 3, 0, wire::Clock::default());
+    assert!(wire::write_header(
+        &mut pkt,
+        1,
+        3,
+        0,
+        wire::Clock::default()
+    ));
     key.encrypt_packet(3, &mut pkt, PAYLOAD).unwrap();
-    wire::protect(hp, &mut pkt);
+    assert!(wire::protect(hp, &mut pkt));
     let dec = run(&|_, buf| {
         buf.copy_from_slice(&pkt);
-        let c = wire::unprotect(hp, buf).counter;
+        let c = wire::unprotect(hp, buf).unwrap().counter;
         std::hint::black_box(key.decrypt_packet(c, buf).unwrap());
     });
     println!(

@@ -25,11 +25,9 @@ jobs:
       rust: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' }}
       android: ${{ github.event_name != 'pull_request' || steps.filter.outputs.android == 'true' }}
       e2e: ${{ github.event_name != 'pull_request' || steps.filter.outputs.e2e == 'true' }}
-      spec: ${{ github.event_name != 'pull_request' || steps.filter.outputs.spec == 'true' }}
-      model: ${{ github.event_name != 'pull_request' || steps.filter.outputs.model == 'true' }}
+      explore: ${{ github.event_name != 'pull_request' || steps.filter.outputs.explore == 'true' }}
+      verus: ${{ github.event_name != 'pull_request' || steps.filter.outputs.verus == 'true' }}
       proverif: ${{ github.event_name != 'pull_request' || steps.filter.outputs.proverif == 'true' }}
-      kani: ${{ github.event_name != 'pull_request' || steps.filter.outputs.kani_core == 'true' || steps.filter.outputs.kani_mach == 'true' || steps.filter.outputs.kani_spec == 'true' }}
-      kani_suites: ${{ steps.kani.outputs.suites }}
     steps:
       - id: filter
         if: github.event_name == 'pull_request'
@@ -57,44 +55,16 @@ jobs:
               - 'crates/daemon/**'
               - 'crates/cert/**'
               - 'tests/e2e/**'
-            spec:
-              - *all
-              - 'crates/spec/src/**'
-              - 'crates/spec/Cargo.toml'
-              - 'crates/machines/**'
-            model:
+            explore:
               - *all
               - 'crates/machines/**'
-              - 'crates/model/**'
               - 'crates/core/**'
+            verus:
+              - *all
+              - 'crates/machines/**'
             proverif:
               - *all
-              - 'crates/spec/proverif/**'
-            kani_core:
-              - *all
-              - 'crates/core/**'
-              - 'crates/machines/**'
-            kani_mach:
-              - *all
-              - 'crates/machines/**'
-            kani_spec:
-              - *all
-              - 'crates/spec/src/**'
-              - 'crates/spec/Cargo.toml'
-              - 'crates/machines/**'
-
-      - id: kani
-        if: github.event_name == 'pull_request'
-        env:
-          KANI_CORE: ${{ steps.filter.outputs.kani_core }}
-          KANI_MACH: ${{ steps.filter.outputs.kani_mach }}
-          KANI_SPEC: ${{ steps.filter.outputs.kani_spec }}
-        run: |
-          suites=()
-          if [[ "$KANI_CORE" == "true" ]]; then suites+=(core); fi
-          if [[ "$KANI_MACH" == "true" ]]; then suites+=(mach); fi
-          if [[ "$KANI_SPEC" == "true" ]]; then suites+=(spec); fi
-          echo "suites=${suites[*]}" >> "$GITHUB_OUTPUT"
+              - 'proverif/**'
 
   rust:
     needs: changes
@@ -171,23 +141,9 @@ jobs:
           path: ${{ runner.temp }}/e2e
           if-no-files-found: ignore
 
-  spec:
+  explore:
     needs: changes
-    if: needs.changes.outputs.spec == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-
-      - name: Check spec model
-        run: cargo test --release -p clawbula-spec --lib -- --include-ignored --nocapture --test-threads=1
-
-  model:
-    needs: changes
-    if: needs.changes.outputs.model == 'true'
+    if: needs.changes.outputs.explore == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -199,11 +155,37 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
 
-      - name: Check path machine model
-        run: cargo xtask model
-
       - name: Run simulator exploration
         run: cargo xtask explore
+
+  verus:
+    needs: changes
+    if: needs.changes.outputs.verus == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      VERUS_RELEASE: 0.2026.11.29.f823b28
+      VERUS_SHA256: 1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16
+    steps:
+      - uses: actions/checkout@v7
+
+      # The toolchain the Verus release pins (its version.json; `cargo xtask
+      # verus` checks the release against the vstd pin).
+      - name: Set up Rust 1.100.0
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: 1.100.0
+
+      - name: Install Verus
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL "https://github.com/verus-lang/verus/releases/download/release%2F$VERUS_RELEASE/verus-$VERUS_RELEASE-x86-linux.zip" -o verus.zip
+          echo "$VERUS_SHA256  verus.zip" | sha256sum -c -
+          unzip -q verus.zip
+          echo "VERUS=$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_ENV"
+
+      - name: Run Verus proofs and trust audit
+        run: cargo xtask verus
 
   proverif:
     needs: changes
@@ -234,38 +216,14 @@ jobs:
           PROVERIF: ${{ runner.temp }}/proverif2.05/proverif
         run: cargo xtask proverif
 
-  kani:
-    needs: changes
-    if: needs.changes.outputs.kani == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-
-      - name: Install Kani 0.68.0
-        run: |
-          cargo install --locked kani-verifier --version 0.68.0
-          cargo kani setup
-
-      - name: Run Kani proofs
-        env:
-          KANI_SUITES: ${{ needs.changes.outputs.kani_suites }}
-        run: |
-          read -ra suites <<< "$KANI_SUITES"
-          cargo xtask kani "${suites[@]}"
-
   release:
     needs:
       - rust
       - android
       - e2e
-      - spec
-      - model
+      - explore
+      - verus
       - proverif
-      - kani
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write

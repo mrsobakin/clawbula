@@ -1,5 +1,5 @@
-//! Peer timer rules generic over slot storage: relaxed `AtomicU64` in the node
-//! ([`super::session::PeerTimers`]) and [`Plain`] in `crates/model`.
+//! Peer timer rules over relaxed `AtomicU64` slots ([`super::session::PeerTimers`]),
+//! generic over [`Slot`] so tests can inject races.
 //!
 //! Stamps are milliseconds since the timer base plus 1 (0 means never).
 //! Traffic stamps advance monotonically via `fetch_max` ([`Slot::raise`]).
@@ -7,7 +7,6 @@
 //! value so concurrent workers never overwrite a newer arming; `declared_dead`
 //! is written only by the control thread.
 
-use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -37,55 +36,6 @@ impl Slot for AtomicU64 {
     fn swap_from(&self, seen: u64, t: u64) -> Result<(), u64> {
         self.compare_exchange(seen, t, Ordering::Relaxed, Ordering::Relaxed)
             .map(drop)
-    }
-}
-
-/// Value-semantics slot wrapper for `crates/model` (`AtomicU64` provides `Sync`).
-#[derive(Default)]
-pub struct Plain(AtomicU64);
-
-impl Slot for Plain {
-    #[inline]
-    fn get(&self) -> u64 {
-        self.0.get()
-    }
-    #[inline]
-    fn put(&self, t: u64) {
-        self.0.put(t);
-    }
-    #[inline]
-    fn raise(&self, t: u64) {
-        self.0.raise(t);
-    }
-    #[inline]
-    fn swap_from(&self, seen: u64, t: u64) -> Result<(), u64> {
-        self.0.swap_from(seen, t)
-    }
-}
-
-impl Clone for Plain {
-    fn clone(&self) -> Plain {
-        Plain(AtomicU64::new(self.get()))
-    }
-}
-
-impl PartialEq for Plain {
-    fn eq(&self, other: &Plain) -> bool {
-        self.get() == other.get()
-    }
-}
-
-impl Eq for Plain {}
-
-impl Hash for Plain {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        self.get().hash(h);
-    }
-}
-
-impl std::fmt::Debug for Plain {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.get().fmt(f)
     }
 }
 
@@ -242,7 +192,7 @@ mod tests {
 
     #[test]
     fn first_unanswered_packets() {
-        let s = Stamps::<Plain>::default();
+        let s = Stamps::<AtomicU64>::default();
         s.sent(1, false);
         assert_eq!(s.dead_since(), None, "a keepalive arms nothing");
         s.sent(2, true);
@@ -266,7 +216,7 @@ mod tests {
     }
 
     struct Raced {
-        v: Plain,
+        v: AtomicU64,
         then: std::cell::Cell<Option<u64>>,
     }
 
@@ -290,11 +240,11 @@ mod tests {
 
     #[test]
     fn armings_land_from_what_they_judged() {
-        let answer = Plain::default();
+        let answer = AtomicU64::default();
         answer.put(3);
         let raced = |then| {
             let first = Raced {
-                v: Plain::default(),
+                v: AtomicU64::default(),
                 then: std::cell::Cell::new(Some(then)),
             };
             first.put(2);
@@ -306,7 +256,7 @@ mod tests {
         let first = raced(0);
         assert!(arm(&first, &answer, 4));
         assert_eq!(first.get(), 4);
-        let s = Stamps::<Plain>::default();
+        let s = Stamps::<AtomicU64>::default();
         s.sent(2, true);
         s.received(3, false, true);
         s.sent(5, true);
@@ -318,7 +268,7 @@ mod tests {
 
     #[test]
     fn only_an_acknowledgement_answers() {
-        let s = Stamps::<Plain>::default();
+        let s = Stamps::<AtomicU64>::default();
         s.sent(2, true);
         s.received(3, true, false);
         assert_eq!(s.dead_since(), Some(2));

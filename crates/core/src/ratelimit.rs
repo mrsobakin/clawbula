@@ -1,78 +1,15 @@
-//! Token buckets: [`Bucket`] for a single limit and [`Keyed`] for per-key
-//! limits in a bounded table. Callers drop rate-limited messages rather than
+//! Token buckets: [`Bucket`] for a single limit (verified in
+//! [`clawbula_machines::ratelimit`]) and [`Keyed`] for per-key limits in a
+//! bounded table. Callers drop rate-limited messages rather than
 //! queuing them; [`Full`] controls table-full behavior.
 
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::time::Duration;
 
 use crate::time::Instant;
 
-/// Token bucket (`rate` tokens/sec, capped at `burst`). Compares and hashes
-/// `f64` bit patterns so model checkers can hash states containing buckets.
-#[derive(Debug, Clone, Copy)]
-pub struct Bucket {
-    tokens: f64,
-    at: Instant,
-}
-
-impl PartialEq for Bucket {
-    fn eq(&self, other: &Bucket) -> bool {
-        self.tokens.to_bits() == other.tokens.to_bits() && self.at == other.at
-    }
-}
-
-impl Eq for Bucket {}
-
-impl Hash for Bucket {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        self.tokens.to_bits().hash(h);
-        self.at.hash(h);
-    }
-}
-
-impl Bucket {
-    pub fn full(burst: f64, now: Instant) -> Bucket {
-        Bucket {
-            tokens: burst,
-            at: now,
-        }
-    }
-
-    pub fn refill(&mut self, now: Instant, rate: f64, burst: f64) {
-        let dt = now.saturating_duration_since(self.at).as_secs_f64();
-        self.tokens = (self.tokens + dt * rate).min(burst);
-        self.at = self.at.max(now);
-    }
-
-    pub fn tokens(&self) -> f64 {
-        self.tokens
-    }
-
-    #[cfg(kani)]
-    pub(crate) fn from_parts(tokens: f64, at: Instant) -> Bucket {
-        Bucket { tokens, at }
-    }
-
-    #[cfg(kani)]
-    pub(crate) fn at(&self) -> Instant {
-        self.at
-    }
-
-    pub fn take(&mut self) -> bool {
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn check(&mut self, now: Instant, rate: f64, burst: f64) -> bool {
-        self.refill(now, rate, burst);
-        self.take()
-    }
-}
+pub use clawbula_machines::ratelimit::{Bucket, Rate, TOKEN};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Full {
@@ -87,12 +24,10 @@ pub enum Full {
     Deny,
 }
 
-/// Bounded map of up to `cap` per-key [`Bucket`]s. Compares and hashes by
-/// settings and entries for model checking.
+/// Bounded map of up to `cap` per-key [`Bucket`]s.
 #[derive(Debug, Clone)]
 pub struct Keyed<K> {
-    rate: f64,
-    burst: f64,
+    rate: Rate,
     cap: usize,
     full: Full,
     /// Earliest time the next eviction scan may run under [`Full::Deny`].
@@ -101,10 +36,9 @@ pub struct Keyed<K> {
 }
 
 impl<K: Hash + Eq + Copy> Keyed<K> {
-    pub fn new(rate: f64, burst: f64, cap: usize, full: Full) -> Keyed<K> {
+    pub fn new(rate: Rate, cap: usize, full: Full) -> Keyed<K> {
         Keyed {
             rate,
-            burst,
             cap,
             full,
             rescan_at: None,
@@ -113,17 +47,15 @@ impl<K: Hash + Eq + Copy> Keyed<K> {
     }
 
     pub fn check(&mut self, now: Instant, key: K) -> bool {
+        let r = self.rate;
         if self.buckets.len() >= self.cap && !self.buckets.contains_key(&key) {
             match self.full {
                 Full::Clear => self.buckets.clear(),
                 Full::Deny => {
                     if self.rescan_at.is_none_or(|at| now >= at) {
-                        let (rate, burst) = (self.rate, self.burst);
-                        self.buckets.retain(|_, b| {
-                            b.tokens + now.saturating_duration_since(b.at).as_secs_f64() * rate
-                                < burst
-                        });
-                        self.rescan_at = Some(now + Duration::from_secs_f64(1.0 / rate));
+                        self.buckets.retain(|_, b| b.credit_at(now, r) < r.cap());
+                        let gap = Duration::from_nanos(TOKEN / r.per_sec.max(1));
+                        self.rescan_at = Some(now + gap);
                     }
                     if self.buckets.len() >= self.cap {
                         return false;
@@ -131,11 +63,10 @@ impl<K: Hash + Eq + Copy> Keyed<K> {
                 }
             }
         }
-        let (rate, burst) = (self.rate, self.burst);
         self.buckets
             .entry(key)
-            .or_insert_with(|| Bucket::full(burst, now))
-            .check(now, rate, burst)
+            .or_insert_with(|| Bucket::full(r, now))
+            .check(now, r)
     }
 
     pub fn len(&self) -> usize {
@@ -151,31 +82,6 @@ impl<K: Hash + Eq + Copy> Keyed<K> {
     }
 }
 
-impl<K: Hash + Eq> PartialEq for Keyed<K> {
-    fn eq(&self, other: &Keyed<K>) -> bool {
-        self.rate.to_bits() == other.rate.to_bits()
-            && self.burst.to_bits() == other.burst.to_bits()
-            && self.cap == other.cap
-            && self.full == other.full
-            && self.rescan_at == other.rescan_at
-            && self.buckets == other.buckets
-    }
-}
-
-impl<K: Hash + Eq> Eq for Keyed<K> {}
-
-impl<K: Hash + Eq + Ord> Hash for Keyed<K> {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        self.rate.to_bits().hash(h);
-        self.burst.to_bits().hash(h);
-        self.cap.hash(h);
-        self.rescan_at.hash(h);
-        let mut v: Vec<(&K, &Bucket)> = self.buckets.iter().collect();
-        v.sort_by(|a, b| a.0.cmp(b.0));
-        v.hash(h);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,18 +90,18 @@ mod tests {
     #[test]
     fn bucket_burst_then_rate() {
         let t0 = Instant::now();
-        let mut b = Bucket::full(5.0, t0);
-        assert_eq!((0..10).filter(|_| b.check(t0, 10.0, 5.0)).count(), 5);
+        let mut b = Bucket::full(Rate::new(10, 5), t0);
+        assert_eq!((0..10).filter(|_| b.check(t0, Rate::new(10, 5))).count(), 5);
         let t1 = t0 + Duration::from_millis(300);
-        assert_eq!((0..10).filter(|_| b.check(t1, 10.0, 5.0)).count(), 3);
+        assert_eq!((0..10).filter(|_| b.check(t1, Rate::new(10, 5))).count(), 3);
         // An earlier time never refills nor moves the bucket back.
-        assert!(!b.check(t0, 10.0, 5.0));
+        assert!(!b.check(t0, Rate::new(10, 5)));
     }
 
     #[test]
     fn keys_are_independent() {
         let t0 = Instant::now();
-        let mut k = Keyed::new(1.0, 2.0, 16, Full::Clear);
+        let mut k = Keyed::new(Rate::new(1, 2), 16, Full::Clear);
         assert!(k.check(t0, 1) && k.check(t0, 1));
         assert!(!k.check(t0, 1));
         assert!(k.check(t0, 2));
@@ -204,27 +110,30 @@ mod tests {
     #[test]
     fn bucket_never_holds_more_than_its_burst() {
         let t0 = Instant::now();
-        let mut b = Bucket::full(5.0, t0);
+        let mut b = Bucket::full(Rate::new(10, 5), t0);
         let t1 = t0 + Duration::from_secs(10);
-        assert_eq!((0..100).filter(|_| b.check(t1, 10.0, 5.0)).count(), 5);
+        assert_eq!(
+            (0..100).filter(|_| b.check(t1, Rate::new(10, 5))).count(),
+            5
+        );
     }
 
     #[test]
     fn bucket_ignores_time_going_back() {
         let t0 = Instant::now();
         let t1 = t0 + Duration::from_secs(1);
-        let mut b = Bucket::full(5.0, t1);
-        while b.check(t1, 1.0, 5.0) {}
-        assert!(!b.check(t0, 1.0, 5.0));
+        let mut b = Bucket::full(Rate::new(1, 5), t1);
+        while b.check(t1, Rate::new(1, 5)) {}
+        assert!(!b.check(t0, Rate::new(1, 5)));
         // One second after t1: one token, not two.
         let t2 = t1 + Duration::from_secs(1);
-        assert_eq!((0..5).filter(|_| b.check(t2, 1.0, 5.0)).count(), 1);
+        assert_eq!((0..5).filter(|_| b.check(t2, Rate::new(1, 5))).count(), 1);
     }
 
     #[test]
     fn bounded_table() {
         let t0 = Instant::now();
-        let mut k = Keyed::new(1.0, 1.0, 3, Full::Clear);
+        let mut k = Keyed::new(Rate::new(1, 1), 3, Full::Clear);
         for key in 0..3 {
             assert!(k.check(t0, key));
         }
@@ -239,7 +148,7 @@ mod tests {
     fn deny_when_full() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
-        let mut k = Keyed::new(10.0, 2.0, 2, Full::Deny);
+        let mut k = Keyed::new(Rate::new(10, 2), 2, Full::Deny);
         assert!(k.check(ms(0), 0));
         assert!(k.check(ms(50), 1) && k.check(ms(50), 1));
         // Nothing refilled: refused, and the drained buckets stay.
@@ -252,5 +161,54 @@ mod tests {
         // Key 1 kept its drained bucket: 1.1 tokens refilled since.
         assert!(k.check(ms(160), 1));
         assert!(!k.check(ms(160), 1));
+    }
+
+    /// Cross-checks the verified invariants at runtime. Over random rates,
+    /// bursts, and times (some going back): credit stays
+    /// within the burst, the clock never moves back, going back refills
+    /// nothing, and `take` succeeds exactly when a whole token is there.
+    #[test]
+    fn bucket_invariants() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0xb0c4e7);
+        let base = Instant::now();
+        for _ in 0..20_000 {
+            let r = Rate::new(
+                rng.random_range(1..=1_000_000),
+                rng.random_range(1..=1_000_000),
+            );
+            let t0 = base + Duration::from_nanos(rng.random_range(0..1 << 40));
+            let mut b = Bucket {
+                credit: rng.random_range(0..=r.cap()),
+                at: t0.as_nanos(),
+            };
+            let before = b.credit;
+            let t1 = base + Duration::from_nanos(rng.random_range(0..1 << 40));
+            b.refill(t1, r);
+            assert_eq!(b.at, t0.max(t1).as_nanos());
+            assert!(before <= b.credit && b.credit <= r.cap());
+            if t1 <= t0 {
+                assert_eq!(b.credit, before, "going back refills nothing");
+            }
+            let after = b.credit;
+            assert_eq!(b.take(), after >= TOKEN);
+            assert!(b.credit <= r.cap());
+        }
+    }
+
+    #[test]
+    fn refills_are_exact() {
+        let t0 = Instant::now();
+        let r = Rate::new(3, 1);
+        let mut b = Bucket::full(r, t0);
+        assert!(b.check(t0, r) && !b.check(t0, r));
+        // 1/3 s refills exactly 999_999_999 nano-tokens at 3/s: one short.
+        let third = Duration::from_nanos(333_333_333);
+        assert!(!b.check(t0 + third, r));
+        assert!(b.check(t0 + third + Duration::from_nanos(1), r));
+        // Huge gaps and rates saturate instead of overflowing.
+        let big = Rate::new(u64::MAX, u64::MAX);
+        let mut b = Bucket::full(big, t0);
+        assert!(b.check(t0 + Duration::from_secs(1 << 20), big));
     }
 }

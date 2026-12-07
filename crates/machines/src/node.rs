@@ -1,9 +1,19 @@
-//! Pure node-level decision functions shared by `clawbula-core` and `crates/spec`.
+//! Pure node-level decision functions shared with `clawbula-core`.
+//!
+//! Verus verifies each function inside `verus!` against its contract, including
+//! message-1 replay rejection ([`replay`]), `Level::Direct` gating for punch
+//! requests ([`then`]) and direct handshake targets ([`round_direct`]), and
+//! never transmitting on unconfirmed responder sessions ([`session`]).
 
-use crate::isolation::{Level, shares_candidates};
-use crate::path::{self, Clock};
+use core::net::SocketAddr;
+
+use vstd::prelude::*;
+
+use crate::isolation::Level;
+use crate::path::{self, Candidates, Clock, Token};
 use crate::tunnel::Scope;
-use crate::types::Types;
+
+verus! {
 
 /// Evaluates replay protection for handshake message 1 against the newest
 /// timestamp accepted from the peer's static key:
@@ -12,17 +22,26 @@ use crate::types::Types;
 /// - `Some(true)`: duplicate of the newest accepted timestamp; may resend
 ///   message 2 if that session is still waiting ([`message1`](crate::tunnel::message1)).
 /// - `None`: older timestamp (replay); drop.
-pub fn replay<T: Ord>(newest: Option<T>, stamp: T) -> Option<bool> {
+pub fn replay(newest: Option<u64>, stamp: u64) -> (r: Option<bool>)
+    ensures
+        r == Some(false) <==> (newest is None || stamp > newest.unwrap()),
+        r == Some(true) <==> (newest is Some && stamp == newest.unwrap()),
+        r is None <==> (newest is Some && stamp < newest.unwrap()),
+{
     match newest {
-        Some(n) if stamp == n => Some(true),
-        Some(n) if stamp < n => None,
-        _ => Some(false),
+        Some(n) => if stamp == n {
+            Some(true)
+        } else if stamp < n {
+            None
+        } else {
+            Some(false)
+        },
+        None => Some(false),
     }
 }
 
 /// Session packet classification for peer liveness timers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum Packet {
     /// Application IP packet; expects an answer (at minimum a keepalive).
     Data,
@@ -35,8 +54,11 @@ pub enum Packet {
 impl Packet {
     /// Returns whether sending this packet arms the dead-peer timer until
     /// acknowledged ([`answers`]).
-    pub fn wants_answer(self) -> bool {
-        self != Packet::TestReply
+    pub fn wants_answer(self) -> (r: bool)
+        ensures
+            r == !(self is TestReply),
+    {
+        !matches!(self, Packet::TestReply)
     }
 }
 
@@ -49,9 +71,13 @@ pub enum Kind {
     Punch,
     /// Node-internal control packets (relay control, forwards, cert lookups).
     /// `data` is true if the packet expects a response.
-    Other {
-        data: bool,
-    },
+    Other { data: bool },
+}
+
+/// Path probes, probe replies, and punch requests: packets that travel over
+/// alternate paths.
+pub open spec fn exploring(k: Kind) -> bool {
+    k is Probe || k is ProbeReply || k is Punch
 }
 
 impl Kind {
@@ -60,7 +86,15 @@ impl Kind {
     /// Keepalives are excluded because they are themselves answers. Path probes,
     /// probe replies, and punch requests are excluded so probing an unreachable
     /// candidate never triggers dead-peer detection.
-    pub fn is_data(self) -> bool {
+    pub fn is_data(self) -> (r: bool)
+        ensures
+            r == match self {
+                Kind::Session(p) => !(p is TestReply),
+                Kind::Other { data } => data,
+                _ => false,
+            },
+            exploring(self) ==> !r,
+    {
         match self {
             Kind::Session(p) => p.wants_answer(),
             Kind::Other { data } => data,
@@ -74,8 +108,336 @@ impl Kind {
     ///
     /// Probes, probe replies, and punch requests intentionally travel over
     /// alternate paths, so they must not move the remote or mask earlier data.
-    pub fn roams(self) -> bool {
+    pub fn roams(self) -> (r: bool)
+        ensures
+            r == !exploring(self),
+    {
         !matches!(self, Kind::Probe | Kind::ProbeReply | Kind::Punch)
+    }
+}
+
+/// Metadata for an in-flight probe matched by a probe reply (`PeerPath::sent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Probed<A> {
+    pub to: A,
+    /// True if this reply resolves an active remote challenge (either the
+    /// challenge's own probe or another probe sent to the challenged remote
+    /// after the challenge started).
+    pub challenge: bool,
+}
+
+/// Returns whether a received packet proves our outgoing data is reaching the
+/// peer (disarming the dead-peer timer).
+///
+/// Every session packet carries the highest roaming counter the peer has
+/// received on that session (`acked`). Because roaming packets travel over the
+/// current remote, an acknowledgement proves forward reachability regardless of
+/// the return path.
+///
+/// Two cases count as an answer without a normal roam-counter acknowledgement:
+/// - The first packet on a new session implicitly acknowledges our handshake
+///   message ([`receive`]); otherwise switching to a new session while data is
+///   unanswered would leave the dead-peer timer armed and trigger a redundant
+///   handshake.
+/// - A direct probe reply resolving an active remote challenge proves the
+///   remote is reachable again; otherwise data lost before recovery would stay
+///   unanswered and trigger repeated challenges.
+pub fn answers<A>(from: Option<A>, acked: bool, probed: Option<Probed<A>>) -> (r: bool)
+    ensures
+        r == (acked || (from is Some && probed is Some && probed.unwrap().challenge)),
+{
+    if acked {
+        return true;
+    }
+    match (from, probed) {
+        (Some(_), Some(p)) => p.challenge,
+        _ => false,
+    }
+}
+
+/// Returns whether to answer a certificate request.
+///
+/// Public nodes answer any request; non-public nodes only answer requests
+/// forwarded by one of their lighthouses. Certificates are not secret, so peer
+/// isolation does not apply.
+pub fn answers_cert_request(public: bool, through_lighthouse: bool) -> (r: bool)
+    ensures
+        r == (public || through_lighthouse),
+{
+    public || through_lighthouse
+}
+
+/// Disposition for an outbound application packet ([`app`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum App<S, A> {
+    Send(S),
+    Wait(A),
+    Want,
+}
+
+/// Decides whether an application packet sends on `sending`, queues on an
+/// existing `attempt`, or starts a new handshake attempt (`App::Want`).
+pub fn app<S, A>(sending: Option<S>, attempt: Option<A>) -> (r: App<S, A>)
+    ensures
+        r == match (sending, attempt) {
+            (Some(s), _) => App::Send(s),
+            (None, Some(a)) => App::Wait(a),
+            (None, None) => App::<S, A>::Want,
+        },
+{
+    match (sending, attempt) {
+        (Some(s), _) => App::Send(s),
+        (None, Some(a)) => App::Wait(a),
+        (None, None) => App::Want,
+    }
+}
+
+/// Parsed session packet body relevant to [`then`]: `T` is a probe token,
+/// `C` punch candidates.
+#[derive(Debug)]
+pub enum Body<T, C> {
+    Session(Packet),
+    Probe(T),
+    ProbeReply(T),
+    Punch(C),
+}
+
+/// A path event [`then`] forwards (see [`path::Event`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Forward<A, T, C> {
+    Probe { from: Option<A>, token: T },
+    Reply { from: Option<A>, token: T },
+    Punch { cands: C },
+}
+
+/// Follow-up actions produced by [`then`] (at most one of `answer` or `path`).
+#[derive(Debug)]
+pub struct Then<A, T, C> {
+    pub answer: Option<Packet>,
+    pub path: Option<Forward<A, T, C>>,
+}
+
+/// Determines the follow-up action for a received session packet after
+/// [`receive`]: replies to test requests, and forwards probes, probe replies,
+/// and (at `Level::Direct`) punch requests to the path machine.
+pub fn then<A, T, C>(
+    body: Body<T, C>,
+    from: Option<A>,
+    level: Level,
+    move_heard: bool,
+    lighthouse: bool,
+) -> (r: Then<A, T, C>)
+    ensures
+        r.answer is Some ==> r.path is None,
+        match body {
+            Body::Session(p) => r.path is None && r.answer == if p is TestRequest {
+                Some(test_reply_spec(move_heard, lighthouse))
+            } else {
+                None
+            },
+            Body::Probe(token) => r.answer is None && r.path == Some(
+                Forward::<A, T, C>::Probe { from, token },
+            ),
+            Body::ProbeReply(token) => r.answer is None && r.path == Some(
+                Forward::<A, T, C>::Reply { from, token },
+            ),
+            // Punch requests carry addresses: only at `Level::Direct`.
+            Body::Punch(cands) => r.answer is None && r.path == if level is Direct {
+                Some(Forward::<A, T, C>::Punch { cands })
+            } else {
+                None
+            },
+        },
+{
+    match body {
+        Body::Session(p) => Then {
+            answer: match p {
+                Packet::TestRequest => Some(test_reply(move_heard, lighthouse)),
+                _ => None,
+            },
+            path: None,
+        },
+        Body::Probe(token) => Then { answer: None, path: Some(Forward::Probe { from, token }) },
+        Body::ProbeReply(token) => Then { answer: None, path: Some(Forward::Reply { from, token }) },
+        Body::Punch(cands) => Then {
+            answer: None,
+            path: if crate::isolation::shares_candidates(level) {
+                Some(Forward::Punch { cands })
+            } else {
+                None
+            },
+        },
+    }
+}
+
+/// Outbound destination class for peer liveness timer accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dest {
+    Remote,
+    Relay,
+    /// Alternate address (candidate probe or punch request).
+    Elsewhere,
+}
+
+/// Returns how sending a packet updates peer liveness timers:
+/// - `None`: ignored (probes, probe replies, and punch requests are not tunnel
+///   traffic and must not suppress passive keepalives).
+/// - `Some(true)`: counts as data (arms dead-peer timer), only when sent to
+///   `Remote` or `Relay` (`Elsewhere` destinations may never reply).
+/// - `Some(false)`: counts as non-data send (clears pending passive keepalive).
+pub fn sent(kind: Kind, dest: Dest) -> (r: Option<bool>)
+    ensures
+        exploring(kind) <==> r is None,
+        r == Some(true) <==> !exploring(kind) && !(dest is Elsewhere) && match kind {
+            Kind::Session(p) => !(p is TestReply),
+            Kind::Other { data } => data,
+            _ => false,
+        },
+{
+    match kind {
+        Kind::Probe | Kind::ProbeReply | Kind::Punch => None,
+        _ => Some(
+            kind.is_data() && !matches!(dest, Dest::Elsewhere),
+        ),
+    }
+}
+
+/// Selects the session to send a path control packet on: prefers `primary`,
+/// otherwise falls back to `event` only if `peer_has` is true (we initiated it
+/// or already received a packet on it).
+///
+/// As WireGuard responder, we must never transmit on an unconfirmed session:
+/// a packet could overtake message 2 (e.g. via a relay) and be dropped by the
+/// initiator. Path control packets simply drop and retry once the initiator's
+/// first packet confirms the session ([`CONFIRM_GAP`](crate::tunnel::CONFIRM_GAP)).
+pub fn session<S>(primary: Option<S>, event: S, peer_has: bool) -> (r: Option<S>)
+    ensures
+        r == match primary {
+            Some(p) => Some(p),
+            None => if peer_has {
+                Some(event)
+            } else {
+                None
+            },
+        },
+        // ON_UNCONFIRMED: nothing on a session the peer may not hold yet.
+        primary is None && !peer_has ==> r is None,
+{
+    match primary {
+        Some(p) => Some(p),
+        None => if peer_has {
+            Some(event)
+        } else {
+            None
+        },
+    }
+}
+
+/// Selects the packet type for a keepalive.
+///
+/// Normally sends `TestReply` (expects no answer). While our last path move
+/// has not yet been echoed (`!move_heard`), sends `TestRequest` instead so an
+/// unanswered move arms the dead-peer timer even without application traffic.
+pub fn keepalive(move_heard: bool) -> (r: Packet)
+    ensures
+        r == if move_heard {
+            Packet::TestReply
+        } else {
+            Packet::TestRequest
+        },
+{
+    if move_heard {
+        Packet::TestReply
+    } else {
+        Packet::TestRequest
+    }
+}
+
+pub open spec fn test_reply_spec(move_heard: bool, lighthouse: bool) -> Packet {
+    if lighthouse || move_heard {
+        Packet::TestReply
+    } else {
+        Packet::TestRequest
+    }
+}
+
+/// Selects the response to a `TestRequest`.
+///
+/// Lighthouses always send `TestReply` (which reports the observed address).
+/// Regular peers use [`keepalive`] so an unechoed move still requests an answer.
+pub fn test_reply(move_heard: bool, lighthouse: bool) -> (r: Packet)
+    ensures
+        r == test_reply_spec(move_heard, lighthouse),
+{
+    if lighthouse {
+        Packet::TestReply
+    } else {
+        keepalive(move_heard)
+    }
+}
+
+/// Returns the isolation level for a handshake round: the peer's level if
+/// known from its certificate, otherwise `lowest` (the most restrictive
+/// configured level) so certificate requests do not leak local addresses.
+pub fn round_level(peer: Option<Level>, lowest: Level) -> (r: Level)
+    ensures
+        r == match peer {
+            Some(l) => l,
+            None => lowest,
+        },
+{
+    match peer {
+        Some(l) => l,
+        None => lowest,
+    }
+}
+
+/// Direct send targets for a handshake message 1 ([`round_direct`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direct<A> {
+    Nowhere,
+    To(A),
+    /// All known peer addresses, plus remembered path remotes when `remembered` is true.
+    Known { remembered: bool },
+}
+
+/// Determines direct destinations for a handshake message 1 before relay sends.
+///
+/// Below `Level::Direct`, no direct packets are sent. For a rekey's initial
+/// tries (`Scope::Remote`), sends only to the active sending session's direct
+/// `remote` if present. Otherwise sends to all known addresses (plus
+/// remembered path remotes if a sending session exists).
+pub fn round_direct<A>(level: Level, scope: Scope, sending: bool, remote: Option<A>) -> (r: Direct<
+    A,
+>)
+    ensures
+        // Isolation: nothing direct below `Level::Direct`.
+        !(level is Direct) ==> r == Direct::<A>::Nowhere,
+        level is Direct ==> r == if scope is Remote && sending && remote is Some {
+            Direct::To(remote.unwrap())
+        } else {
+            Direct::<A>::Known { remembered: sending }
+        },
+{
+    match level {
+        Level::Direct => {},
+        _ => return Direct::Nowhere,
+    }
+    match (scope, remote) {
+        (Scope::Remote, Some(a)) if sending => Direct::To(a),
+        _ => Direct::Known { remembered: sending },
+    }
+}
+
+} // verus!
+
+impl Forward<SocketAddr, Token, Candidates> {
+    pub fn event(self) -> path::Event {
+        match self {
+            Forward::Probe { from, token } => path::Event::Probe { from, token },
+            Forward::Reply { from, token } => path::Event::Reply { from, token },
+            Forward::Punch { cands } => path::Event::PunchRequest { cands },
+        }
     }
 }
 
@@ -148,127 +510,6 @@ pub fn receive<R: Receive>(
     }
 }
 
-/// Metadata for an in-flight probe matched by a probe reply (`PeerPath::sent`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Probed<A> {
-    pub to: A,
-    /// True if this reply resolves an active remote challenge (either the
-    /// challenge's own probe or another probe sent to the challenged remote
-    /// after the challenge started).
-    pub challenge: bool,
-}
-
-/// Returns whether a received packet proves our outgoing data is reaching the
-/// peer (disarming the dead-peer timer).
-///
-/// Every session packet carries the highest roaming counter the peer has
-/// received on that session (`acked`). Because roaming packets travel over the
-/// current remote, an acknowledgement proves forward reachability regardless of
-/// the return path.
-///
-/// Two cases count as an answer without a normal roam-counter acknowledgement:
-/// - The first packet on a new session implicitly acknowledges our handshake
-///   message ([`receive`]); otherwise switching to a new session while data is
-///   unanswered would leave the dead-peer timer armed and trigger a redundant
-///   handshake.
-/// - A direct probe reply resolving an active remote challenge proves the
-///   remote is reachable again; otherwise data lost before recovery would stay
-///   unanswered and trigger repeated challenges.
-pub fn answers<A>(from: Option<A>, acked: bool, probed: Option<Probed<A>>) -> bool {
-    acked || from.is_some() && probed.is_some_and(|p| p.challenge)
-}
-
-/// Returns whether to answer a certificate request.
-///
-/// Public nodes answer any request; non-public nodes only answer requests
-/// forwarded by one of their lighthouses. Certificates are not secret, so peer
-/// isolation does not apply.
-pub fn answers_cert_request(public: bool, through_lighthouse: bool) -> bool {
-    public || through_lighthouse
-}
-
-/// Disposition for an outbound application packet ([`app`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum App<S, A> {
-    Send(S),
-    Wait(A),
-    Want,
-}
-
-/// Decides whether an application packet sends on `sending`, queues on an
-/// existing `attempt`, or starts a new handshake attempt (`App::Want`).
-pub fn app<S, A>(sending: Option<S>, attempt: Option<A>) -> App<S, A> {
-    match (sending, attempt) {
-        (Some(s), _) => App::Send(s),
-        (None, Some(a)) => App::Wait(a),
-        (None, None) => App::Want,
-    }
-}
-
-/// Parsed session packet body relevant to [`then`].
-#[derive(Debug)]
-pub enum Body<T: Types> {
-    Session(Packet),
-    Probe(T::Token),
-    ProbeReply(T::Token),
-    Punch(T::Cands),
-}
-
-/// Follow-up actions produced by [`then`] (at most one of `answer` or `path`).
-// Two Option fields instead of a 3-variant enum so Kani tracks each field cleanly.
-#[derive(Debug)]
-pub struct Then<T: Types> {
-    pub answer: Option<Packet>,
-    pub path: Option<path::Event<T>>,
-}
-
-/// Determines the follow-up action for a received session packet after
-/// [`receive`]: replies to test requests, and forwards probes, probe replies,
-/// and (at `Level::Direct`) punch requests to the path machine.
-pub fn then<T: Types>(
-    body: Body<T>,
-    from: Option<T::Addr>,
-    level: Level,
-    move_heard: bool,
-    lighthouse: bool,
-) -> Then<T> {
-    let (answer, path) = match body {
-        Body::Session(p) => (
-            (p == Packet::TestRequest).then(|| test_reply(move_heard, lighthouse)),
-            None,
-        ),
-        Body::Probe(token) => (None, Some(path::Event::Probe { from, token })),
-        Body::ProbeReply(token) => (None, Some(path::Event::Reply { from, token })),
-        Body::Punch(cands) => (
-            None,
-            shares_candidates(level).then_some(path::Event::PunchRequest { cands }),
-        ),
-    };
-    Then { answer, path }
-}
-
-/// Outbound destination class for peer liveness timer accounting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Dest {
-    Remote,
-    Relay,
-    /// Alternate address (candidate probe or punch request).
-    Elsewhere,
-}
-
-/// Returns how sending a packet updates peer liveness timers:
-/// - `None`: ignored (probes, probe replies, and punch requests are not tunnel
-///   traffic and must not suppress passive keepalives).
-/// - `Some(true)`: counts as data (arms dead-peer timer), only when sent to
-///   `Remote` or `Relay` (`Elsewhere` destinations may never reply).
-/// - `Some(false)`: counts as non-data send (clears pending passive keepalive).
-pub fn sent(kind: Kind, dest: Dest) -> Option<bool> {
-    match kind {
-        Kind::Probe | Kind::ProbeReply | Kind::Punch => None,
-        _ => Some(kind.is_data() && dest != Dest::Elsewhere),
-    }
-}
-
 /// Resolved outbound route for a session packet ([`route`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route<A, R> {
@@ -298,79 +539,6 @@ pub fn punch<A, R>(remote: Option<A>, relay: Option<R>) -> [Route<A, R>; 2] {
         remote.map_or(Route::Nowhere, Route::To),
         relay.map_or(Route::Nowhere, Route::Relay),
     ]
-}
-
-/// Selects the session to send a path control packet on: prefers `primary`,
-/// otherwise falls back to `event` only if `peer_has` is true (we initiated it
-/// or already received a packet on it).
-///
-/// As WireGuard responder, we must never transmit on an unconfirmed session:
-/// a packet could overtake message 2 (e.g. via a relay) and be dropped by the
-/// initiator. Path control packets simply drop and retry once the initiator's
-/// first packet confirms the session ([`CONFIRM_GAP`](crate::tunnel::CONFIRM_GAP)).
-pub fn session<S>(primary: Option<S>, event: S, peer_has: bool) -> Option<S> {
-    primary.or(peer_has.then_some(event))
-}
-
-/// Selects the packet type for a keepalive.
-///
-/// Normally sends `TestReply` (expects no answer). While our last path move
-/// has not yet been echoed (`!move_heard`), sends `TestRequest` instead so an
-/// unanswered move arms the dead-peer timer even without application traffic.
-pub fn keepalive(move_heard: bool) -> Packet {
-    if move_heard {
-        Packet::TestReply
-    } else {
-        Packet::TestRequest
-    }
-}
-
-/// Selects the response to a `TestRequest`.
-///
-/// Lighthouses always send `TestReply` (which reports the observed address).
-/// Regular peers use [`keepalive`] so an unechoed move still requests an answer.
-pub fn test_reply(move_heard: bool, lighthouse: bool) -> Packet {
-    if lighthouse {
-        Packet::TestReply
-    } else {
-        keepalive(move_heard)
-    }
-}
-
-/// Returns the isolation level for a handshake round: the peer's level if
-/// known from its certificate, otherwise `lowest` (the most restrictive
-/// configured level) so certificate requests do not leak local addresses.
-pub fn round_level(peer: Option<Level>, lowest: Level) -> Level {
-    peer.unwrap_or(lowest)
-}
-
-/// Direct send targets for a handshake message 1 ([`round_direct`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direct<A> {
-    Nowhere,
-    To(A),
-    /// All known peer addresses, plus remembered path remotes when `remembered` is true.
-    Known {
-        remembered: bool,
-    },
-}
-
-/// Determines direct destinations for a handshake message 1 before relay sends.
-///
-/// Below `Level::Direct`, no direct packets are sent. For a rekey's initial
-/// tries (`Scope::Remote`), sends only to the active sending session's direct
-/// `remote` if present. Otherwise sends to all known addresses (plus
-/// remembered path remotes if a sending session exists).
-pub fn round_direct<A>(level: Level, scope: Scope, sending: bool, remote: Option<A>) -> Direct<A> {
-    if level != Level::Direct {
-        return Direct::Nowhere;
-    }
-    match (scope, remote.filter(|_| sending)) {
-        (Scope::Remote, Some(a)) => Direct::To(a),
-        _ => Direct::Known {
-            remembered: sending,
-        },
-    }
 }
 
 #[cfg(test)]

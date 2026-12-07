@@ -28,19 +28,18 @@ Out of scope (same as WireGuard): an on-path injector racing copies of a peer's 
 - **Bounded work:** unauthenticated input cannot trigger unbounded state allocation or amplification.
 - **Per-peer isolation:** each node chooses locally whether a peer gets direct tunnels, relay-only tunnels, or no tunnel at all.
 - **Fast data path:** per-packet encryption/decryption happens in place with no global locks and no per-packet heap allocation.
-- **Verifiable state machines:** protocol decision logic lives in deterministic, sans-io state machines checked directly by model checkers and formal proofs.
+- **Verifiable state machines:** protocol decision logic lives in deterministic, sans-io state machines proved directly on the shipped code (Verus).
 - **No negotiation:** a single fixed cipher suite (X25519, Ed25519 certs, AES-256-GCM, SHA-256) and protocol constants, with no legacy protocol compatibility.
 
 ## Crate layout
 
-- `crates/machines` (`no_std`): deterministic sans-io per-peer state machines (`path`, `tunnel`, `peer`, `isolation`) and shared node decision functions (`node`).
+- `crates/machines` (`no_std`): deterministic sans-io per-peer state machines (`path`, `tunnel`, `peer`, `isolation`), shared node decision functions (`node`), and the relay, prefix, rate-limit, and replay rules, verified with Verus (`theorems.rs` lists the top-level theorems).
 - `crates/core`: sans-io protocol engine (`wire`, `crypto`, `handshake`, `codec`, `obfs`, `node`, `lighthouse`, `firewall`, `packet`, `dns`, `config`, `cert`, `pki`, `check`).
 - `crates/net`: OS driver (Linux TUN, UDP sockets, policy routing via netlink, worker threads, live reload plumbing).
 - `crates/daemon`: the `clawbula` CLI and daemon binary (signal/SIGHUP handling, Unix control socket).
 - `crates/cert`: the `clawbula-cert` PKI utility.
 - `crates/jni` and `android/`: native library (`libclawbula.so`) and Jetpack Compose `VpnService` app.
-- `crates/model`: timed Stateright models running the real `crates/machines` code.
-- `crates/spec`: abstract specification of rendezvous, paths, and recovery, checked with Stateright, Kani, and ProVerif (`crates/spec/proverif`).
+- `proverif/`: ProVerif models of the handshake.
 - `crates/xtask`: build, test, verification, Android, and packaging CLI (`cargo xtask`).
 
 ## Wire format
@@ -114,7 +113,9 @@ A peer's state machines run under a per-peer mutex and publish an immutable path
 ## Verification and testing
 
 - **Unit and simulation tests (`cargo xtask ci`, `cargo xtask explore`):** deterministic simulator runs thousands of seeded network scenarios (roaming, symmetric NATs, packet loss, rekeys) against shared protocol properties (`crates/core/src/check`), including outage-recovery bounds (`explore_tests/outage.rs`).
-- **Stateright models (`cargo xtask model`, `cargo xtask spec`):** exhaustively explore the real `crates/machines` path, session, and peer code (both timed in `crates/model` and untimed/abstracted in `crates/spec`). `crates/model` includes mutation tests ensuring every broken single rule fails at least one scenario, and `crates/spec` verifies its expected mutant set (the remaining timing-dependent mutants are caught by `crates/model`).
-- **Kani proofs (`cargo xtask kani`):** verify that concrete node collections and clocks refine the abstract spec types, prove per-member safety invariants and machine-level recovery lemmas (`crates/spec/src/proofs`), and verify packet decoders cannot panic.
-- **ProVerif (`cargo xtask proverif`):** verifies handshake secrecy, authentication, forward secrecy, and outsider/malicious-member information bounds (`crates/spec/proverif`). Every query's verdict is checked against its expected result.
+- **Verus proofs (`cargo xtask verus`):** prove the contracts in `crates/machines` directly on the shipped code at `--rlimit 1`, using the Verus release matching the pinned `vstd`. A trust audit first scans every source file in `crates/machines/src` (ignoring comments and literals) and rejects untrusted constructs (`assume`, `admit`, `axiom`, `external*`, `uninterp`, `exec_allows_no_decreases_clause`, `spinoff_prover`, raised `rlimit`, unlisted `verifier` attributes, `include!`, external `path` attributes, `cfg!`, and any `#[cfg]`/`#[cfg_attr]` outside its fixed allowlist): no `verus!` block trusts anything beyond `vstd`.
+  - **Covered:** peer isolation; `node` decision functions; relay, CIDR prefix, token-bucket, and sequential replay-window rules; the tunnel machine (`Tunnel::handle`: slot safety, exact `Down` reporting, crossing handshakes, outage progress steps, unbounded calmness); the path kernel (`Core::step`: allowed probes/replies/punches, known remotes, replies proving only their source, no unechoed follow, calm ticks, and challenge-expiry failover) behind an untrusted `Advice` trait; and the peer hand-offs (`Peer::step`: `NoPath` per `Rehandshake`, handshake forwarding, first round only once sendable, and combined unbounded calmness). `crates/machines/src/theorems.rs` collects the top-level theorems, including two-party properties (crossing handshakes and a clean handshake round).
+  - **Outside `verus!`:** caller preconditions, `SocketAddr`/`Addr`/token/action conversions, path heuristics, and the `crates/core` glue are plain Rust covered by tests and simulation ([KNOWN-ISSUES.md](KNOWN-ISSUES.md#formal-verification-boundaries)).
+- **Panic-free decoders:** `wire` and `codec` deny Clippy's `indexing_slicing`, `arithmetic_side_effects`, `unwrap_used`, and `expect_used` (panicking methods such as `copy_from_slice` or `split_at` are not linted), and seeded tests exercise every short input, truncation, and mutation of valid encodings. The `wire` header writers return `false` without writing if the buffer is too short, and the sender drops such packets.
+- **ProVerif (`cargo xtask proverif`):** verifies handshake secrecy, authentication, forward secrecy, and outsider/malicious-member information bounds (`proverif/`). Every query's verdict is checked against its expected result.
 - **End-to-end tests (`cargo xtask e2e`):** run real `clawbula` daemons in unprivileged Linux network namespaces, covering NAT punching, relaying, DNS, firewall, reload, PSK rotation, rekeying, full tunnels, and packet-capture checks verifying no fixed wire bytes.

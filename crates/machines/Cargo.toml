@@ -4,27 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "One peer's decisions as sans-io state machines (its path and its sessions) and isolation, shared by the node, the models and the specification"
+description = "One peer's decisions as sans-io state machines (its path and its sessions) and isolation, shared by the node and verified with Verus"
 
 [features]
 # The system clock (`Instant::now`); without it the crate is `no_std`.
 std = ["dep:libc"]
 serde = ["dep:serde"]
-# Under Kani, lists as fixed arrays (`path::List`): what the machines'
-# proofs and the specification's refinement need, and other crates' proofs
-# must not get.
-proofs = []
-# A machine's state, writable (`parts_mut`): for proofs and checkers that
-# build states; never the node.
-parts = []
 
 [dependencies]
 ipnet = { version = "2.12.2", default-features = false }
 serde = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
+# `verus!` and its specs; ordinary builds erase the ghost code (`cargo xtask
+# verus` verifies the crate against the Verus release's own prebuilt vstd).
+vstd = { version = "=0.0.0-2026-11-29-0413", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
 libc = { workspace = true }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+# Set by Verus when it verifies the crate.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

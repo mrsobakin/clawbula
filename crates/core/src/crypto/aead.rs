@@ -151,7 +151,13 @@ mod tests {
     fn packet_roundtrip() {
         let k = AeadKey::new(&[7u8; 32]);
         let mut buf = vec![0u8; 16 + 100 + 16 + 5];
-        wire::write_header(&mut buf, 9, 3, 0, wire::Clock::default());
+        assert!(wire::write_header(
+            &mut buf,
+            9,
+            3,
+            0,
+            wire::Clock::default()
+        ));
         for (i, b) in buf[16..116].iter_mut().enumerate() {
             *b = i as u8;
         }

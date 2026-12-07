@@ -1,19 +1,14 @@
 //! Unit tests for individual [`PeerPath`] rules.
 
-use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::net::SocketAddr;
 use std::cell::Cell;
 
+use ipnet::IpNet;
+
 use super::*;
 use crate::Instant;
-use crate::types::{Now, Test};
-
-type PeerPath = super::PeerPath<Test>;
-type Event = super::Event<Test>;
-type Action = super::Action<Test>;
-type Note = super::Note<Test>;
 
 fn sa(s: &str) -> SocketAddr {
     s.parse().unwrap()
@@ -43,66 +38,52 @@ struct World {
     hub: bool,
     leads: bool,
     relay: bool,
-    classes: BTreeMap<SocketAddr, Class>,
+    /// Local networks: addresses in them are on-link.
+    local: Vec<IpNet>,
     candidates: Vec<SocketAddr>,
     dead_since: Cell<Option<Instant>>,
     last_peer_data: Cell<Option<Instant>>,
     last_rx: Cell<Option<Instant>>,
     last_tx: Cell<Option<Instant>>,
+    /// Nothing is allowed direct (below `Level::Direct`).
+    isolated: bool,
 }
 
-impl View<Test> for World {
-    fn hub(&self) -> bool {
-        self.hub
+impl World {
+    fn snap(&self) -> Snapshot<'_> {
+        Snapshot {
+            hub: self.hub,
+            leads: self.leads && !self.hub,
+            relay: self.relay,
+            candidates: Addrs::of(self.candidates.iter().copied()),
+            dead_since: self.dead_since.get(),
+            last_peer_data: self.last_peer_data.get(),
+            last_tx: self.last_tx.get(),
+            last_rx: self.last_rx.get(),
+            local: &self.local,
+            allow: if self.isolated {
+                Allow::Nothing
+            } else {
+                Allow::Any
+            },
+        }
     }
-    fn leads(&self) -> bool {
-        self.leads && !self.hub
-    }
-    fn class(&self, a: SocketAddr) -> Class {
-        self.classes.get(&a).copied().unwrap_or(Class::Public)
-    }
-    fn v6(&self, a: SocketAddr) -> bool {
-        is_v6(a)
-    }
-    fn usable(&self, a: SocketAddr) -> bool {
-        usable_candidate(a.ip())
-    }
-    fn candidates(&self) -> Addrs {
-        Addrs::of(self.candidates.iter().copied())
-    }
-    fn allowed(&self, _: SocketAddr) -> bool {
-        true
-    }
-    fn relay(&self) -> bool {
-        self.relay
-    }
-    fn dead_since(&self) -> Option<Instant> {
-        self.dead_since.get()
-    }
-    fn last_peer_data(&self) -> Option<Instant> {
-        self.last_peer_data.get()
-    }
-    fn last_tx(&self) -> Option<Instant> {
-        self.last_tx.get()
-    }
-    fn last_rx(&self) -> Option<Instant> {
-        self.last_rx.get()
+
+    fn on_link(&mut self, a: &str) {
+        self.local.push(IpNet::from(sa(a).ip()));
     }
 }
 
 #[derive(Default)]
 struct Rng(u8);
 
-impl Random<Test> for Rng {
-    fn token(&mut self, _to: SocketAddr, _challenge: bool) -> (Token, Token) {
+impl Random for Rng {
+    fn token(&mut self) -> Token {
         self.0 = self.0.wrapping_add(1);
-        ([self.0; PROBE_TOKEN_LEN], [self.0; PROBE_TOKEN_LEN])
+        [self.0; PROBE_TOKEN_LEN]
     }
     fn between(&mut self, lo: Duration, hi: Duration) -> Duration {
         (lo + hi) / 2
-    }
-    fn jitter(&mut self, d: Duration, _: f64) -> Duration {
-        d
     }
 }
 
@@ -120,17 +101,18 @@ impl T {
     fn new() -> T {
         let t0 = Instant::now();
         let mut t = T {
-            m: PeerPath::new(&mut Now(t0)),
+            m: PeerPath::new(t0),
             w: World {
                 hub: false,
                 leads: true,
                 relay: false,
-                classes: BTreeMap::new(),
+                local: Vec::new(),
                 candidates: Vec::new(),
                 dead_since: Cell::new(None),
                 last_peer_data: Cell::new(None),
                 last_rx: Cell::new(None),
                 last_tx: Cell::new(None),
+                isolated: false,
             },
             rng: Rng::default(),
             t0,
@@ -138,16 +120,15 @@ impl T {
             out: Vec::new(),
         };
         let mut out = Vec::new();
-        t.m.start(&mut Now(t0), Some(sa(R)), &t.w, &mut out);
+        t.m.start(t0, Some(sa(R)), &t.w.snap(), &mut out);
         t.ev(Event::Probe {
             from: Some(sa(R)),
             token: [0xee; PROBE_TOKEN_LEN],
         });
-        let p = t.m.discovery.paths.entry(sa(R));
+        let p = t.m.core.paths_mut().entry(sa(R));
         p.proven_at = Some(t0);
-        t.m.discovery.want_round = false;
-        t.m.discovery.round_at = None;
-        t.m.discovery.probes = Default::default();
+        t.m.core.set_rounds(false, None);
+        *t.m.core.probes_mut() = Default::default();
         t.out.clear();
         t
     }
@@ -159,7 +140,7 @@ impl T {
     fn ev(&mut self, e: Event) -> Vec<Action> {
         let mut out = Vec::new();
         self.m
-            .handle(&mut Now(self.now), e, &self.w, &mut self.rng, &mut out);
+            .handle(self.now, e, &self.w.snap(), &mut self.rng, &mut out);
         self.m.check_invariants().unwrap();
         self.out.extend(out.iter().cloned());
         out
@@ -269,13 +250,13 @@ fn the_follower_follows_the_leader_to_the_relay() {
 #[test]
 fn an_up_move_is_a_move() {
     let mut t = T::new();
-    t.w.classes.insert(sa(X), Class::OnLink);
+    t.w.on_link(X);
     t.w.candidates = vec![sa(X)];
     t.at(1000);
-    t.m.probe(&mut Now(t.now), sa(X), &t.w, &mut t.rng, &mut Vec::new());
+    t.m.probe(t.now, sa(X), &t.w.snap(), &mut t.rng, &mut Vec::new());
     t.out.push(Action::Probe {
         to: sa(X),
-        token: t.m.discovery.probes.iter().last().unwrap().token,
+        token: token_bytes(t.m.core.probes().iter().last().unwrap().1.token),
     });
     t.at(1050);
     t.answer(X);
@@ -313,18 +294,12 @@ fn an_up_move_is_a_move() {
 #[test]
 fn following_the_peer_down_asks_for_a_round() {
     let mut t = T::new();
-    t.w.classes.insert(sa(X), Class::OnLink);
+    t.w.on_link(X);
     t.w.candidates = vec![sa(X)];
-    let p = t.m.discovery.paths.entry(sa(X));
+    let p = t.m.core.paths_mut().entry(sa(X));
     p.proven_at = Some(t.t0);
     let mut out = Vec::new();
-    t.m.set_remote(
-        &mut Now(t.now),
-        Remote::Direct(sa(X)),
-        Why::Up,
-        &t.w,
-        &mut out,
-    );
+    t.m.set_remote(t.now, Remote::Direct(sa(X)), Why::Up, &mut out);
     t.at(1000);
     t.rx(R);
     assert_eq!(t.remote(), Remote::Direct(sa(R)));
@@ -340,18 +315,18 @@ fn following_the_peer_down_asks_for_a_round() {
 fn no_up_move_past_the_rate_bound() {
     let mut t = T::new();
     for _ in 0..MAX_MOVES {
-        t.m.limits.moves.push(t.t0);
+        t.m.heur.limits.moves.push(t.t0);
     }
-    t.w.classes.insert(sa(X), Class::OnLink);
-    let p = t.m.discovery.paths.entry(sa(X));
+    t.w.on_link(X);
+    let p = t.m.core.paths_mut().entry(sa(X));
     p.proven_at = Some(t.t0);
     t.at(1000);
     t.ev(Event::TrafficCheck);
-    t.m.climb(&mut Now(t.now), &t.w, &mut Vec::new());
+    t.m.climb(t.now, &t.w.snap(), &mut Vec::new());
     assert_eq!(t.remote(), Remote::Direct(sa(R)));
-    t.m.limits.moves = Default::default();
+    t.m.heur.limits.moves = Default::default();
     let mut out = Vec::new();
-    t.m.climb(&mut Now(t.now), &t.w, &mut out);
+    t.m.climb(t.now, &t.w.snap(), &mut out);
     assert_eq!(t.remote(), Remote::Direct(sa(X)));
 }
 
@@ -359,14 +334,14 @@ fn no_up_move_past_the_rate_bound() {
 fn following_never_waits() {
     let mut t = T::new();
     for _ in 0..MAX_MOVES {
-        t.m.limits.moves.push(t.t0);
+        t.m.heur.limits.moves.push(t.t0);
     }
     t.at(1000);
     t.rx_clock(X, c(4, 0));
     assert_eq!(t.remote(), Remote::Direct(sa(X)), "a new move");
     t.rx_clock(Y, c(4, 0));
     assert_eq!(t.remote(), Remote::Direct(sa(Y)), "its source moved");
-    assert_eq!(t.m.limits.moves.iter().count(), MAX_MOVES);
+    assert_eq!(t.m.heur.limits.moves.iter().count(), MAX_MOVES);
 }
 
 #[test]
@@ -403,7 +378,7 @@ fn a_follow_of_our_decision_is_followed() {
     t.suspect();
     t.run_to(6100);
     t.answer(X);
-    let deadline = t.m.life.challenge.clone().unwrap().deadline;
+    let deadline = t.m.core.challenge().unwrap().deadline;
     t.run_to(deadline.duration_since(t.t0).as_millis() as u64);
     assert_eq!(t.remote(), Remote::Direct(sa(X)));
     assert_eq!(t.m.clock(), c(1, 0), "a decision");
@@ -418,12 +393,12 @@ fn a_follow_of_our_decision_is_followed() {
 fn a_leader_with_no_remote_follows_any_packet() {
     let mut t = T::new();
     let mut out = Vec::new();
-    t.m.set_remote(&mut Now(t.now), Remote::None, Why::Death, &t.w, &mut out);
+    t.m.set_remote(t.now, Remote::None, Why::Death, &mut out);
     t.at(1000);
     let echo = t.m.clock().moves.wrapping_add(1);
     t.rx_clock(X, c(3, echo));
     assert_eq!(t.remote(), Remote::Direct(sa(X)));
-    assert_eq!(t.m.limits.moves.iter().count(), 0);
+    assert_eq!(t.m.heur.limits.moves.iter().count(), 0);
 }
 
 #[test]
@@ -434,7 +409,7 @@ fn a_death_decides_unless_no_path_is_left() {
     t.suspect();
     t.run_to(6100);
     t.answer(X);
-    let deadline = t.m.life.challenge.clone().unwrap().deadline;
+    let deadline = t.m.core.challenge().unwrap().deadline;
     t.run_to(deadline.duration_since(t.t0).as_millis() as u64);
     assert_eq!(t.remote(), Remote::Direct(sa(X)));
     assert!(t.moved(Why::Death));
@@ -457,11 +432,11 @@ fn a_death_resets_the_backoffs() {
     t.at(5000);
     t.suspect();
     t.run_to(6100);
-    let deadline = t.m.life.challenge.clone().unwrap().deadline;
+    let deadline = t.m.core.challenge().unwrap().deadline;
     t.run_to(deadline.duration_since(t.t0).as_millis() as u64);
     assert_eq!(t.remote(), Remote::Relay);
     assert!(t.moved(Why::Death));
-    let p = t.m.discovery.paths.get(&sa(X)).expect("X");
+    let p = t.m.core.paths().get(&sa(X)).expect("X");
     assert_eq!((p.failures, p.retry_at), (0, None));
 }
 
@@ -474,7 +449,7 @@ fn a_followers_death_moves_on() {
     t.suspect();
     t.run_to(6100);
     t.answer(X);
-    let deadline = t.m.life.challenge.clone().unwrap().deadline;
+    let deadline = t.m.core.challenge().unwrap().deadline;
     t.run_to(deadline.duration_since(t.t0).as_millis() as u64);
     assert_eq!(t.remote(), Remote::Direct(sa(X)));
     assert!(t.moved(Why::Death));
@@ -585,11 +560,11 @@ fn followers_do_not_climb() {
         let mut t = T::new();
         t.w.hub = hub;
         t.w.leads = false;
-        t.w.classes.insert(sa(X), Class::OnLink);
-        let p = t.m.discovery.paths.entry(sa(X));
+        t.w.on_link(X);
+        let p = t.m.core.paths_mut().entry(sa(X));
         p.proven_at = Some(t.t0);
         t.at(1000);
-        t.m.climb(&mut Now(t.now), &t.w, &mut t.out);
+        t.m.climb(t.now, &t.w.snap(), &mut t.out);
         assert_eq!(t.remote(), Remote::Direct(sa(R)), "hub {hub}");
         assert!(!t.decided());
     }
@@ -624,7 +599,7 @@ fn a_punch_request_probes_its_candidates() {
             .count();
         assert_eq!(n, 1, "{a}");
     }
-    assert!(t.m.candidates(&t.w).contains(sa(X)));
+    assert!(t.m.candidates(&t.w.snap()).contains(sa(X)));
     assert_eq!(t.remote(), Remote::Direct(sa(R)));
     for _ in 1..MAX_PUNCHES {
         t.ev(Event::PunchRequest { cands });
@@ -640,8 +615,8 @@ fn a_punch_request_probes_its_candidates() {
 fn leaving_no_path_resets_the_backoffs() {
     let mut t = T::new();
     let mut out = Vec::new();
-    t.m.set_remote(&mut Now(t.now), Remote::None, Why::Death, &t.w, &mut out);
-    let p = t.m.discovery.paths.entry(sa(Y));
+    t.m.set_remote(t.now, Remote::None, Why::Death, &mut out);
+    let p = t.m.core.paths_mut().entry(sa(Y));
     p.failures = 3;
     p.retry_at = Some(t.t0 + Duration::from_secs(60));
     t.at(1000);
@@ -652,7 +627,7 @@ fn leaving_no_path_resets_the_backoffs() {
         dead: false,
     });
     assert_eq!(t.remote(), Remote::Direct(sa(X)));
-    let p = t.m.discovery.paths.get(&sa(Y)).expect("Y");
+    let p = t.m.core.paths().get(&sa(Y)).expect("Y");
     assert_eq!((p.failures, p.retry_at), (0, None));
 }
 
@@ -662,8 +637,8 @@ fn a_handshake_after_the_peer_was_dead_resets_the_backoffs() {
         let mut t = T::new();
         t.w.relay = true;
         let mut out = Vec::new();
-        t.m.set_remote(&mut Now(t.now), Remote::Relay, Why::Death, &t.w, &mut out);
-        let p = t.m.discovery.paths.entry(sa(Y));
+        t.m.set_remote(t.now, Remote::Relay, Why::Death, &mut out);
+        let p = t.m.core.paths_mut().entry(sa(Y));
         p.failures = 3;
         p.retry_at = Some(t.t0 + Duration::from_secs(60));
         t.at(1000);
@@ -674,9 +649,9 @@ fn a_handshake_after_the_peer_was_dead_resets_the_backoffs() {
             dead,
         });
         assert_eq!(t.remote(), Remote::Relay);
-        let p = t.m.discovery.paths.get(&sa(Y)).expect("Y");
+        let p = t.m.core.paths().get(&sa(Y)).expect("Y");
         assert_eq!((p.failures, p.retry_at) == (0, None), dead);
-        assert_eq!(t.m.discovery.want_round, dead);
+        assert_eq!(t.m.core.want_round(), dead);
     }
 }
 
@@ -700,7 +675,7 @@ fn a_handshake_from_elsewhere_challenges_the_remote() {
 #[test]
 fn a_probe_from_a_better_path_triggers_a_check() {
     let mut t = T::new();
-    t.w.classes.insert(sa(X), Class::OnLink);
+    t.w.on_link(X);
     t.at(1000);
     let out = t.ev(Event::Probe {
         from: Some(sa(X)),
@@ -715,7 +690,7 @@ fn a_probe_from_a_better_path_triggers_a_check() {
 #[test]
 fn a_message_2_from_a_better_path_is_probed() {
     let mut t = T::new();
-    t.w.classes.insert(sa(X), Class::OnLink);
+    t.w.on_link(X);
     t.at(1000);
     let out = t.ev(Event::Handshake {
         from: Some(sa(X)),
@@ -732,7 +707,7 @@ fn a_message_2_from_a_better_path_is_probed() {
 #[test]
 fn an_on_link_remote_dies_with_its_network() {
     let mut t = T::new();
-    t.m.route.class = Some(Class::OnLink);
+    t.m.core.set_class(Some(Class::OnLink));
     t.w.last_rx.set(Some(t.t0));
     t.at(1000);
     t.ev(Event::NetworkChange);
@@ -766,24 +741,34 @@ fn a_quiet_peer_is_suspected_later() {
 #[test]
 fn a_probe_from_a_probed_address_restarts_ours() {
     let mut t = T::new();
-    t.w.classes.insert(sa(X), Class::OnLink);
+    t.w.on_link(X);
     t.at(1000);
-    t.m.probe(&mut Now(t.now), sa(X), &t.w, &mut t.rng, &mut Vec::new());
-    t.m.discovery.probes.iter_mut().last().unwrap().tries = PROBE_TRIES;
+    t.m.probe(t.now, sa(X), &t.w.snap(), &mut t.rng, &mut Vec::new());
+    t.m.core.probes_mut().set_tries(sa(X), PROBE_TRIES);
     t.at(1010);
     t.ev(Event::Probe {
         from: Some(sa(X)),
         token: [0xab; PROBE_TOKEN_LEN],
     });
-    let p = t.m.discovery.probes.iter().find(|p| p.to == sa(X)).unwrap();
+    let (_, p) =
+        t.m.core
+            .probes()
+            .iter()
+            .find(|(to, _)| *to == sa(X))
+            .unwrap();
     assert_eq!(p.tries, 1);
-    t.m.discovery.probes.iter_mut().last().unwrap().tries = PROBE_TRIES;
+    t.m.core.probes_mut().set_tries(sa(X), PROBE_TRIES);
     t.at(1020);
     t.ev(Event::Probe {
         from: Some(sa(X)),
         token: [0xac; PROBE_TOKEN_LEN],
     });
-    let p = t.m.discovery.probes.iter().find(|p| p.to == sa(X)).unwrap();
+    let (_, p) =
+        t.m.core
+            .probes()
+            .iter()
+            .find(|(to, _)| *to == sa(X))
+            .unwrap();
     assert_eq!(p.tries, PROBE_TRIES, "not twice");
 }
 
@@ -801,10 +786,10 @@ fn the_path_table_stays_bounded() {
             cands: Candidates::new(&[addr(19, i)]),
         });
         t.ev(Event::Tick);
-        assert!(t.m.discovery.paths.len() <= MAX_PATHS, "{i}");
+        assert!(t.m.core.paths().len() <= MAX_PATHS, "{i}");
     }
-    assert!(t.m.discovery.paths.contains_key(&sa(R)));
-    assert!(t.m.discovery.paths.contains_key(&addr(18, 299)));
+    assert!(t.m.core.paths().contains_key(&sa(R)));
+    assert!(t.m.core.paths().contains_key(&addr(18, 299)));
 }
 
 fn probes_to(out: &[Action], to: &str) -> usize {
@@ -855,7 +840,7 @@ fn a_network_change_waits_for_the_next_use() {
 #[test]
 fn an_idle_on_link_remote_dies_at_the_next_use() {
     let mut t = T::new();
-    t.m.route.class = Some(Class::OnLink);
+    t.m.core.set_class(Some(Class::OnLink));
     t.at(30_000);
     t.ev(Event::NetworkChange);
     assert_eq!(t.remote(), Remote::Direct(sa(R)));
@@ -893,4 +878,131 @@ fn an_idle_resume_challenges_the_remote() {
         assert!(!t.m.challenging());
         assert!(t.m.answered().is_some());
     }
+}
+
+/// Isolation, witnessed: with nothing allowed, no event probes, replies, or
+/// adopts a direct remote, though the same events do all of that when allowed.
+#[test]
+fn nothing_allowed_goes_nowhere_direct() {
+    for isolated in [false, true] {
+        let mut m = PeerPath::new(Instant::from_nanos(1 << 40));
+        let mut t = T::new();
+        t.w.isolated = isolated;
+        t.w.relay = true;
+        t.w.candidates = vec![sa(X)];
+        let mut out = Vec::new();
+        m.start(t.now, None, &t.w.snap(), &mut out);
+        let events = [
+            Event::Handshake {
+                from: Some(sa(Y)),
+                message2: true,
+                cands: Candidates::new(&[sa(X)]),
+                dead: false,
+            },
+            Event::Probe {
+                from: Some(sa(X)),
+                token: [7; PROBE_TOKEN_LEN],
+            },
+            Event::PunchRequest {
+                cands: Candidates::new(&[sa(Z)]),
+            },
+            Event::TrafficCheck,
+            Event::Tick,
+            Event::Rx {
+                from: Some(sa(X)),
+                clock: c(1, 0),
+            },
+        ];
+        for (i, e) in events.into_iter().enumerate() {
+            t.at(1000 * (i as u64 + 1));
+            m.handle(t.now, e, &t.w.snap(), &mut t.rng, &mut out);
+            m.check_invariants().unwrap();
+        }
+        let direct = out
+            .iter()
+            .filter(|a| matches!(a, Action::Probe { .. } | Action::ProbeReply { .. }))
+            .count();
+        assert_eq!(direct == 0, isolated, "{out:?}");
+        assert_eq!(matches!(m.remote(), Remote::Direct(_)), !isolated);
+    }
+}
+
+/// A relay-started peer knows no address of its peer, yet may ask it to
+/// punch (the policy allows direct paths); with nothing allowed it never
+/// does, so no candidate is disclosed.
+#[test]
+fn a_relayed_peer_punches_unless_isolated() {
+    for isolated in [false, true] {
+        let mut m = PeerPath::new(Instant::from_nanos(1 << 40));
+        let mut t = T::new();
+        t.w.isolated = isolated;
+        t.w.relay = true;
+        let mut out = Vec::new();
+        m.start(t.now, None, &t.w.snap(), &mut out);
+        assert_eq!(m.remote(), Remote::Relay);
+        t.at(1000);
+        m.handle(t.now, Event::IdleResume, &t.w.snap(), &mut t.rng, &mut out);
+        m.check_invariants().unwrap();
+        let punches = out
+            .iter()
+            .filter(|a| matches!(a, Action::Punch(_)))
+            .collect::<Vec<_>>();
+        if isolated {
+            assert_eq!(punches, [] as [&Action; 0], "{out:?}");
+        } else {
+            assert_eq!(
+                punches,
+                [&Action::Punch(PunchReason::IdleResume)],
+                "{out:?}"
+            );
+        }
+    }
+}
+
+/// Rules allowing some network vouch for a punch request; rules allowing
+/// nothing (or no rules) do not.
+#[test]
+fn the_rules_vouch_for_a_punch_only_if_they_allow_something() {
+    let allow: IpNet = "10.0.0.0/8".parse().unwrap();
+    let deny: IpNet = "0.0.0.0/0".parse().unwrap();
+    let rules = [(allow, true), (deny, false)];
+    let w = Allow::Rules(&rules).witness().unwrap();
+    assert!(Allow::Rules(&rules).allows(w));
+    assert_eq!(Allow::Rules(&[(deny, false)]).witness(), None);
+    assert_eq!(Allow::Rules(&[]).witness(), None);
+    assert_eq!(Allow::Nothing.witness(), None);
+    assert!(Allow::Any.witness().is_some_and(|ip| Allow::Any.allows(ip)));
+
+    // Longer nested deny rules that shadow an allow rule's network address.
+    for case in [
+        vec![
+            ("10.0.0.0/24".parse().unwrap(), false),
+            ("10.0.0.0/8".parse().unwrap(), true),
+        ],
+        vec![
+            ("0.0.0.0/8".parse().unwrap(), false),
+            ("0.0.0.0/0".parse().unwrap(), true),
+        ],
+        vec![
+            ("192.168.0.0/24".parse().unwrap(), false),
+            ("192.168.0.0/16".parse().unwrap(), true),
+            ("0.0.0.0/0".parse().unwrap(), false),
+        ],
+        vec![
+            ("2001:db8::/64".parse().unwrap(), false),
+            ("2001:db8::/32".parse().unwrap(), true),
+        ],
+    ] {
+        let a = Allow::Rules(&case);
+        let w = a.witness().expect("nested deny leaves allowed addresses");
+        assert!(a.allows(w), "witness {w} must be allowed");
+    }
+
+    // Two halves covering the entire allow rule leave no allowed address.
+    let covered = [
+        ("10.0.0.0/25".parse().unwrap(), false),
+        ("10.0.0.128/25".parse().unwrap(), false),
+        ("10.0.0.0/24".parse().unwrap(), true),
+    ];
+    assert_eq!(Allow::Rules(&covered).witness(), None);
 }

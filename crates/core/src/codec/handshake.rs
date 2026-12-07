@@ -21,13 +21,20 @@ use crate::node::path::MAX_CANDIDATES as MAX_CANDS;
 use crate::node::path::RolePreference;
 use crate::wire::{HS_PAYLOAD_FIXED, HS_STAMP_LEN};
 
+/// Encoded lengths of an IPv4 and an IPv6 candidate: tag, address, port.
+const V4_CAND: usize = 1 + 4 + 2;
+const V6_CAND: usize = 1 + 16 + 2;
+
 /// The encoded length of a candidate.
 pub fn cand_len(a: &SocketAddr) -> usize {
     match a.ip().to_canonical() {
-        IpAddr::V4(_) => 1 + 4 + 2,
-        IpAddr::V6(_) => 1 + 16 + 2,
+        IpAddr::V4(_) => V4_CAND,
+        IpAddr::V6(_) => V6_CAND,
     }
 }
+
+/// Fixed bytes of message 1's payload ([`HS_PAYLOAD_FIXED`] plus the stamp).
+const MSG1_FIXED: usize = HS_PAYLOAD_FIXED + HS_STAMP_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PayloadError {
@@ -89,16 +96,19 @@ impl HandshakePayload {
     }
 
     pub fn encoded_len(&self) -> usize {
-        HS_PAYLOAD_FIXED
-            + self.time.map_or(0, |_| HS_STAMP_LEN)
-            + self.cert.len()
-            + self.cands.iter().map(cand_len).sum::<usize>()
+        let fixed = if self.time.is_some() {
+            MSG1_FIXED
+        } else {
+            HS_PAYLOAD_FIXED
+        };
+        let cands = self.cands.iter().take(MAX_CANDS).map(cand_len);
+        cands.fold(fixed.saturating_add(self.cert.len()), usize::saturating_add)
     }
 
     /// Appends the encoding and `pad` zero bytes of padding to `out`.
     pub fn encode(&self, out: &mut Vec<u8>, pad: usize) -> Result<(), PayloadError> {
         let cert_len = u16::try_from(self.cert.len()).map_err(|_| PayloadError::CertTooLarge)?;
-        out.reserve(self.encoded_len() + pad);
+        out.reserve(self.encoded_len().saturating_add(pad));
         out.extend_from_slice(&self.index.to_be_bytes());
         out.push(self.role as u8);
         if let Some(t) = self.time {
@@ -107,36 +117,49 @@ impl HandshakePayload {
         out.extend_from_slice(&cert_len.to_be_bytes());
         out.extend_from_slice(&self.cert);
         encode_cands(out, &self.cands);
-        out.resize(out.len() + pad, 0);
+        out.resize(out.len().saturating_add(pad), 0);
         Ok(())
     }
 
     /// Decodes a payload, message 1's if `stamped`; trailing bytes are
     /// padding.
     pub fn decode(b: &[u8], stamped: bool) -> Result<HandshakePayload, PayloadError> {
-        let stamp = if stamped { HS_STAMP_LEN } else { 0 };
-        let fixed = HS_PAYLOAD_FIXED + stamp;
+        use PayloadError::Truncated;
+        let fixed = if stamped {
+            MSG1_FIXED
+        } else {
+            HS_PAYLOAD_FIXED
+        };
         if b.len() < fixed {
-            return Err(PayloadError::Truncated);
+            return Err(Truncated);
         }
-        let index = u32::from_be_bytes(b[..4].try_into().expect("4 bytes"));
+        let (index, b) = b.split_first_chunk().ok_or(Truncated)?;
+        let index = u32::from_be_bytes(*index);
         if index == 0 {
             return Err(PayloadError::ZeroIndex);
         }
-        let role = match b[4] {
+        let (role, b) = b.split_first().ok_or(Truncated)?;
+        let role = match role {
             0 => RolePreference::Lead,
             1 => RolePreference::Either,
             2 => RolePreference::Follow,
             _ => return Err(PayloadError::BadRole),
         };
-        let time = stamped.then(|| u64::from_be_bytes(b[5..13].try_into().expect("8 bytes")));
-        let at = fixed - 1;
-        let cert_len = u16::from_be_bytes([b[at - 2], b[at - 1]]) as usize;
-        let cert = b.get(at..at + cert_len).ok_or(PayloadError::Truncated)?;
+        let (time, b) = match stamped {
+            true => {
+                let (t, b) = b.split_first_chunk().ok_or(Truncated)?;
+                (Some(u64::from_be_bytes(*t)), b)
+            }
+            false => (None, b),
+        };
+        let (cert_len, b) = b.split_first_chunk().ok_or(Truncated)?;
+        let (cert, b) = b
+            .split_at_checked(usize::from(u16::from_be_bytes(*cert_len)))
+            .ok_or(Truncated)?;
         if cert.is_empty() {
             return Err(PayloadError::NoCertificate);
         }
-        let (cands, _) = decode_cands(&b[at + cert_len..])?;
+        let (cands, _) = decode_cands(b)?;
         Ok(HandshakePayload {
             index,
             time,
@@ -150,7 +173,7 @@ impl HandshakePayload {
 /// Appends a candidate list (`cands` in the module docs): the first
 /// [`MAX_CANDS`] of `cands`. Also a punch request's body.
 pub fn encode_cands(out: &mut Vec<u8>, cands: &[SocketAddr]) {
-    let cands = &cands[..cands.len().min(MAX_CANDS)];
+    let cands = cands.get(..MAX_CANDS).unwrap_or(cands);
     out.push(cands.len() as u8);
     for a in cands {
         match a.ip().to_canonical() {
@@ -169,27 +192,32 @@ pub fn encode_cands(out: &mut Vec<u8>, cands: &[SocketAddr]) {
 
 /// Reads a candidate list; returns it and what follows.
 pub fn decode_cands(b: &[u8]) -> Result<(Vec<SocketAddr>, &[u8]), PayloadError> {
-    let (&count, mut rest) = b.split_first().ok_or(PayloadError::Truncated)?;
-    if count as usize > MAX_CANDS {
+    use PayloadError::Truncated;
+    let (&count, mut rest) = b.split_first().ok_or(Truncated)?;
+    let count = usize::from(count);
+    if count > MAX_CANDS {
         return Err(PayloadError::BadCandidate);
     }
-    let mut cands = Vec::with_capacity(count as usize);
+    let mut cands = Vec::with_capacity(count);
     for _ in 0..count {
-        let (&tag, r) = rest.split_first().ok_or(PayloadError::Truncated)?;
-        let n = match tag {
-            4 => 4,
-            6 => 16,
+        let (&tag, r) = rest.split_first().ok_or(Truncated)?;
+        let (ip, r) = match tag {
+            4 => {
+                let (ip, r) = r.split_first_chunk::<4>().ok_or(Truncated)?;
+                (IpAddr::V4(Ipv4Addr::from(*ip)), r)
+            }
+            6 => {
+                let (ip, r) = r.split_first_chunk::<16>().ok_or(Truncated)?;
+                (IpAddr::V6(Ipv6Addr::from(*ip)), r)
+            }
             _ => return Err(PayloadError::BadCandidate),
         };
-        let v = r.get(..n + 2).ok_or(PayloadError::Truncated)?;
-        let ip = if n == 4 {
-            IpAddr::V4(Ipv4Addr::from(<[u8; 4]>::try_from(&v[..4]).expect("4")))
-        } else {
-            IpAddr::V6(Ipv6Addr::from(<[u8; 16]>::try_from(&v[..16]).expect("16")))
-        };
-        let port = u16::from_be_bytes([v[n], v[n + 1]]);
-        cands.push(SocketAddr::new(ip.to_canonical(), port));
-        rest = &r[n + 2..];
+        let (port, r) = r.split_first_chunk().ok_or(Truncated)?;
+        cands.push(SocketAddr::new(
+            ip.to_canonical(),
+            u16::from_be_bytes(*port),
+        ));
+        rest = r;
     }
     Ok((cands, rest))
 }

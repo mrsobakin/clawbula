@@ -4,6 +4,7 @@ use std::time::Duration;
 use super::wire::*;
 use super::*;
 use crate::config::DnsConfig;
+use crate::ratelimit::Rate;
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
@@ -1039,18 +1040,15 @@ fn queries_are_rate_limited_per_client() {
             Handled::Answered
         )
     };
-    let (rate, burst) = super::QUERY_RATE;
+    let Rate { per_sec, burst } = super::QUERY_RATE;
     let answered = (0..100).filter(|_| ask("10.0.0.1", t)).count();
     assert_eq!(answered, burst as usize);
     assert!(ask("10.0.0.2", t), "another client");
     let later = t.advance(std::time::Duration::from_secs(1));
     let answered = (0..100).filter(|_| ask("10.0.0.1", later)).count();
-    assert_eq!(answered, rate as usize);
+    assert_eq!(answered, per_sec as usize);
     let stats = &sim.node(l).stats;
-    assert_eq!(
-        stats.get(&stats.dns_queries_limited),
-        200 - burst as u64 - rate as u64
-    );
+    assert_eq!(stats.get(&stats.dns_queries_limited), 200 - burst - per_sec);
 }
 
 #[test]

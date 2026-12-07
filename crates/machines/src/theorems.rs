@@ -1,0 +1,1300 @@
+//! Reviewer-facing statement of the crate's top-level theorems.
+//!
+//! Every theorem below is proved by `cargo xtask verus` at `--rlimit 1` with no
+//! trusted assumptions, so proof bodies can be read as black boxes. Their
+//! premises are the postconditions of the verified entry points:
+//! `Tunnel::handle` ensures `stepped` (`tunnel_theorems.rs`) for events meeting
+//! the caller `contract` (dropping all others), and `Peer::step` (called by
+//! `Peer::handle`) ensures `tracks`, `handed`, and `peer_calm` (`peer.rs`) over
+//! its ghost sub-step trace `fed`. Section 5 witnesses that these premises are
+//! reached by real runs.
+//!
+//! Glossary (definitions in `peer.rs`, `tunnel_spec.rs`, `tunnel_theorems.rs`,
+//! and `path/kernel.rs`):
+//!
+//! - `Fed`: one sub-step of a peer step — a tunnel step (`Fed::Tunnel`), path
+//!   creation (`Fed::Start`), or path step (`Fed::Path`) — recording states
+//!   before/after and outputs. `fed` is the ordered trace, `outs(fed)` its
+//!   concatenated outputs.
+//! - `tracks(p1, t0, c0, out0, fed, out, ..)`: every sub-step of `fed` is a
+//!   verified step (`stepped` for tunnel, `kstep` for path) executed in the
+//!   state left by preceding sub-steps from `(t0, c0)`, ending in `p1` with
+//!   `out == out0 + outs(fed)`.
+//! - `allowed`: per-step address allow-list oracle (always false below
+//!   `Level::Direct`). `aimed(e, allowed)`: probes and replies target an
+//!   allowed address; punch requests (which disclose local candidates) are sent
+//!   only when some address is allowed.
+//! - `Core::carries(a, token)`: the latest probe or direct-remote challenge of
+//!   `a` carried `token`.
+//! - `held(t, x)`: a slot of tunnel `t` holds session `x`. `ledger(t, out, x)`:
+//!   held in `t` or reported `Removed` in `out`. `primary(t, v, now)`: active
+//!   sending session (`current`, if live). `top`: newest live session the peer
+//!   has sent on.
+//! - `Snapshot` (`v`): data-path view of session facts and timers. `wf(v, now)`:
+//!   no timestamp lies in the future (clamped by `tunnel_snapshot`).
+//!   `lasting(v)`: every session is valid and unspent. `stays(v, x, now)`:
+//!   session `x` is live, valid, unspent, and (if unconfirmed) young.
+//! - `calm_in(ev)`: event with no peer input (either machine's tick, or a built
+//!   round). `calm_env(v, acts, v2)`: permitted data-path transitions between
+//!   calm tunnel steps (no inbound traffic; outbound packets may advance
+//!   `last_tx` and arm the dead-peer timer; sending a keepalive or disarm
+//!   clears its debt; `Down` may clear traffic timestamps). `peer_env` extends
+//!   this to peer steps where a path send may also advance `last_tx` and arm
+//!   the timer.
+//! - `Facts` (`s`): non-oracle node facts read by the path kernel: `hub`,
+//!   `leads`, `relay`, unanswered data (`dead`), whether the running challenge
+//!   passed its deadline (`late`), and an allowed witness address (`may_punch`,
+//!   `None` below `Level::Direct`).
+//!
+//! Additional guarantees proved directly on the functions themselves:
+//! - `isolation::{takes, shares_candidates}` match the policy table;
+//! - `node::replay` (message 1 replays), `node::then` (punch requests only at
+//!   `Level::Direct`), `node::round_direct` (no direct targets below
+//!   `Level::Direct`), `node::session` (no transmit on unconfirmed sessions),
+//!   and `node::sent` / `Kind::{is_data, roams}` (probes never count as data).
+
+#[cfg(verus_keep_ghost)]
+use alloc::vec::Vec;
+
+use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use crate::Instant;
+#[cfg(verus_keep_ghost)]
+use crate::path::kernel::{Core, Effect, Ev, Facts, aimed, lands};
+#[cfg(verus_keep_ghost)]
+use crate::path::{Addr, Way};
+#[cfg(verus_keep_ghost)]
+use crate::peer::*;
+#[cfg(verus_keep_ghost)]
+use crate::prefix::{Prefix, lemma_mask_v4, lemma_mask_v6, mask_v4, mask_v6, top as top_bits};
+#[cfg(verus_keep_ghost)]
+use crate::ratelimit::{Bucket, Op, Rate, TOKEN};
+#[cfg(verus_keep_ghost)]
+use crate::relay::{
+    Forward, Reach, accepts, among, destination, forwarded, held as relay_held, passed, picked,
+};
+#[cfg(verus_keep_ghost)]
+use crate::replay::{LIMIT, REPLAY_WINDOW};
+#[cfg(verus_keep_ghost)]
+use crate::tunnel::spec::*;
+#[cfg(verus_keep_ghost)]
+use crate::tunnel::theorems::*;
+#[cfg(verus_keep_ghost)]
+use crate::tunnel::{
+    Action, Answer, Attempt, Built, Event, Facts as TFacts, Jitter, Order, Round, Snapshot, Timing,
+    Tunnel,
+};
+
+verus! {
+
+// ===================================================================
+// 1. Isolation and the security rules
+// ===================================================================
+
+/// What the path learns in a peer step from `p0` to `p1`:
+/// - `ProbeDenied`: probes and replies target allowed addresses; punches go
+///   out only if some address is allowed.
+/// - Known remotes: any new direct remote is allowed and was already proven or
+///   sent a packet in this step.
+/// - `ReplyProvesSource`: every newly proven address `a` is the source of an
+///   allowed reply sub-step carrying the token of the path's latest probe or
+///   challenge of `a`.
+pub(crate) proof fn peer_learns<A, C, F: Fn(Addr) -> bool>(
+    p0: Peer,
+    p1: Peer,
+    fed: Seq<Fed>,
+    out0: Seq<Out>,
+    out: Seq<Out>,
+    v: Snapshot<A, C>,
+    now: Instant,
+    s: Facts,
+    view: Set<Addr>,
+    allowed: F,
+)
+    requires
+        tracks(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed),
+    ensures
+        forall|i: int|
+            out0.len() <= i < out.len() ==> match #[trigger] out[i] {
+                Out::Path(e) => aimed(e, allowed),
+                _ => true,
+            },
+        learned(core_of(p0.path), fed, core_of(p1.path), allowed),
+        p1.path is Some ==> forall|a: Addr|
+            #[trigger] p1.path.unwrap().core.proofs().contains(a) && !proofs_of(
+                core_of(p0.path),
+            ).contains(a) ==> exists|i: int| 0 <= i < fed.len() && #[trigger] replied_at(fed[i], a, allowed),
+{
+    lemma_tracks_inv(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed);
+    lemma_outs_aimed(p0.tunnel, core_of(p0.path), fed, v, now, s, view, allowed);
+    lemma_learned(p0.tunnel, core_of(p0.path), fed, v, now, s, view, allowed);
+    if p1.path is Some {
+        let k = p1.path.unwrap().core;
+        assert forall|a: Addr| #[trigger] k.proofs().contains(a) && !proofs_of(
+            core_of(p0.path),
+        ).contains(a) implies exists|i: int| 0 <= i < fed.len() && #[trigger] replied_at(
+            fed[i],
+            a,
+            allowed,
+        ) by {
+            lemma_replied_witness(fed, allowed, a);
+        }
+    }
+}
+
+/// `NoEcho`: as leader, the path never follows a packet that has not echoed
+/// its latest move.
+pub(crate) proof fn peer_no_echo<A, C, F: Fn(Addr) -> bool>(
+    p0: Peer,
+    p1: Peer,
+    fed: Seq<Fed>,
+    out0: Seq<Out>,
+    out: Seq<Out>,
+    v: Snapshot<A, C>,
+    now: Instant,
+    s: Facts,
+    view: Set<Addr>,
+    allowed: F,
+)
+    requires
+        tracks(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed),
+    ensures
+        forall|i: int|
+            0 <= i < fed.len() ==> match #[trigger] fed[i] {
+                Fed::Path { ev, c0, c1, .. } => c0.unechoed(ev, s) ==> c1.way() == c0.way(),
+                _ => true,
+            },
+{
+    lemma_tracks_inv(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed);
+    lemma_path_steps(p0.tunnel, core_of(p0.path), fed, v, now, s, view, allowed);
+}
+
+/// Isolation: when nothing is allowed (below `Level::Direct`), a peer step
+/// emits no probes, replies, or punches, adopts no new direct remote, and
+/// proves no new address.
+pub(crate) proof fn peer_isolation<A, C, F: Fn(Addr) -> bool>(
+    p0: Peer,
+    p1: Peer,
+    fed: Seq<Fed>,
+    out0: Seq<Out>,
+    out: Seq<Out>,
+    v: Snapshot<A, C>,
+    now: Instant,
+    s: Facts,
+    view: Set<Addr>,
+    allowed: F,
+)
+    requires
+        tracks(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed),
+        forall|a: Addr, b: bool| allowed.ensures((a,), b) ==> !b,
+    ensures
+        forall|i: int|
+            out0.len() <= i < out.len() ==> !(#[trigger] out[i] is Path && (out[i]->Path_0 is Probe
+                || out[i]->Path_0 is Reply || out[i]->Path_0 is Punch)),
+        p1.path is Some ==> {
+            let k = p1.path.unwrap().core;
+            &&& k.way() is Direct ==> p0.path is Some && k.way() == p0.path.unwrap().core.way()
+            &&& k.proofs().subset_of(proofs_of(core_of(p0.path)))
+        },
+{
+    peer_learns(p0, p1, fed, out0, out, v, now, s, view, allowed);
+    lemma_nothing_replied(fed, allowed);
+    assert forall|i: int| out0.len() <= i < out.len() implies !(#[trigger] out[i] is Path && (
+    out[i]->Path_0 is Probe || out[i]->Path_0 is Reply || out[i]->Path_0 is Punch)) by {
+        if out[i] is Path && out[i]->Path_0 is Punch {
+            let a = choose|a: Addr| #[trigger] allowed.ensures((a,), true);
+        }
+    }
+}
+
+/// The session-packet anti-replay window accepts each counter at most once
+/// and none at or above `LIMIT`, from any state. Proved of the sequential
+/// model (`replay::run`, the window math `clawbula-core`'s `ReplayWindow`
+/// shares), not of the concurrent window itself (see
+/// `docs/KNOWN-ISSUES.md`).
+pub(crate) proof fn replay_at_most_once(slots: Seq<u32>, top: u32, cs: Seq<u64>)
+    requires
+        slots.len() == REPLAY_WINDOW,
+    ensures
+        crate::replay::run(slots, top, cs).2.no_duplicates(),
+        forall|j: int|
+            0 <= j < crate::replay::run(slots, top, cs).2.len() ==> #[trigger] crate::replay::run(
+                slots,
+                top,
+                cs,
+            ).2[j] < LIMIT,
+{
+    crate::replay::at_most_once(slots, top, cs);
+}
+
+/// A token bucket within its burst grants at most `burst + per_sec * dt`
+/// tokens over any `dt` nanoseconds.
+pub(crate) proof fn ratelimit_window(b: Bucket, r: Rate, ops: Seq<Op>, dt: nat)
+    requires
+        b.credit <= r.cap_spec(),
+        b.at + dt <= u64::MAX,
+        forall|i: int|
+            0 <= i < ops.len() ==> (#[trigger] ops[i] matches Op::Refill(t) ==> t <= b.at + dt),
+    ensures
+        crate::ratelimit::run(b, r, ops).1 * TOKEN <= r.burst * TOKEN + r.per_sec * dt,
+{
+    crate::ratelimit::granted_within_window(b, r, ops, dt);
+}
+
+/// Relay forwarding, acceptance, and selection rules (`relay::{forward, accept, pick}`):
+/// 1. forwards stamp the authenticated sender (`sender[0]`), never `dest`;
+/// 2. only a relay forwards;
+/// 3. `dest` is in the relay's networks,
+/// 4. not the relay itself,
+/// 5. and not the sender;
+/// 6. forwarding requires a direct path;
+/// 7. budget is charged iff `dest` is valid and directly reachable, and
+///    forwarding requires the charge to succeed;
+/// 8. unreachable destinations report `Unreachable` (`connect` iff `Missing`)
+///    without charging budget (`relay::notice` gates notifications);
+/// 9. destinations accept only from a trusted relay stamping one of the peer's
+///    addresses; and `pick` selects the first relay neither held nor unusable.
+pub(crate) proof fn relay_rules<A, F: FnOnce() -> bool, H: Fn(A) -> Option<u64>, U: Fn(A) -> bool>(
+    am_relay: bool,
+    in_networks: bool,
+    is_me: bool,
+    reach: Reach,
+    sender: Seq<A>,
+    dest: A,
+    b0: Option<F>,
+    b1: Option<F>,
+    r: Forward<A>,
+    own: bool,
+    ours_for_peer: bool,
+    stamp: A,
+    peer_addrs: Seq<A>,
+    relays: Seq<A>,
+    held_until: H,
+    now: u64,
+    usable: U,
+    i: Option<usize>,
+)
+    requires
+        forwarded(am_relay, in_networks, is_me, reach, sender, dest, b0, b1, r),
+        picked(relays, held_until, now, usable, i),
+    ensures
+        r is Send ==> {
+            &&& r->stamp == sender[0] && r->stamp != dest  // 1
+            &&& am_relay  // 2
+            &&& in_networks  // 3
+            &&& !is_me  // 4
+            &&& !among(sender, dest)  // 5
+            &&& reach == Reach::Direct  // 6
+            &&& b1 is None && b0.unwrap().ensures((), true)  // 7
+        },
+        (b1 is None) == (destination(am_relay, in_networks, is_me, sender, dest) && reach
+            == Reach::Direct),  // 7
+        r is Unreachable ==> destination(am_relay, in_networks, is_me, sender, dest) && reach
+            != Reach::Direct && r->connect == (reach == Reach::Missing) && b1 == b0,  // 8
+        accepts(own, ours_for_peer, stamp, peer_addrs) == ((own || ours_for_peer) && among(
+            peer_addrs,
+            stamp,
+        )),  // 9
+        i matches Some(k) ==> {
+            &&& k < relays.len()
+            &&& exists|h: Option<u64>|
+                #![trigger held_until.ensures((relays[k as int],), h)]
+                held_until.ensures((relays[k as int],), h) && !relay_held(h, now)
+            &&& usable.ensures((relays[k as int],), true)
+            &&& forall|j: int| 0 <= j < k ==> passed(#[trigger] relays[j], held_until, now, usable)
+        },
+        i is None ==> forall|j: int|
+            0 <= j < relays.len() ==> passed(#[trigger] relays[j], held_until, now, usable),
+{
+}
+
+/// Three-party relay soundness (sender `A`, relay `R`, destination `B`):
+/// - No spoofing: if `R` forwards from an authenticated `sender` session and
+///   `B` accepts it for peer `P`, the stamp is `sender[0]`, one of `P`'s
+///   addresses, and `dest` is not `sender`.
+/// - Delivery: a relay with a direct path to a valid destination and available
+///   budget stamps `sender[0]`, which a trusting destination accepts.
+pub(crate) proof fn relay_three_party<A, F: FnOnce() -> bool>(
+    in_networks: bool,
+    is_me: bool,
+    reach: Reach,
+    sender: Seq<A>,
+    dest: A,
+    b0: Option<F>,
+    b1: Option<F>,
+    r: Forward<A>,
+    own: bool,
+    ours_for_peer: bool,
+    peer_addrs: Seq<A>,
+)
+    requires
+        forwarded(true, in_networks, is_me, reach, sender, dest, b0, b1, r),
+    ensures
+        // No spoofing.
+        r is Send && accepts(own, ours_for_peer, r->stamp, peer_addrs) ==> {
+            &&& r->stamp == sender[0]
+            &&& among(peer_addrs, sender[0])
+            &&& own || ours_for_peer
+            &&& !among(sender, dest)
+        },
+        // Delivery.
+        destination(true, in_networks, is_me, sender, dest) && reach == Reach::Direct && b0 is Some
+            && b0.unwrap().ensures((), true) && !b0.unwrap().ensures((), false) && (own
+            || ours_for_peer) && among(peer_addrs, sender[0]) ==> r == (Forward::<A>::Send {
+            stamp: sender[0],
+        }) && accepts(own, ours_for_peer, sender[0], peer_addrs),
+{
+}
+
+/// CIDR: a prefix `ip/len` holds exactly the addresses sharing the top `len`
+/// bits of `ip` (`Prefix::new_v4` and `new_v6` build `new_v4_spec` and
+/// `new_v6_spec`).
+pub(crate) proof fn prefix_cidr(ip4: u32, len4: u8, a4: u32, ip6: u128, len6: u8, a6: u128)
+    requires
+        len4 <= 32,
+        len6 <= 128,
+    ensures
+        Prefix::new_v4_spec(ip4, len4).has_v4(a4) == (top_bits(a4 as nat, 32, len4 as nat)
+            == top_bits(ip4 as nat, 32, len4 as nat)),
+        !Prefix::new_v4_spec(ip4, len4).has_v6(a6),
+        Prefix::new_v6_spec(ip6, len6).has_v6(a6) == (top_bits(a6 as nat, 128, len6 as nat)
+            == top_bits(ip6 as nat, 128, len6 as nat)),
+        !Prefix::new_v6_spec(ip6, len6).has_v4(a4),
+{
+    let (m4, m6) = (mask_v4(len4), mask_v6(len6));
+    lemma_mask_v4(a4, ip4, len4);
+    lemma_mask_v6(a6, ip6, len6);
+}
+
+// ===================================================================
+// 2. The peer's hand-offs
+// ===================================================================
+
+/// Peer hand-offs for any accepted event `ev`:
+/// - `NoRehandshake`: the tunnel runs on `ev` (if a tunnel event) and then
+///   only on `NoPath`, once per path `Rehandshake`.
+/// - `NoHandshakeNews`: a newly held handshake session creates the path (if
+///   absent) on its source and feeds it `Ev::Handshake`.
+/// - `EarlyFirstRound`: `TrafficCheck` starts the first probe round exactly
+///   when the tunnel transitions from no primary session to having one;
+///   `TrafficCheck` and `NetworkChange` are not delivered before then.
+/// - Held network changes: `NetworkChange` without a primary session is held,
+///   then cleared and replayed right before `TrafficCheck` once a primary
+///   exists (unless the last session was dropped meanwhile).
+pub(crate) proof fn peer_hand_offs<A, C, H: Fn(u32) -> (Option<Addr>, Vec<Addr>)>(
+    p0: Peer,
+    ev: In,
+    v: Snapshot<A, C>,
+    now: Instant,
+    dead: bool,
+    hs: H,
+    fed: Seq<Fed>,
+    p1: Peer,
+)
+    requires
+        handed(p0, ev, v, now, dead, hs, fed, p1),
+    ensures
+        tunnels(fed) == rehandshakes(outs(fed)) + if ev is Tunnel {
+            1nat
+        } else {
+            0
+        },
+        forall|i: int|
+            1 <= i < fed.len() && (#[trigger] tunnel_ev(fed[i])) is Some ==> tunnel_ev(fed[i])
+                == Some(Event::NoPath),
+        ev matches In::Tunnel(e) ==> newsy(p0, e, dead, hs, fed),
+        early(fed, p0.tunnel, v, now.nanos()),
+        ev is Tunnel && primary(p0.tunnel, v, now.nanos()) is None && primary(
+            p1.tunnel,
+            v,
+            now.nanos(),
+        ) is Some && p1.path is Some ==> exists|i: int|
+            1 <= i < fed.len() && #[trigger] path_ev(fed[i]) == Some(Ev::TrafficCheck),
+        ev == In::Path(Ev::NetworkChange) && p0.path is Some && primary(p0.tunnel, v, now.nanos())
+            is None ==> fed.len() == 0 && p1.held,
+        ev is Tunnel && primary(p0.tunnel, v, now.nanos()) is None && primary(
+            p1.tunnel,
+            v,
+            now.nanos(),
+        ) is Some ==> !p1.held,
+        ev is Tunnel && p0.held && primary(p0.tunnel, v, now.nanos()) is None && primary(
+            p1.tunnel,
+            v,
+            now.nanos(),
+        ) is Some && p1.path is Some && !dropped(fed) ==> replays(fed),
+{
+}
+
+/// Outage recovery (path half): any path step expiring a remote is a tick
+/// starting on that challenged direct remote and leaving it for a proven
+/// allowed path, the relay, or none (`tunnel_outage` is the tunnel half).
+/// Non-vacuous: `Core::step` sets `expired` whenever `Facts::late` holds
+/// (`witness_expiry`).
+pub(crate) proof fn peer_recovers<A, C, F: Fn(Addr) -> bool>(
+    p0: Peer,
+    p1: Peer,
+    fed: Seq<Fed>,
+    out0: Seq<Out>,
+    out: Seq<Out>,
+    v: Snapshot<A, C>,
+    now: Instant,
+    s: Facts,
+    view: Set<Addr>,
+    allowed: F,
+)
+    requires
+        tracks(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed),
+    ensures
+        forall|i: int|
+            0 <= i < fed.len() ==> match #[trigger] fed[i] {
+                Fed::Path { ev, c0, c1, expired: Some(r), .. } => {
+                    &&& ev is Tick
+                    &&& c0.way() == Way::Direct(r)
+                    &&& c1.way() != Way::Direct(r)
+                    &&& c1.way() is Direct ==> c0.proofs().contains(c1.way()->Direct_0)
+                        && allowed.ensures((c1.way()->Direct_0,), true)
+                },
+                _ => true,
+            },
+{
+    lemma_tracks_inv(p1, p0.tunnel, core_of(p0.path), out0, fed, out, v, now, s, view, allowed);
+    lemma_path_steps(p0.tunnel, core_of(p0.path), fed, v, now, s, view, allowed);
+}
+
+// ===================================================================
+// 3. Slot safety, outages, and calmness
+// ===================================================================
+
+/// Tunnel safety: preserves the slot invariant, removal ledger, `Installed`
+/// announcements, current published `Primary`/`Top`, exact `Down` reporting,
+/// crossing-handshake shutdown (`BothYield`), and displacement rules.
+pub(crate) proof fn tunnel_safe<A, C>(t0: Tunnel, ev: Event, v: Snapshot<A, C>, now: Instant, t1: Tunnel, out: Seq<Action>)
+    requires
+        stepped(t0, ev, v, now, t1, out),
+    ensures
+        slot_safety(t0, ev, v, now.nanos(), t1, out),
+        forall|x: u32| #[trigger] ledger(t1, out, x) && !held(t0, x) ==> out.contains(Action::Installed(x)),
+        t1.published != t0.published ==> out.contains(Action::Primary(t1.published)),
+        t1.published_top != t0.published_top ==> out.contains(Action::Top(t1.published_top)),
+        t1.published_top == top(t1, v, now.nanos()),
+        // `Down` is sound (no session is left) and complete (the last went).
+        downs(out) ==> !holds(t1),
+        holds(t0) && !holds(t1) ==> downs(out),
+        crossing_shut(t0, ev, t1, out),
+        displacement(t0, ev, v, now.nanos(), t1, out),
+{
+    reveal(stepped);
+}
+
+/// Outage recovery (tunnel half): each step satisfies its progress rule
+/// (`fires_dead`, `starts`, `try_progress`, `built_sends`, `retries`,
+/// `r2_answers`, `r3_completes`, `r4_takes_up`, `r5_answered`,
+/// `confirm_repeats`, `displacement`) under its stated antecedents.
+pub(crate) proof fn tunnel_outage<A, C>(t0: Tunnel, ev: Event, v: Snapshot<A, C>, now: Instant, t1: Tunnel, out: Seq<Action>)
+    requires
+        stepped(t0, ev, v, now, t1, out),
+    ensures
+        fires_dead(t0, ev, v, now.nanos(), t1, out),
+        starts(t0, ev, v, now.nanos(), t1),
+        try_progress(t0, ev, v, now.nanos(), t1, out),
+        built_sends(t0, ev, v, now.nanos(), t1, out),
+        retries(t0, ev, v, now.nanos(), t1, out),
+        r2_answers(t0, ev, v, now.nanos(), t1, out),
+        r3_completes(t0, ev, v, now.nanos(), t1, out),
+        r4_takes_up(t0, ev, v, now.nanos(), t1),
+        r5_answered(t0, ev, v, now.nanos(), t1),
+        confirm_repeats(t0, ev, v, now.nanos(), t1, out),
+        displacement(t0, ev, v, now.nanos(), t1, out),
+{
+    reveal(stepped);
+}
+
+/// Without peer input (`Tick`/`Built`), a tunnel step on a well-formed
+/// snapshot never raises the calm budget for whatever the data path does
+/// next (`calm_env`), lowers it if it sends, and gives no sendable session
+/// to a tunnel without one.
+pub(crate) proof fn tunnel_calm<A, C>(t0: Tunnel, ev: Event, v: Snapshot<A, C>, now: Instant, t1: Tunnel, out: Seq<Action>)
+    requires
+        stepped(t0, ev, v, now, t1, out),
+        ev is Tick || ev is Built,
+    ensures
+        wf(v, now.nanos()) ==> forall|v2: Snapshot<A, C>| #[trigger]
+            calm_env(v, out, v2) ==> {
+                &&& lex_le(budget(t1, v2), budget(t0, v))
+                &&& count(out, Kind::Send) > 0 ==> lex_lt(budget(t1, v2), budget(t0, v))
+            },
+        primary(t0, v, now.nanos()) is None ==> primary(t1, v, now.nanos()) is None,
+{
+    lemma_stepped_peer(t0, ev, v, now, t1, out);
+}
+
+/// Unbounded peer calmness: over any calm run (`peer_calm` + `peer_env` with
+/// fixed candidate `view`), at most `peer_rank(start)` steps emit any send.
+/// Each send decreases `peer_budget` (held change, path budget, tunnel budget),
+/// which no calm step raises.
+pub(crate) proof fn peer_calm_forever<A, C>(
+    ps: Seq<Peer>,
+    vs: Seq<Snapshot<A, C>>,
+    outs: Seq<Seq<Out>>,
+    view: Set<Addr>,
+)
+    requires
+        ps.len() == outs.len() + 1,
+        vs.len() == outs.len() + 1,
+        forall|i: int| 0 <= i < ps.len() ==> (#[trigger] ps[i]).inv(),
+        forall|i: int|
+            0 <= i < outs.len() ==> #[trigger] peer_calm(ps[i], vs[i], view, ps[i + 1], outs[i])
+                && peer_env(vs[i], outs[i], vs[i + 1]),
+    ensures
+        sending_steps(outs) <= peer_rank(peer_budget(ps[0], vs[0], view), moves_bound(ps[0])),
+{
+    lemma_calm_run(ps, vs, outs, view);
+    let (b, m) = (peer_budget(ps.last(), vs.last(), view), moves_bound(ps[0]));
+    assert(peer_rank(b, m) >= 0) by {
+        lemma_rank_nonneg(ps.last(), vs.last(), view, m, ps[0]);
+    }
+}
+
+// ===================================================================
+// 4. Two peers
+// ===================================================================
+
+/// Crossing handshakes between peers with distinct static keys resolve:
+/// exactly one answers the other (and, answering, shuts its own round).
+pub(crate) proof fn crossing(t1: Tunnel, t2: Tunnel, o1: Order, o2: Order)
+    requires
+        open_order(t1) == Some(o1),
+        open_order(t2) == Some(o2),
+        o1.initiator@ != o2.initiator@,
+    ensures
+        answers(t1, o2) != answers(t2, o1),
+{
+    crossing_complementarity(t1, t2, o1, o2);
+}
+
+/// One clean round between initiator `a` and responder `b`:
+///
+/// 1. `a` opens and sends round `r` (`oa[0]`: `Opened`, `Send`);
+/// 2. `b` answers that round's message 1 (it answers `r`'s order) with a new
+///    session `sb`; had `b` a crossing round of its own open, `a` does not
+///    answer it (exactly one side answers);
+/// 3. `a` completes `r` with a new session `sa` it initiated, makes it
+///    primary, and tests it (`oa[1]`: `Test(sa)`);
+/// 4. `a`'s first packet reaches `b`, then `b`'s reaches `a`.
+///
+/// Both end on the round's sessions as their primaries; `a` stops testing
+/// `sa`, whose peer has sent on it, so it is `a`'s published top session.
+pub(crate) proof fn clean_handshake<A, C>(
+    a: Seq<Tunnel>,
+    b: Seq<Tunnel>,
+    va: Seq<Snapshot<A, C>>,
+    vb: Seq<Snapshot<A, C>>,
+    na: Seq<Instant>,
+    nb: Seq<Instant>,
+    oa: Seq<Seq<Action>>,
+    ob: Seq<Seq<Action>>,
+    tries: u8,
+    r: Built,
+    sa: u32,
+    sb: u32,
+)
+    requires
+        a.len() == 4 && va.len() == 3 && na.len() == 3 && oa.len() == 3,
+        b.len() == 3 && vb.len() == 2 && nb.len() == 2 && ob.len() == 2,
+        // a's awaited try is built, before its deadline.
+        a[0].attempt matches Some(t) && t.tries == tries && t.awaiting && na[0].nanos()
+            < t.next_at.nanos(),
+        settled(a[0], va[0], na[0].nanos()),
+        stepped(a[0], Event::Built { tries, round: Some(r) }, va[0], na[0], a[1], oa[0]),
+        // b answers a's message 1 of round r with a new session.
+        r.order matches Some(o) ==> answers(b[0], o),
+        !held(b[0], sb),
+        stepped(b[0], Event::Answered(sb), vb[0], nb[0], b[1], ob[0]),
+        // a completes the round with a new session it initiated.
+        !held(a[1], sa) && seen(va[1], sa).initiator && !proven(seen(va[1], sa)),
+        stepped(
+            a[1],
+            Event::Completed { round: r.index, answer: Answer::Peer(sa) },
+            va[1],
+            na[1],
+            a[2],
+            oa[1],
+        ),
+        // a's first packet reaches b; then b's reaches a.
+        proven(seen(vb[1], sb)),
+        stepped(b[1], Event::FirstRx(sb), vb[1], nb[1], b[2], ob[1]),
+        proven(seen(va[2], sa)),
+        stepped(a[2], Event::FirstRx(sa), va[2], na[2], a[3], oa[2]),
+        // The sessions stay usable meanwhile.
+        forall|i: int| 0 <= i < 3 ==> lasting(#[trigger] va[i]) && stays(va[i], sa, na[i].nanos()),
+        forall|i: int| 0 <= i < 2 ==> lasting(#[trigger] vb[i]) && stays(vb[i], sb, nb[i].nanos()),
+    ensures
+        oa[0].contains(Action::Opened(r.index)),
+        oa[0].contains(Action::Send { round: r.index, tries, scope: scope_of(a[0].attempt.unwrap()) }),
+        open_round(a[1]) == Some(r.index) && open_order(a[1]) == r.order,
+        r.order is Some && open_order(b[0]) is Some && r.order.unwrap().initiator@ != open_order(
+            b[0],
+        ).unwrap().initiator@ ==> !answers(a[1], open_order(b[0]).unwrap()),
+        oa[1].contains(Action::Test(sa)),
+        primary(a[3], va[2], na[2].nanos()) == Some(sa),
+        primary(b[2], vb[1], nb[1].nanos()) == Some(sb),
+        a[3].confirm is Some ==> a[3].confirm.unwrap().index != sa,
+        top(a[3], va[2], na[2].nanos()) == Some(sa) && a[3].published_top == Some(sa),
+{
+    reveal(stepped);
+    if let Some(o) = r.order {
+        if let Some(o2) = open_order(b[0]) {
+            if o.initiator@ != o2.initiator@ {
+                crossing_complementarity(a[1], b[0], o, o2);
+            }
+        }
+    }
+}
+
+// ===================================================================
+// 5. Witnesses: the premises above are reached
+// ===================================================================
+
+struct NoJitter;
+
+impl Jitter for NoJitter {
+    fn jitter_nanos(&mut self, d: u64, per_mille: u16) -> u64 {
+        d
+    }
+}
+
+fn facts(id: u32, initiator: bool, t0: Instant, rx: Option<Instant>) -> (f: TFacts<(), ()>)
+    ensures
+        f.id == id && f.initiator == initiator && f.created == t0 && f.last_rx == rx,
+        f.expires is None && f.invalid is None && !f.spent,
+{
+    TFacts {
+        id,
+        initiator,
+        created: t0,
+        from: (),
+        cands: (),
+        last_rx: rx,
+        expires: None,
+        spent: false,
+        invalid: None,
+        counter_rekey: false,
+    }
+}
+
+fn snap(f: TFacts<(), ()>) -> (v: Snapshot<(), ()>)
+    ensures
+        v.sessions@ == seq![f],
+        v.dead_since is None && v.keepalive_since is None,
+        v.last_tx is None && v.last_peer_rx is None,
+{
+    let mut sessions = Vec::new();
+    sessions.push(f);
+    Snapshot { sessions, dead_since: None, keepalive_since: None, last_tx: None, last_peer_rx: None }
+}
+
+proof fn lemma_snap_seen(v: Snapshot<(), ()>, f: TFacts<(), ()>)
+    requires
+        v.sessions@ == seq![f],
+        f.expires is None && f.invalid is None && !f.spent,
+    ensures
+        seen(v, f.id) == crate::tunnel::spec::project(f),
+        lasting(v),
+{
+    assert forall|x: u32| #[trigger] lookup(v.sessions@, x) is Some implies {
+        &&& seen(v, x).invalid is None
+        &&& !seen(v, x).spent
+    } by {
+        assert(lookup(v.sessions@.skip(1), x) is None);
+    }
+}
+
+/// `clean_handshake`'s premises hold of a real run, crossing included:
+/// initiator `a`, with an awaited try, builds ordered round 7 and completes
+/// it with session 1; responder `b`, whose own round 9 crosses it with a
+/// lower order (another key), answers with session 2 and shuts round 9, and
+/// `a` does not answer round 9; the first packets cross.
+#[allow(dead_code)]
+fn witness_clean_handshake() {
+    let t = Instant::from_nanos(1_000_000_000);
+    let timing = Timing { try_interval: 1_000_000_000, retries: 10 };
+    let mut a = Tunnel {
+        timing,
+        current: None,
+        previous: None,
+        next: None,
+        attempt: Some(
+            Attempt {
+                rekey: false,
+                from: None,
+                started: t,
+                tries: 1,
+                awaiting: true,
+                next_at: Instant::from_nanos(2_000_000_000),
+                round: None,
+            },
+        ),
+        confirm: None,
+        check_at: None,
+        looked_at: None,
+        published: None,
+        published_top: None,
+    };
+    let oa = order(2, 1);
+    let ob = order(1, 2);
+    let r = Built { index: 7, order: Some(oa) };
+    let (sa, sb) = (1u32, 2u32);
+    let ghost a0 = a;
+    let mut rng = NoJitter;
+    // a: built.
+    let va0 = snap(facts(sa, true, t, None));
+    let mut oa0 = Vec::new();
+    a.handle(t, Event::Built { tries: 1, round: Some(r) }, &va0, &mut rng, &mut oa0);
+    let ghost a1 = a;
+    proof {
+        assert(oa0@.subrange(0, oa0@.len() as int) =~= oa0@);
+        lemma_stepped_peer(a0, Event::Built { tries: 1, round: Some(r) }, va0, t, a1, oa0@);
+    }
+    // b: answered, with its own crossing round open.
+    let vb0 = snap(facts(sb, false, t, None));
+    let mut b = Tunnel {
+        timing,
+        current: None,
+        previous: None,
+        next: None,
+        attempt: Some(
+            Attempt {
+                rekey: false,
+                from: None,
+                started: t,
+                tries: 1,
+                awaiting: false,
+                next_at: Instant::from_nanos(2_000_000_000),
+                round: Some(Round { index: 9, order: Some(ob) }),
+            },
+        ),
+        confirm: None,
+        check_at: None,
+        looked_at: None,
+        published: None,
+        published_top: None,
+    };
+    let ghost b0 = b;
+    proof {
+        assert(ob.initiator@ != oa.initiator@) by {
+            assert(ob.initiator@[0] != oa.initiator@[0]);
+        }
+    }
+    let mut ob0 = Vec::new();
+    b.handle(t, Event::Answered(sb), &vb0, &mut rng, &mut ob0);
+    let ghost b1 = b;
+    proof {
+        assert(ob0@.subrange(0, ob0@.len() as int) =~= ob0@);
+        lemma_stepped_peer(b0, Event::Answered(sb), vb0, t, b1, ob0@);
+    }
+    // a: completed.
+    let va1 = snap(facts(sa, true, t, None));
+    let mut oa1 = Vec::new();
+    a.handle(t, Event::Completed { round: 7, answer: Answer::Peer(sa) }, &va1, &mut rng, &mut oa1);
+    let ghost a2 = a;
+    proof {
+        assert(oa1@.subrange(0, oa1@.len() as int) =~= oa1@);
+        let e = Event::Completed { round: 7, answer: Answer::Peer(sa) };
+        lemma_stepped_peer(a1, e, va1, t, a2, oa1@);
+    }
+    // b hears a; a hears b.
+    let vb1 = snap(facts(sb, false, t, Some(t)));
+    let mut ob1 = Vec::new();
+    b.handle(t, Event::FirstRx(sb), &vb1, &mut rng, &mut ob1);
+    let ghost b2 = b;
+    proof {
+        assert(ob1@.subrange(0, ob1@.len() as int) =~= ob1@);
+    }
+    let va2 = snap(facts(sa, true, t, Some(t)));
+    let mut oa2 = Vec::new();
+    a.handle(t, Event::FirstRx(sa), &va2, &mut rng, &mut oa2);
+    let ghost a3 = a;
+    proof {
+        assert(oa2@.subrange(0, oa2@.len() as int) =~= oa2@);
+    }
+    proof {
+        lemma_snap_seen(va0, va0.sessions@[0]);
+        lemma_snap_seen(va1, va1.sessions@[0]);
+        lemma_snap_seen(va2, va2.sessions@[0]);
+        lemma_snap_seen(vb0, vb0.sessions@[0]);
+        lemma_snap_seen(vb1, vb1.sessions@[0]);
+        tunnel_safe(a0, Event::Built { tries: 1, round: Some(r) }, va0, t, a1, oa0@);
+        assert(!held(a1, sa)) by {
+            if held(a1, sa) {
+                assert(held(a0, sa));
+            }
+        }
+        tunnel_safe(b0, Event::Answered(sb), vb0, t, b1, ob0@);
+        let sa_ = seq![a0, a1, a2, a3];
+        let sb_ = seq![b0, b1, b2];
+        let va_ = seq![va0, va1, va2];
+        let vb_ = seq![vb0, vb1];
+        let na_ = seq![t, t, t];
+        let nb_ = seq![t, t];
+        let oa_ = seq![oa0@, oa1@, oa2@];
+        let ob_ = seq![ob0@, ob1@];
+        assert(oa1@.subrange(0, 0) =~= Seq::<Action>::empty());
+        clean_handshake(sa_, sb_, va_, vb_, na_, nb_, oa_, ob_, 1, r, sa, sb);
+        lemma_crossed(a1, b0, b1, ob0@, oa, ob, sb);
+    }
+}
+
+fn order(time: u64, byte: u8) -> (o: Order)
+    ensures
+        o.time == time,
+        o.initiator@.len() == 32 && o.initiator@[0] == byte,
+{
+    let initiator = [byte; 32];
+    Order { time, initiator }
+}
+
+/// The crossing resolved: `b` answered `a`'s round (and shut its own), and
+/// `a` does not answer `b`'s.
+proof fn lemma_crossed(a1: Tunnel, b0: Tunnel, b1: Tunnel, ob: Seq<Action>, oa: Order, o: Order, sb: u32)
+    requires
+        open_order(a1) == Some(oa),
+        open_round(b0) == Some(9u32) && open_order(b0) == Some(o),
+        o.time < oa.time,
+        o.initiator@ != oa.initiator@,
+        oa.initiator@.len() == 32 && o.initiator@.len() == 32,
+        !held(b0, sb),
+        crossing_shut(b0, Event::Answered(sb), b1, ob),
+    ensures
+        answers(b0, oa),
+        ob.contains(Action::Shut(9)),
+        !answers(a1, o),
+{
+    crossing_complementarity(a1, b0, oa, o);
+}
+
+/// Heuristics that advise nothing and a clock stuck at `now`.
+struct Still {
+    now: Instant,
+}
+
+impl crate::path::kernel::Advice<Instant> for Still {
+    fn now(&self) -> Instant {
+        self.now
+    }
+
+    fn token(&mut self) -> u128 {
+        1
+    }
+
+    fn usable(&self, a: Addr) -> bool {
+        false
+    }
+
+    fn public(&self, a: Addr) -> bool {
+        false
+    }
+
+    fn on_link(&self, a: Addr) -> bool {
+        false
+    }
+
+    fn below(&self, to: Way, from: Way) -> bool {
+        false
+    }
+
+    fn class(&self, c: &Core<Instant>) -> Option<crate::path::Class> {
+        None
+    }
+
+    fn best(&self, c: &Core<Instant>, except: Way) -> Option<Addr> {
+        None
+    }
+
+    fn climb(&mut self, c: &Core<Instant>) -> Option<Addr> {
+        None
+    }
+
+    fn probe_back(&self, c: &Core<Instant>, s: Addr) -> bool {
+        false
+    }
+
+    fn hint(&self, c: &Core<Instant>, a: Addr) -> bool {
+        false
+    }
+
+    fn round_targets(&self, c: &Core<Instant>) -> Vec<Addr> {
+        Vec::new()
+    }
+
+    fn recover_targets(&self, c: &Core<Instant>) -> Vec<Addr> {
+        Vec::new()
+    }
+
+    fn trim(&self, c: &Core<Instant>) -> Vec<Addr> {
+        Vec::new()
+    }
+
+    fn prune(&self, c: &Core<Instant>) -> Vec<Addr> {
+        Vec::new()
+    }
+
+    fn spacing_next(&self) -> Instant {
+        self.now
+    }
+
+    fn backoff_at(&mut self, failures: u32) -> Instant {
+        self.now
+    }
+
+    fn challenge_start(&self) -> (Instant, Instant) {
+        (self.now, self.now)
+    }
+
+    fn challenge_next(&self, ch: &crate::path::kernel::Challenge<Instant>) -> Instant {
+        self.now
+    }
+
+    fn climb_back(&self) -> Instant {
+        self.now
+    }
+
+    fn poll_next(&mut self) -> Instant {
+        self.now
+    }
+
+    fn check_next(&mut self) -> Instant {
+        self.now
+    }
+
+    fn suspicion(&mut self, c: &Core<Instant>) -> crate::path::kernel::Suspicion<Instant> {
+        crate::path::kernel::Suspicion::Idle
+    }
+
+    fn round_due(&self, c: &Core<Instant>) -> bool {
+        false
+    }
+
+    fn probe_due(&self, c: &Core<Instant>, a: Addr) -> bool {
+        false
+    }
+
+    fn work_due(&self, c: &Core<Instant>) -> bool {
+        false
+    }
+
+    fn deadline(&self, ch: &crate::path::kernel::Challenge<Instant>) -> bool {
+        false
+    }
+
+    fn try_due(&self, ch: &crate::path::kernel::Challenge<Instant>) -> bool {
+        false
+    }
+
+    fn check_due(&self, c: &Core<Instant>) -> bool {
+        false
+    }
+
+    fn in_use(&self) -> bool {
+        false
+    }
+
+    fn took_move(&mut self) {
+    }
+
+    fn punch_room(&mut self) -> bool {
+        false
+    }
+
+    fn measured(&mut self, at: Instant) {
+    }
+}
+
+impl Jitter for Still {
+    fn jitter_nanos(&mut self, d: u64, per_mille: u16) -> u64 {
+        d
+    }
+}
+
+impl Env for Still {
+    fn swap(&mut self, h: &mut crate::path::Heur) {
+    }
+
+    fn fresh(&mut self) -> crate::path::Heur {
+        crate::path::Heur::empty()
+    }
+}
+
+/// `peer_hand_offs`' and `peer_learns`' premises hold of a real peer step,
+/// which reaches the hand-offs: a new peer answers a relayed handshake
+/// (session 1), so the tunnel holds the session, a path starts, and the path
+/// hears the session's `Handshake`.
+#[allow(dead_code)]
+fn witness_peer_step() {
+    let t = Instant::from_nanos(1_000_000_000);
+    let timing = Timing { try_interval: 1_000_000_000, retries: 10 };
+    let mut p = Peer::new(timing);
+    let ghost p0 = p;
+    let v = snap(facts(1, false, t, None));
+    let sight = Sight {
+        facts: Facts { hub: false, leads: false, relay: true, dead: false, late: false, may_punch: None },
+        view: Vec::new(),
+    };
+    let allowed = |a: Addr| -> (r: bool) { true };
+    let hs = |s: u32| -> (r: (Option<Addr>, Vec<Addr>)) { (None, Vec::new()) };
+    let mut env = Still { now: t };
+    let mut out: Vec<Out> = Vec::new();
+    let ev = In::Tunnel(Event::Answered(1));
+    let ghost e = ev;
+    let Ghost(fed) = p.step(t, ev, &v, &sight, false, &allowed, &hs, &mut env, &mut out);
+    proof {
+        let view = sight.view@.to_set();
+        lemma_snap_seen(v, v.sessions@[0]);
+        assert(accepted(p0, e));
+        peer_hand_offs(p0, e, v, t, false, hs, fed, p);
+        peer_learns(p0, p, fed, Seq::empty(), out@, v, t, sight.facts, view, allowed);
+        // The hand-offs were reached: the tunnel answered (and holds) the
+        // session, so the path heard its handshake.
+        lemma_tracks_inv(p, p0.tunnel, core_of(p0.path), Seq::empty(), fed, out@, v, t, sight.facts, view, allowed);
+        assert(fits(fed[0], p0.tunnel, None, v, t, sight.facts, view, allowed));
+        assert(fed.take(1) =~= seq![fed[0]]);
+        assert(seq![fed[0]].drop_last() =~= Seq::<Fed>::empty());
+        reveal(stepped);
+        assert(tunnel_ev(fed[0]) == Some(Event::Answered(1)));
+        if let Fed::Tunnel { ev: e0, t0, t1, acts } = fed[0] {
+            assert(stays(v, 1, t.nanos()));
+            assert(r2_answers(t0, e0, v, t.nanos(), t1, acts));
+            assert(held(t1, 1));
+            assert(tunnel_after(p0.tunnel, fed.take(1)) == t1);
+        }
+        assert(held(tunnel_after(p0.tunnel, fed.take(1)), 1));
+        assert(exists|i: int| 0 <= i < fed.len() && #[trigger] path_ev(fed[i]) matches Some(Ev::Handshake { .. }));
+    }
+}
+
+/// `peer_recovers`' expiry is reached, and complete: a path on a direct
+/// remote `a` that a handshake from elsewhere challenged expires on the
+/// first tick past the challenge's deadline (`Facts::late`), and leaves `a`.
+#[allow(dead_code)]
+fn witness_expiry() {
+    let t = Instant::from_nanos(1_000_000_000);
+    let a = Addr { tier: 1, ip: 1, port: 1, flow: 0, scope: 0 };
+    let b = Addr { tier: 1, ip: 2, port: 1, flow: 0, scope: 0 };
+    let allowed = |x: Addr| -> (r: bool)
+        ensures
+            r,
+        { true };
+    let mut c: Core<Instant> = Core::new(t);
+    let mut out: Vec<Effect> = Vec::new();
+    c.start(t, Some(a), &mut out, &allowed);
+    let mut adv = Still { now: t };
+    let view: Vec<Addr> = Vec::new();
+    let calm = Facts { hub: false, leads: false, relay: true, dead: false, late: false, may_punch: None };
+    let hs = Ev::Handshake { from: Some(b), message2: false, cands: Vec::new(), dead: false };
+    c.step(hs, calm, &view, &mut adv, &allowed, &mut out);
+    let ghost c1 = c;
+    let late = Facts { late: true, ..calm };
+    let Ghost(expired) = c.step(Ev::Tick, late, &view, &mut adv, &allowed, &mut out);
+    proof {
+        assert(c1.expiry() is Some && c1.expiry().unwrap().0 == a);
+        assert(expired == Some(a));
+        assert(c.way() != Way::Direct(a));
+    }
+}
+
+/// `peer_calm_forever`'s premises hold of a real run with a sending step: a
+/// new tunnel wants a session (it starts an attempt and tries it at most
+/// once); then the peer's calm tick, past the try's deadline, asks for the
+/// next round (`Build`, a send), and the data path stays still.
+#[allow(dead_code)]
+fn witness_calm_forever() {
+    let t = Instant::from_nanos(1_000_000_000);
+    let timing = Timing { try_interval: 1_000_000_000, retries: 10 };
+    let v = snap(facts(1, false, t, None));
+    let mut tunnel = Tunnel::new(timing);
+    let ghost t0 = tunnel;
+    let mut rng = NoJitter;
+    let mut acts = Vec::new();
+    tunnel.handle(t, Event::Want, &v, &mut rng, &mut acts);
+    let mut p = Peer { tunnel, path: None, held: false };
+    let ghost p1 = p;
+    proof {
+        assert(acts@.subrange(0, acts@.len() as int) =~= acts@);
+        lemma_wanted(t0, v, t, p1.tunnel, acts@);
+    }
+    let later = Instant::from_nanos(u64::MAX);
+    let sight = Sight {
+        facts: Facts { hub: false, leads: false, relay: true, dead: false, late: false, may_punch: None },
+        view: Vec::new(),
+    };
+    let allowed = |a: Addr| -> (r: bool) { true };
+    let hs = |s: u32| -> (r: (Option<Addr>, Vec<Addr>)) { (None, Vec::new()) };
+    let mut env = Still { now: later };
+    let mut out: Vec<Out> = Vec::new();
+    let Ghost(fed) = p.step(
+        later,
+        In::Tunnel(Event::Tick),
+        &v,
+        &sight,
+        false,
+        &allowed,
+        &hs,
+        &mut env,
+        &mut out,
+    );
+    let ghost p2 = p;
+    proof {
+        let view = sight.view@.to_set();
+        assert(shaped(fed, Event::Tick));
+        lemma_calm_send(p1, p2, v, later, fed, out@, sight.facts, view, allowed);
+    }
+}
+
+/// One real calm peer tick that sends, with the data path still: a calm run
+/// of one sending step.
+proof fn lemma_calm_send<A, C, F: Fn(Addr) -> bool>(
+    p1: Peer,
+    p2: Peer,
+    v: Snapshot<A, C>,
+    now: Instant,
+    fed: Seq<Fed>,
+    out: Seq<Out>,
+    s: Facts,
+    view: Set<Addr>,
+    allowed: F,
+)
+    requires
+        p1.inv(),
+        p1.path is None,
+        !holds(p1.tunnel),
+        p1.tunnel.attempt is Some && p1.tunnel.attempt.unwrap().tries < p1.tunnel.timing.retries,
+        now.nanos() >= p1.tunnel.attempt.unwrap().next_at.nanos(),
+        v.keepalive_since is None && v.dead_since is None,
+        tracks(p2, p1.tunnel, None, Seq::empty(), fed, out, v, now, s, view, allowed),
+        shaped(fed, Event::Tick),
+        peer_calm(p1, v, view, p2, outs(fed)),
+    ensures
+        sending(outs(fed)),
+        sending_steps(seq![outs(fed)]) == 1,
+{
+    lemma_tracks_inv(p2, p1.tunnel, None, Seq::empty(), fed, out, v, now, s, view, allowed);
+    lemma_tick_builds(p1.tunnel, v, now, fed[0]);
+    lemma_sends_first(fed);
+    let o = outs(fed);
+    let (ps, vs, os) = (seq![p1, p2], seq![v, v], seq![o]);
+    assert(os.drop_last() =~= Seq::<Seq<Out>>::empty());
+    assert(sending_steps(Seq::<Seq<Out>>::empty()) == 0);
+    peer_calm_forever(ps, vs, os, view);
+}
+
+/// A new tunnel that wants a session holds none and has an attempt tried
+/// at most once.
+proof fn lemma_wanted<A, C>(t0: Tunnel, v: Snapshot<A, C>, now: Instant, t1: Tunnel, out: Seq<Action>)
+    requires
+        inv(t0),
+        !holds(t0),
+        tries(t0) is None,
+        timing_of(t0).retries == 10,
+        stepped(t0, Event::Want, v, now, t1, out),
+    ensures
+        inv(t1),
+        !holds(t1),
+        t1.attempt is Some && t1.attempt.unwrap().tries <= 1,
+        t1.timing.retries == 10,
+{
+    reveal(stepped);
+    if holds(t1) {
+        let x = if t1.current is Some {
+            t1.current.unwrap()
+        } else if t1.previous is Some {
+            t1.previous.unwrap()
+        } else {
+            t1.next.unwrap()
+        };
+        assert(held(t1, x));
+    }
+}
+
+/// A tick past the try's deadline of a tunnel holding nothing, with tries
+/// left, asks for the next round: a send.
+proof fn lemma_tick_builds<A, C>(t: Tunnel, v: Snapshot<A, C>, now: Instant, f: Fed)
+    requires
+        inv(t),
+        !holds(t),
+        t.attempt is Some && t.attempt.unwrap().tries < t.timing.retries,
+        now.nanos() >= t.attempt.unwrap().next_at.nanos(),
+        f matches Fed::Tunnel { ev, t0, t1, acts } && ev == Event::Tick && t0 == t && stepped(
+            t0,
+            ev,
+            v,
+            now,
+            t1,
+            acts,
+        ),
+    ensures
+        f matches Fed::Tunnel { acts, .. } && count(acts, Kind::Send) > 0,
+{
+    if let Fed::Tunnel { ev, t0, t1, acts } = f {
+        let n = now.nanos();
+        reveal(stepped);
+        let k = (t0.attempt.unwrap().tries + 1) as u8;
+        lemma_count_contains(acts, Action::Build { tries: k }, Kind::Send);
+    }
+}
+
+proof fn lemma_count_contains(s: Seq<Action>, a: Action, k: Kind)
+    requires
+        s.contains(a),
+        is_kind(a, k),
+    ensures
+        count(s, k) > 0,
+    decreases s.len(),
+{
+    if s.last() != a {
+        let i = choose|i: int| 0 <= i < s.len() && s[i] == a;
+        assert(s.drop_last()[i] == a);
+        lemma_count_contains(s.drop_last(), a, k);
+    }
+}
+
+proof fn lemma_tacts_cat(x: Seq<Out>, y: Seq<Out>)
+    ensures
+        tacts(x + y) == tacts(x) + tacts(y),
+    decreases y.len(),
+{
+    if y.len() > 0 {
+        assert((x + y).drop_last() =~= x + y.drop_last());
+        lemma_tacts_cat(x, y.drop_last());
+        if let Out::Tunnel(a) = y.last() {
+            assert(tacts(x) + tacts(y.drop_last()).push(a) =~= (tacts(x) + tacts(
+                y.drop_last(),
+            )).push(a));
+        }
+    }
+}
+
+proof fn lemma_sends_first(fed: Seq<Fed>)
+    requires
+        fed.len() >= 1,
+        fed[0] matches Fed::Tunnel { acts, .. } && count(acts, Kind::Send) > 0,
+    ensures
+        count(tacts(outs(fed)), Kind::Send) > 0,
+    decreases fed.len(),
+{
+    let (head, last) = (fed.drop_last(), fed.last());
+    lemma_tacts_cat(outs(head), emitted(last));
+    if fed.len() == 1 {
+        if let Fed::Tunnel { acts, .. } = fed[0] {
+            lemma_tacts_t(acts);
+        }
+    } else {
+        lemma_sends_first(head);
+        let (a, b) = (tacts(outs(head)), tacts(emitted(last)));
+        assert(crate::tunnel::spec::prefix(a, a + b)) by {
+            reveal(crate::tunnel::spec::prefix);
+        }
+        lemma_count_prefix(a, a + b, Kind::Send);
+    }
+}
+
+} // verus!

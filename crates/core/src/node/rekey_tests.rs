@@ -512,9 +512,11 @@ fn retries_send_distinct_message_1s() {
             assert_ne!(x[..32], y[..32]);
         }
     }
-    let open = sim
-        .node(a)
-        .with_control(|c| c.tunnels.with(ip("10.0.0.2"), |m| m.open_round()).flatten());
+    let open = sim.node(a).with_control(|c| {
+        c.tunnels
+            .with(ip("10.0.0.2"), |st| st.peer.tunnel().open_round())
+            .flatten()
+    });
     assert!(open.is_some());
     assert_eq!(sim.node(a).with_control(|c| c.hs.by_index.len()), 1);
 }
@@ -539,7 +541,11 @@ fn message_2_for_a_cancelled_round_is_ignored() {
     }
     let newest = sim
         .node(a)
-        .with_control(|c| c.tunnels.with(ip("10.0.0.2"), |m| m.open_round()).flatten())
+        .with_control(|c| {
+            c.tunnels
+                .with(ip("10.0.0.2"), |st| st.peer.tunnel().open_round())
+                .flatten()
+        })
         .unwrap();
     sim.drop_fn = None;
     let first = held.borrow()[0].clone();
