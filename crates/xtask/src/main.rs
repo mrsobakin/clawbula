@@ -218,6 +218,9 @@ fn model(args: &[&str]) -> Result {
         .args(args))
 }
 
+// Enable overflow checks for release verification runs without affecting shipped builds.
+const OVERFLOW_CHECKS: &str = "CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS";
+
 fn explore(args: &[&str]) -> Result {
     let seeds = match args {
         [] => "1000",
@@ -233,7 +236,8 @@ fn explore(args: &[&str]) -> Result {
             "--ignored",
             "--nocapture",
         ])
-        .env("EXPLORE_SEEDS", seeds))
+        .env("EXPLORE_SEEDS", seeds)
+        .env(OVERFLOW_CHECKS, "true"))
 }
 
 fn spec() -> Result {
