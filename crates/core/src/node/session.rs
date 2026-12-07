@@ -525,67 +525,52 @@ pub struct SessionInit {
     pub now: Instant,
 }
 
-/// Monotonic `(mark_at, mark)` pair recording the first outbound packet counter
-/// sent after each dead-peer timer arming (`PeerTimers::armed_at`).
+/// First outbound packet counter sent after each dead-peer timer arming
+/// ([`PeerTimers::armed_at`]), packed as `armed << MARK_BITS | mark` to avoid
+/// torn reads:
+/// - `armed` (high 40 bits): exact arming stamp in ms (up to
+///   [`TxMark::ARMED_MAX`], ~34.8 yr); larger stamps are ignored so the tag
+///   never wraps.
+/// - `mark` (low 24 bits): counter mod 2^24, matching [`crate::wire::acks`].
 ///
-/// Ownership / Lipton contract:
-/// - Fast path (`record` when already marked for `armed`, and `acked`) is
-///   lock-free (`Relaxed`/`Acquire` loads only).
-/// - Cold path (`record` on a new `armed > last`) serializes under `update` and
-///   advances `last` strictly monotonically, bracketing the `mark` write with a
-///   `u64::MAX` sentinel in `mark_at` so stale workers cannot clobber `mark` or
-///   regress `mark_at`, and `acked` cannot observe a torn `(mark_at, mark)` pair.
-struct TxMark {
-    mark: AtomicU64,
-    mark_at: AtomicU64,
-    update: Mutex<u64>,
-}
+/// Ownership / Lipton contract: lock-free across data-path workers. `record`
+/// commits via a single CAS (the only non-mover) that only advances `armed`,
+/// so stale workers cannot regress the tag or overwrite a newer mark, and each
+/// tag is written at most once. `acked` is a single `Relaxed` load; `Relaxed`
+/// suffices because no other state is published through this word.
+struct TxMark(AtomicU64);
 
 impl TxMark {
-    const UPDATING: u64 = u64::MAX;
+    const MARK_BITS: u32 = 8 * crate::wire::ACK_LEN as u32;
+    const MARK_MASK: u64 = crate::wire::ACK_MASK as u64;
+    const ARMED_MAX: u64 = u64::MAX >> Self::MARK_BITS;
 
     fn new() -> TxMark {
-        TxMark {
-            mark: AtomicU64::new(0),
-            mark_at: AtomicU64::new(0),
-            update: Mutex::new(0),
-        }
+        TxMark(AtomicU64::new(0))
     }
 
     #[inline]
     fn record(&self, armed: u64, counter: u64) {
-        let cur = self.mark_at.load(Ordering::Relaxed);
-        if cur != Self::UPDATING && cur >= armed {
+        if armed > Self::ARMED_MAX {
             return;
         }
-        self.record_slow(armed, counter);
-    }
-
-    #[cold]
-    fn record_slow(&self, armed: u64, counter: u64) {
-        let mut last = self.update.lock();
-        if *last >= armed || armed == Self::UPDATING {
-            return;
+        let next = armed << Self::MARK_BITS | counter & Self::MARK_MASK;
+        let mut cur = self.0.load(Ordering::Relaxed);
+        while cur >> Self::MARK_BITS < armed {
+            match self
+                .0
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(now) => cur = now,
+            }
         }
-        *last = armed;
-        // Commit protocol: invalidate `mark_at` before writing `mark`, then
-        // publish `armed` with Release. Because `last` is strictly increasing,
-        // each non-zero `armed` is published at most once (no ABA).
-        self.mark_at.store(Self::UPDATING, Ordering::Release);
-        self.mark.store(counter, Ordering::Release);
-        self.mark_at.store(armed, Ordering::Release);
     }
 
     #[inline]
     fn acked(&self, armed: u64, ack: u32) -> bool {
-        if armed == Self::UPDATING || self.mark_at.load(Ordering::Acquire) != armed {
-            return false;
-        }
-        // Load-bearing `Acquire`: pairs with `mark.store(Release)` from any
-        // newer writer so the re-check of `mark_at` below cannot read an older
-        // `armed` after observing a newer `mark` (no separate fence needed).
-        let m = self.mark.load(Ordering::Acquire);
-        self.mark_at.load(Ordering::Acquire) == armed && crate::wire::acks(ack, m)
+        let cur = self.0.load(Ordering::Relaxed);
+        cur >> Self::MARK_BITS == armed && crate::wire::acks(ack, cur & Self::MARK_MASK)
     }
 }
 
@@ -1123,31 +1108,133 @@ mod tests {
         assert!(!h.remotes.copy_addrs().contains(&a));
     }
 
+    fn ack(newest: u64) -> u32 {
+        (newest + 1) as u32 & crate::wire::ACK_MASK
+    }
+
     #[test]
     fn tx_mark_monotonic_and_non_regressing() {
         let m = TxMark::new();
         // Before any arming (`armed == 0`), mark 0 accepts ack >= 1.
         assert!(m.acked(0, 1));
         assert!(!m.acked(0, 0));
+        m.record(0, 7);
+        assert!(m.acked(0, 1), "arming 0 is already marked");
 
         // First packet after arming 10 marks counter 100.
         m.record(10, 100);
-        assert!(!m.acked(10, 100));
-        assert!(m.acked(10, 101));
+        assert!(!m.acked(10, ack(99)));
+        assert!(m.acked(10, ack(100)));
+        assert!(!m.acked(0, ack(100)), "arming 0 is no longer matched");
 
         // Duplicate record for the same arming keeps the first counter.
         m.record(10, 105);
-        assert!(m.acked(10, 101));
+        assert!(m.acked(10, ack(100)));
 
-        // Newer arming advances mark_at and mark.
+        // Newer arming advances the tag and the mark.
         m.record(20, 200);
-        assert!(!m.acked(10, 201), "old arming is no longer matched");
-        assert!(!m.acked(20, 200));
-        assert!(m.acked(20, 201));
+        assert!(!m.acked(10, ack(200)), "old arming is no longer matched");
+        assert!(!m.acked(20, ack(199)));
+        assert!(m.acked(20, ack(200)));
 
-        // Stale worker from an older arming cannot regress mark_at or clobber mark.
+        // Stale worker from an older arming cannot regress the tag or clobber the mark.
         m.record(10, 50);
-        assert!(!m.acked(20, 51));
-        assert!(m.acked(20, 201));
+        assert!(!m.acked(10, ack(50)));
+        assert!(!m.acked(20, ack(50)));
+        assert!(m.acked(20, ack(200)));
+    }
+
+    #[test]
+    fn tx_mark_keeps_the_wire_ack_bits() {
+        let m = TxMark::new();
+        for (armed, c) in [
+            (1, (1 << 24) - 1),
+            (2, 1 << 24),
+            (3, (1 << 32) - 1),
+            (4, (5 << 32) + 12_345),
+            (5, crate::node::conn_state::REJECT_AFTER - 1),
+        ] {
+            m.record(armed, c);
+            assert!(m.acked(armed, ack(c)), "{c:#x}");
+            assert!(m.acked(armed, ack(c + (1 << 22))), "{c:#x}");
+            assert!(!m.acked(armed, ack(c - 1)), "{c:#x}");
+            assert!(!m.acked(armed, ack(c - (1 << 22))), "{c:#x}");
+            assert_eq!(m.acked(armed, ack(c)), crate::wire::acks(ack(c), c));
+        }
+    }
+
+    #[test]
+    fn tx_mark_armed_range_does_not_wrap() {
+        let max = TxMark::ARMED_MAX;
+        assert_eq!(max, (1 << 40) - 1);
+        let m = TxMark::new();
+        assert!(!m.acked(max + 1, ack(0)));
+        m.record(max + 1, 9);
+        assert!(
+            m.acked(0, ack(0)),
+            "an unrepresentable arming stores nothing"
+        );
+
+        m.record(max, 3);
+        assert!(m.acked(max, ack(3)));
+        m.record(max + 1, 9);
+        m.record(u64::MAX, 9);
+        assert!(m.acked(max, ack(3)), "and never overwrites the last one");
+        assert!(!m.acked(max + 1, ack(9)));
+        assert!(!m.acked(u64::MAX, ack(9)));
+    }
+
+    #[test]
+    fn tx_mark_racing_recorders_keep_one_newest_mark() {
+        const THREADS: u64 = 4;
+        const ARMINGS: u64 = 2_000;
+        let m = TxMark::new();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let m = &m;
+                s.spawn(move || {
+                    for i in 1..=ARMINGS {
+                        let armed = if t % 2 == 0 { i } else { ARMINGS + 1 - i };
+                        m.record(armed, armed * THREADS + t);
+                    }
+                });
+            }
+        });
+        let w = m.0.load(Ordering::Relaxed);
+        assert_eq!(w >> TxMark::MARK_BITS, ARMINGS, "the newest arming wins");
+        let c = w & TxMark::MARK_MASK;
+        assert!(
+            (ARMINGS * THREADS..(ARMINGS + 1) * THREADS).contains(&c),
+            "{c}"
+        );
+        assert!(m.acked(ARMINGS, ack(c)) && !m.acked(ARMINGS, ack(c - 1)));
+    }
+
+    #[test]
+    fn session_acks_follow_the_latest_arming() {
+        let h = session(&[ip("10.0.0.2")], 1);
+        let t0 = h.created;
+        let ms = |n| t0 + Duration::from_millis(n);
+        assert!(h.acked(ack(0)), "never armed: any ack of the first packet");
+
+        h.timers.on_send(ms(10), true);
+        h.tx_mark(5);
+        h.tx_mark(6);
+        assert!(!h.acked(ack(4)), "acks only predate the arming");
+        assert!(h.acked(ack(5)));
+
+        h.timers.on_receive(ms(11), false, true);
+        h.timers.disarm(ms(10));
+        assert!(h.timers.dead_since().is_none());
+        h.timers.on_send(ms(20), true);
+        assert!(h.timers.dead_since().is_some());
+        assert!(!h.acked(ack(6)), "not marked for the new arming yet");
+        h.tx_mark(7);
+        assert!(!h.acked(ack(6)));
+        assert!(h.acked(ack(7)));
+
+        // Disarming keeps `armed_at`, so the mark stays valid.
+        h.timers.disarm(ms(20));
+        assert!(h.acked(ack(7)));
     }
 }

@@ -285,7 +285,7 @@ pub fn write_header(buf: &mut [u8], index: u32, counter: u64, ack: u64, clock: C
 /// packets in flight).
 #[inline]
 pub fn acks(ack: u32, counter: u64) -> bool {
-    ack.wrapping_sub(counter as u32 + 1) & ACK_MASK < 1 << (8 * ACK_LEN - 1)
+    ack.wrapping_sub((counter as u32).wrapping_add(1)) & ACK_MASK < 1 << (8 * ACK_LEN - 1)
 }
 
 /// Derives a node's index-masking key from its static public key. Senders
@@ -496,6 +496,11 @@ mod tests {
         assert!(acks(ack(far), far) && acks(ack(far + 100), far));
         assert!(!acks(ack(far - 100), far));
         assert!(acks(ack(far + (1 << 22)), far), "a quarter of the range on");
+        let edge = (1 << 32) - 1;
+        assert!(
+            acks(ack(edge), edge) && !acks(ack(edge - 1), edge),
+            "u32 edge"
+        );
     }
 
     #[test]

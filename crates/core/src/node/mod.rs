@@ -26,9 +26,9 @@
 //!    the attempt under the peer lock alone (`inside.rs`).
 //!
 //! Lock order: `control` -> per-peer lock -> `hostmap` -> per-session locks
-//! (including leaf `TxMark::update`) -> `RemoteList`. Never acquire `control`
-//! while holding a hostmap or peer lock, and never hold a lock across AEAD
-//! encryption/decryption for another tunnel.
+//! -> `RemoteList`. Never acquire `control` while holding a hostmap or peer
+//! lock, and never hold a lock across AEAD encryption/decryption for another
+//! tunnel.
 //!
 //! # Buffers
 //!
