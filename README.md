@@ -24,7 +24,7 @@ Build from source (produces `target/release/clawbula` and `target/release/clawbu
 cargo build --release
 ```
 
-See [packaging/README.md](packaging/README.md) for Arch, Debian, OpenWrt/LuCI, and systemd setup, and [android/README.md](android/README.md) for the Android app.
+See [packaging/README.md](packaging/README.md) for Arch, Debian, Nix, OpenWrt/LuCI, and systemd setup, and [android/README.md](android/README.md) for the Android app. For declarative NixOS installation, see [Install with a NixOS flake](packaging/README.md#install-with-a-nixos-flake).
 
 ## Quick start
 

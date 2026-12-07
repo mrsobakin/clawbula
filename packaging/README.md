@@ -1,6 +1,6 @@
 # Packaging and deployment
 
-Package definitions for Arch Linux (`arch/`), Debian (`debian/`), OpenWrt (`openwrt/`), and systemd (`systemd/`).
+Package definitions for Arch Linux (`arch/`), Debian (`debian/`), Nix (`nix/`), and OpenWrt (`openwrt/`), plus shared systemd files (`systemd/`).
 
 ## Building packages
 
@@ -12,6 +12,57 @@ cargo xtask dist linux arch deb openwrt   # skip the APK (which requires signing
 ```
 
 Cross-packaging requires the `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` rustup targets, `rustup component add llvm-tools`, `musl`, `clang`, and `makepkg`.
+
+## Nix
+
+From the repository root, build with the `nixpkgs` entry in your Nix search path.
+
+```sh
+nix-build --expr 'let pkgs = import <nixpkgs> {}; in pkgs.callPackage ./packaging/nix {}'
+```
+
+The result contains `bin/clawbula`, `bin/clawbula-cert`, and an example configuration at `share/doc/clawbula/config.toml`.
+
+### Install on NixOS from a local checkout without flakes
+
+Add this to your NixOS configuration with the absolute path to your checkout.
+
+```nix
+environment.systemPackages = [
+  (pkgs.callPackage /path/to/clawbula/packaging/nix { })
+];
+```
+
+### Install with a NixOS flake
+
+Add the Clawbula repository as a source input in your system's `flake.nix`.
+
+```nix
+inputs.clawbula = {
+  url = "github:mrsobakin/clawbula";
+  flake = false;
+};
+```
+
+To test a committed local checkout before pushing, use `git+file:///path/to/clawbula` as the input URL. Use the repository root as the path.
+
+Add `clawbula` to the arguments of your `outputs` function, then add this inline module to your host's `modules` list.
+
+```nix
+({ pkgs, ... }: {
+  environment.systemPackages = [
+    (pkgs.callPackage (clawbula.outPath + "/packaging/nix") { })
+  ];
+})
+```
+
+From your system flake directory, run `nix flake lock` and commit `flake.nix` and `flake.lock` to pin the Clawbula revision. Replace `YOUR_HOST` with the name under `nixosConfigurations` when you apply the configuration.
+
+```sh
+sudo nixos-rebuild switch --flake .#YOUR_HOST
+```
+
+This installs `clawbula` and `clawbula-cert` system-wide. The unit files in `packaging/systemd/` assume `/usr/bin` and don't work on NixOS as-is; running the daemon at boot requires a NixOS service definition, which this package does not yet provide.
 
 ## Linux (systemd)
 
