@@ -18,6 +18,7 @@ pub mod obfs;
 pub mod random;
 pub mod wire;
 
+pub mod book;
 pub mod cert;
 pub mod check;
 pub mod pki;

@@ -696,7 +696,7 @@ fn exit_node_and_the_overlay_range() {
 #[test]
 fn blocklist_and_expiry_disconnect() {
     let mut sim = Sim::new();
-    let ca = Ca::new(sim.now);
+    let mut ca = Ca::new(sim.now);
     let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
     let (mb, cert_b) = ca.host_valid("b", &["10.0.0.2/24"], &[], &[], sim.now.unix_secs() + 100);
     let addr_a = sim.alloc_addr();
@@ -729,6 +729,9 @@ fn blocklist_and_expiry_disconnect() {
         "expired peer disconnected (disconnect_invalid default true)"
     );
 
+    // A new certificate must outrank the expired one, which the book keeps
+    // as a blocker for its address.
+    ca.not_before = sim.now.unix_secs() - 10;
     let (mb2, _) = ca.host_valid("b", &["10.0.0.2/24"], &[], &[], sim.now.unix_secs() + 100);
     sim.nodes[b].material = mb2;
     sim.nodes[b].cfg = yb.clone();
@@ -1599,12 +1602,12 @@ fn bench_round_trip() {
 }
 
 #[test]
-fn duplicate_vpn_addr_is_reported() {
+fn a_newer_certificate_for_an_address_supersedes_the_old_key() {
     let mut sim = Sim::new();
     let ca = Ca::new(sim.now);
     let (ml, _) = ca.host("lh", &["10.0.0.100/24"], &[], &[]);
     let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
-    let (md, _) = ca.host("a-copy", &["10.0.0.1/24"], &[], &[]);
+    let (md, cd) = ca.host_nb("a-copy", &["10.0.0.1/24"], ca.not_before + 5);
     let addr_l = sim.alloc_addr();
     let lh = ip("10.0.0.100");
     let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
@@ -1613,19 +1616,18 @@ fn duplicate_vpn_addr_is_reported() {
     let a = sim.add_node("a", &yh, ma.clone());
     sim.tick();
     assert!(sim.tunnel(a, l) && sim.tunnel(l, a));
-    let dups = |sim: &Sim| {
+    let stat = |sim: &Sim, f: fn(&super::Stats) -> &std::sync::atomic::AtomicU64| {
         let s = &sim.node(l).stats;
-        s.get(&s.duplicate_vpn_addrs)
+        s.get(f(s))
     };
 
+    // Rekeys and a same-key renewal keep the address and evict nothing.
     for i in 0..200u16 {
         assert!(sim.ping_pong(a, l, 100 + i, 200), "round {i}");
         sim.advance(Duration::from_secs(1), ms(500));
     }
     let s = &sim.node(a).stats;
     assert!(s.get(&s.rekeys_started) > 0);
-    assert_eq!(dups(&sim), 0);
-
     let renewed = ca.reissue(&ma, sim.now.unix_secs() + 90 * 86400);
     let before = sim.node(l).tunnel(sim.nodes[a].vpn).unwrap().local_index;
     let cfg = sim.nodes[a].cfg.clone();
@@ -1639,17 +1641,28 @@ fn duplicate_vpn_addr_is_reported() {
         before,
         "re-handshaked"
     );
-    assert_eq!(dups(&sim), 0);
+    assert_eq!(stat(&sim, |s| &s.book_evictions), 0);
+    assert_eq!(stat(&sim, |s| &s.handshakes_superseded), 0);
 
+    // A newer certificate for the address with another key takes it over:
+    // the old key's sessions are evicted, and its handshakes refused.
     let d = sim.add_node("a-copy", &yh, md);
     sim.tick();
     assert!(sim.tunnel(d, l));
-    assert_eq!(dups(&sim), 1);
-    assert!(sim.tunnel(a, l));
-    for i in [l, a, d] {
-        let s = &sim.node(i).stats;
-        assert_eq!(s.get(&s.lighthouse_impostors_refused), 0);
-    }
+    assert_eq!(
+        peer_key(&sim, l, ip("10.0.0.1")).as_deref(),
+        Some(cd.public_key())
+    );
+    assert_eq!(stat(&sim, |s| &s.book_evictions), 1);
+    sim.advance(Duration::from_secs(60), ms(500));
+    assert!(
+        stat(&sim, |s| &s.handshakes_superseded) > 0,
+        "the old key is refused"
+    );
+    assert_eq!(
+        peer_key(&sim, l, ip("10.0.0.1")).as_deref(),
+        Some(cd.public_key())
+    );
 }
 
 struct LhSetup {
@@ -1659,7 +1672,6 @@ struct LhSetup {
     a: usize,
     lh: IpAddr,
     addr_a: SocketAddr,
-    addr_l: SocketAddr,
     lh_material: crate::pki::PkiMaterial,
     lh_cert: crate::cert::Certificate,
 }
@@ -1686,7 +1698,6 @@ fn lh_setup() -> LhSetup {
         a,
         lh,
         addr_a,
-        addr_l,
         lh_material: ml,
         lh_cert: cl,
     }
@@ -1701,11 +1712,14 @@ fn peer_key(sim: &Sim, a: usize, vpn: IpAddr) -> Option<Vec<u8>> {
 
 fn lh_refused(sim: &Sim, i: usize) -> u64 {
     let s = &sim.node(i).stats;
-    s.get(&s.lighthouse_impostors_refused)
+    s.get(&s.handshakes_superseded)
 }
 
-fn add_impostor(t: &mut LhSetup) -> (usize, crate::cert::Certificate) {
-    let (mx, cx) = t.ca.host("lh-impostor", &["10.0.0.100/24"], &[], &[]);
+/// Another key's certificate for the lighthouse's address, `dnb` seconds
+/// after the lighthouse's own `not_before`, sending to `a`.
+fn add_impostor(t: &mut LhSetup, dnb: i64) -> (usize, crate::cert::Certificate) {
+    let nb = t.ca.not_before.checked_add_signed(dnb).unwrap();
+    let (mx, cx) = t.ca.host_nb("lh-impostor", &["10.0.0.100/24"], nb);
     let va = t.sim.nodes[t.a].vpn;
     let yx = node_cfg(&[(va, t.addr_a)], &[], "");
     let x = t.sim.add_node("lh-impostor", &yx, mx);
@@ -1718,7 +1732,8 @@ fn add_impostor(t: &mut LhSetup) -> (usize, crate::cert::Certificate) {
 fn lighthouse_address_is_kept_from_another_key() {
     let mut t = lh_setup();
     let (a, l, lh) = (t.a, t.l, t.lh);
-    let (x, _) = add_impostor(&mut t);
+    // An older certificate for the lighthouse's address never takes it.
+    let (x, _) = add_impostor(&mut t, -10);
     t.sim.advance(Duration::from_secs(5), ms(100));
     let refused = lh_refused(&t.sim, a);
     assert!(refused > 0);
@@ -1729,7 +1744,7 @@ fn lighthouse_address_is_kept_from_another_key() {
     );
     assert!(t.sim.ping_pong(a, l, 100, 200));
     let s = &t.sim.node(a).stats;
-    assert_eq!(s.get(&s.duplicate_vpn_addrs), 0);
+    assert_eq!(s.get(&s.book_evictions), 0);
 
     let addr_x = t.sim.nodes[x].addr;
     t.sim.drop_fn = Some(Box::new(move |d| d.src == addr_x || d.dst == addr_x));
@@ -1755,28 +1770,32 @@ fn lighthouse_address_is_kept_from_another_key() {
     assert_eq!(cert.fingerprint(), renewed_cert.fingerprint());
     assert_eq!(lh_refused(&t.sim, a), refused);
     let s = &t.sim.node(a).stats;
-    assert_eq!(s.get(&s.duplicate_vpn_addrs), 0);
+    assert_eq!(
+        s.get(&s.book_evictions),
+        0,
+        "a same-key renewal evicts nothing"
+    );
 }
 
 #[test]
-fn lighthouse_address_is_free_once_its_tunnel_died() {
+fn a_newer_lighthouse_certificate_evicts_the_live_session() {
     let mut t = lh_setup();
     let (a, lh) = (t.a, t.lh);
-    let addr_l = t.addr_l;
-    t.sim.drop_fn = Some(Box::new(move |d| d.src == addr_l || d.dst == addr_l));
-    t.sim.advance(Duration::from_secs(40), ms(100));
-    assert_eq!(lh_refused(&t.sim, a), 0);
-    let (x, cx) = add_impostor(&mut t);
+    assert!(t.sim.tunnel(a, t.l));
+    let (x, cx) = add_impostor(&mut t, 10);
     t.sim.advance(Duration::from_secs(5), ms(100));
     assert!(t.sim.tunnel(x, a));
     assert_eq!(peer_key(&t.sim, a, lh).as_deref(), Some(cx.public_key()));
+    let s = &t.sim.node(a).stats;
+    assert_eq!(s.get(&s.book_evictions), 1);
+    assert_eq!(lh_refused(&t.sim, a), 0);
 }
 
 #[test]
 fn rekeyed_lighthouse_takes_over_after_dead_peer() {
     let mut t = lh_setup();
     let (a, l, lh) = (t.a, t.l, t.lh);
-    let (ml2, cl2) = t.ca.host("lh", &["10.0.0.100/24"], &[], &[]);
+    let (ml2, cl2) = t.ca.host_nb("lh", &["10.0.0.100/24"], t.ca.not_before + 10);
     assert_ne!(cl2.public_key(), t.lh_cert.public_key());
     t.sim.nodes[l].material = ml2;
     t.sim.restart(l);
@@ -1818,10 +1837,7 @@ fn lighthouse_key_from_a_certificate_request() {
     );
     let key: [u8; 32] = cl.public_key().try_into().unwrap();
     let now = sim.now.unix_secs();
-    assert_eq!(
-        sim.node(a).with_control(|c| c.hs.keys.get(lh, now)),
-        Some(key)
-    );
+    assert_eq!(sim.node(a).book_key(lh, now), Some(key));
 }
 
 #[test]
@@ -1921,12 +1937,9 @@ fn a_peer_with_a_new_key_is_found_again_through_the_lighthouse() {
     assert!(sim.ping_pong(a, b, 3, 4));
     let now = sim.now.unix_secs();
     let old: [u8; 32] = cb.public_key().try_into().unwrap();
-    assert_eq!(
-        sim.node(a).with_control(|c| c.hs.keys.get(vb, now)),
-        Some(old)
-    );
+    assert_eq!(sim.node(a).book_key(vb, now), Some(old));
 
-    let (mb2, cb2) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+    let (mb2, cb2) = ca.host_nb("b", &["10.0.0.2/24"], ca.not_before + 10);
     sim.nodes[b].material = mb2;
     sim.restart(b);
     sim.tick();
@@ -1936,10 +1949,7 @@ fn a_peer_with_a_new_key_is_found_again_through_the_lighthouse() {
     assert!(sim.ping_pong(a, b, 7, 8), "found again");
     let new: [u8; 32] = cb2.public_key().try_into().unwrap();
     let now = sim.now.unix_secs();
-    assert_eq!(
-        sim.node(a).with_control(|c| c.hs.keys.get(vb, now)),
-        Some(new)
-    );
+    assert_eq!(sim.node(a).book_key(vb, now), Some(new));
 }
 
 fn private_and_public_pair() -> (Sim, usize, usize) {
@@ -1981,12 +1991,12 @@ fn sent_kinds(seen: &[Datagram], from: SocketAddr, to: SocketAddr) -> (usize, us
 }
 
 #[test]
-fn a_give_up_keeps_the_key_and_asks_beside_message_1() {
+fn a_retry_asks_for_the_certificate_beside_message_1() {
     let (mut sim, a, b) = private_and_public_pair();
     let (addr_a, addr_b) = (sim.nodes[a].addr, sim.nodes[b].addr);
     let vb = ip("10.0.0.2");
     let now = sim.now.unix_secs();
-    let key = sim.node(a).with_control(|c| c.hs.keys.get(vb, now));
+    let key = sim.node(a).book_key(vb, now);
     assert!(key.is_some());
     let cut = std::rc::Rc::new(std::cell::Cell::new(true));
     let seen: std::rc::Rc<std::cell::RefCell<Vec<Datagram>>> = Default::default();
@@ -1995,30 +2005,58 @@ fn a_give_up_keeps_the_key_and_asks_beside_message_1() {
         s.borrow_mut().push(d.clone());
         c.get()
     }));
+    // Every round sends message 1; from the second on, a certificate
+    // request rides along.
     sim.send_tun(a, &udp_packet(ip("10.0.0.1"), vb, 3, 4, b"x"));
     sim.advance(Duration::from_secs(7), ms(100));
     assert_eq!(timed_out(&sim, a), 1);
-    assert_eq!(sent_kinds(&seen.borrow(), addr_a, addr_b), (10, 0));
+    assert_eq!(sent_kinds(&seen.borrow(), addr_a, addr_b), (10, 9));
     let now = sim.now.unix_secs();
     assert_eq!(
-        sim.node(a).with_control(|c| c.hs.keys.get(vb, now)),
+        sim.node(a).book_key(vb, now),
         key,
-        "kept"
+        "a give-up keeps the key"
     );
-    assert!(sim.node(a).with_control(|c| c.hs.keys.doubted(vb)));
-    seen.borrow_mut().clear();
-    sim.send_tun(a, &udp_packet(ip("10.0.0.1"), vb, 3, 4, b"x"));
-    sim.advance(Duration::from_secs(7), ms(100));
-    assert_eq!(timed_out(&sim, a), 2);
-    assert_eq!(sent_kinds(&seen.borrow(), addr_a, addr_b), (10, 10));
     seen.borrow_mut().clear();
     cut.set(false);
     sim.send_tun(a, &udp_packet(ip("10.0.0.1"), vb, 3, 4, b"x"));
     sim.advance(Duration::from_secs(1), ms(100));
     assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 5, 6));
-    assert_eq!(sent_kinds(&seen.borrow(), addr_a, addr_b), (1, 1));
-    assert!(!sim.node(a).with_control(|c| c.hs.keys.doubted(vb)));
-    assert_eq!(timed_out(&sim, a), 2);
+    assert_eq!(
+        sent_kinds(&seen.borrow(), addr_a, addr_b),
+        (1, 0),
+        "the first round of an attempt only sends message 1"
+    );
+    assert_eq!(timed_out(&sim, a), 1);
+}
+
+#[test]
+fn a_peer_that_rekeyed_offline_is_reached_through_round_ask() {
+    // No lighthouse: the asked certificate request is the only way to learn
+    // the new key.
+    let mut sim = Sim::new();
+    let ca = Ca::new(sim.now);
+    let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+    let (mb, _) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+    let (addr_a, addr_b) = (sim.alloc_addr(), sim.alloc_addr());
+    let ya = node_cfg(&[(ip("10.0.0.2"), addr_b)], &[], "");
+    let yb = node_cfg(&[(ip("10.0.0.1"), addr_a)], &[], "");
+    let a = sim.add_node_at("a", &ya, ma, addr_a);
+    let b = sim.add_node_at("b", &yb, mb, addr_b);
+    assert!(sim.ping_pong(a, b, 1, 2));
+    sim.advance(Duration::from_secs(200), Duration::from_secs(1));
+    assert!(!sim.tunnel(a, b));
+    let vb = ip("10.0.0.2");
+    let ca_nb = ca.not_before;
+    let (mb2, cb2) = ca.host_nb("b", &["10.0.0.2/24"], ca_nb + 5);
+    sim.nodes[b].material = mb2;
+    sim.restart(b);
+    sim.send_tun(a, &udp_packet(ip("10.0.0.1"), vb, 3, 4, b"x"));
+    sim.advance(Duration::from_secs(5), ms(100));
+    assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 5, 6));
+    let key2: [u8; 32] = cb2.public_key().try_into().unwrap();
+    assert_eq!(sim.node(a).book_key(vb, sim.now.unix_secs()), Some(key2));
+    assert_eq!(timed_out(&sim, a), 0, "found within the first attempt");
 }
 
 #[test]
@@ -2095,10 +2133,8 @@ fn reload_blocklist_filters_key_cache_and_sends_no_msg1() {
 
     let vb = ip("10.0.0.2");
     assert!(
-        sim.node(a)
-            .with_control(|c| c.hs.keys.get(vb, sim.now.unix_secs()))
-            .is_none(),
-        "blocklisted peer evicted from KeyCache on reload"
+        sim.node(a).book_key(vb, sim.now.unix_secs()).is_none(),
+        "blocklisted peer unusable in the book after reload"
     );
     assert_eq!(
         sent_kinds(&seen.borrow(), addr_a, addr_b),
@@ -2135,14 +2171,9 @@ fn old_cert_reply_cannot_pin_key_rotation() {
     sim.restart(b);
     sim.advance(Duration::from_secs(200), Duration::from_secs(1));
 
-    // First attempt with cached old key times out and marks it doubted.
-    let vb = ip("10.0.0.2");
-    sim.send_tun(a, &udp_packet(ip("10.0.0.1"), vb, 1, 2, b"x"));
-    sim.advance(Duration::from_secs(7), ms(100));
-    assert!(sim.node(a).with_control(|c| c.hs.keys.doubted(vb)));
-
     // An attacker sharing the network PSK races a forged cert_reply carrying the
     // old (unexpired) cert ahead of b's genuine reply.
+    let vb = ip("10.0.0.2");
     let psk = sim.node(a).pki.load().credential.psks.primary().clone();
     let old_der = cb1.marshal();
     let attacker_addr = sim.alloc_addr();
@@ -2163,13 +2194,14 @@ fn old_cert_reply_cannot_pin_key_rotation() {
         }
         false
     }));
-
+    // The cached old key gets no answer; the second round asks beside it.
     sim.send_tun(a, &udp_packet(ip("10.0.0.1"), vb, 3, 4, b"y"));
+    sim.advance(Duration::from_secs(1), ms(100));
     assert!(
         !forged_replies.borrow().is_empty() && !held_from_b.borrow().is_empty(),
         "both forged and genuine replies exist"
     );
-    // Deliver the attacker's forged old-cert reply first, before b's genuine reply!
+    // Deliver the attacker's forged old-cert replies first.
     for rep in forged_replies.borrow_mut().drain(..) {
         let mut buf = rep;
         let now = sim.now;
@@ -2177,11 +2209,9 @@ fn old_cert_reply_cannot_pin_key_rotation() {
         na.worker
             .handle_udp(now, attacker_addr, &mut buf, &mut na.out);
     }
-    assert!(
-        sim.node(a).with_control(|c| c.hs.keys.doubted(vb)),
-        "forged old-cert reply must not clear doubt"
-    );
-    // Now deliver b's delayed genuine reply and clear the filter.
+    let key1: [u8; 32] = cb1.public_key().try_into().unwrap();
+    assert_eq!(sim.node(a).book_key(vb, sim.now.unix_secs()), Some(key1));
+    // Now deliver b's delayed genuine replies and clear the filter.
     sim.drop_fn = None;
     for d in held_from_b.borrow_mut().drain(..) {
         sim.queue.push_back(d);
@@ -2190,12 +2220,17 @@ fn old_cert_reply_cannot_pin_key_rotation() {
     sim.advance(Duration::from_secs(2), ms(100));
     assert!(sim.tunnel(a, b) && sim.ping_pong(a, b, 5, 6));
     let key2: [u8; 32] = cb2.public_key().try_into().unwrap();
-    assert_eq!(
-        sim.node(a)
-            .with_control(|c| c.hs.keys.get(vb, sim.now.unix_secs())),
-        Some(key2)
-    );
-    assert!(!sim.node(a).with_control(|c| c.hs.keys.doubted(vb)));
+    assert_eq!(sim.node(a).book_key(vb, sim.now.unix_secs()), Some(key2));
+    // The old certificate can no longer pin it back.
+    {
+        let pki = sim.node(a).pki.load_full();
+        let v = crate::book::verify_for_book(pki.state.ca_pool(), cb1.clone()).unwrap();
+        let outcome = sim.with_node(a, |n, now, out| {
+            n.with_control(|c| n.merge_offered(c, now, v, out))
+        });
+        assert_eq!(outcome, crate::book::MergeOutcome::Unchanged);
+    }
+    assert_eq!(sim.node(a).book_key(vb, sim.now.unix_secs()), Some(key2));
 }
 
 #[test]

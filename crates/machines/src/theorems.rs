@@ -6,7 +6,7 @@
 //! `Tunnel::handle` ensures `stepped` (`tunnel_theorems.rs`) for events meeting
 //! the caller `contract` (dropping all others), and `Peer::step` (called by
 //! `Peer::handle`) ensures `tracks`, `handed`, and `peer_calm` (`peer.rs`) over
-//! its ghost sub-step trace `fed`. Section 5 witnesses that these premises are
+//! its ghost sub-step trace `fed`. Section 6 witnesses that these premises are
 //! reached by real runs.
 //!
 //! Glossary (definitions in `peer.rs`, `tunnel_spec.rs`, `tunnel_theorems.rs`,
@@ -52,14 +52,34 @@
 //!   `Level::Direct`), `node::round_direct` (no direct targets below
 //!   `Level::Direct`), `node::session` (no transmit on unconfirmed sessions),
 //!   and `node::sent` / `Kind::{is_data, roams}` (probes never count as data).
+//!
+//! Address book (section 5, definitions in `book.rs`): `book::order` computes
+//! `order_spec`, a strict total order on `EntryMeta` (`outranks(a, b)`: `a`
+//! supersedes `b`); `merge_entry` computes `max_entry`; `resolve_slice`
+//! returns a greatest entry. `BookSpec` is `Map<ca, Map<ip, EntryMeta>>`,
+//! `merge_book` merges slot by slot, and `reconcile` drops the partitions of
+//! CAs no longer `retained` (in the pool; a CA's expiry drops nothing).
+//! Admission (`admissible`), merging and reconciling read no clock; only
+//! `usable` (of a resolved winner) does. Trust boundary: `fp32` is a
+//! SHA-256 fingerprint, and that distinct certificates never share one rests
+//! on SHA-256 collision resistance; the proofs themselves need no such
+//! assumption, since `na` breaks the remaining ties.
 
 #[cfg(verus_keep_ghost)]
 use alloc::vec::Vec;
+#[cfg(verus_keep_ghost)]
+use core::cmp::Ordering;
 
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::Instant;
+#[cfg(verus_keep_ghost)]
+use crate::book::{
+    BookOp, BookSpec, CaBounds, EntryMeta, PoolSpec, admissible, admissible_spec, apply,
+    ca_active_spec, history, keeps_trusting, kept, max_entry, merge_book, merge_entry, merge_part,
+    outranks, reconcile, resolve_slice, retained, shadows, usable, usable_spec,
+};
 #[cfg(verus_keep_ghost)]
 use crate::path::kernel::{Core, Effect, Ev, Facts, aimed, lands};
 #[cfg(verus_keep_ghost)]
@@ -653,7 +673,115 @@ pub(crate) proof fn clean_handshake<A, C>(
 }
 
 // ===================================================================
-// 5. Witnesses: the premises above are reached
+// 5. The address book
+// ===================================================================
+
+/// The entry order is a strict total order, and merging (of entries and of
+/// whole books) is commutative, associative, and idempotent, so peers
+/// merging the same entries in any order and any number of times agree.
+pub(crate) proof fn book_order_and_merge(
+    a: EntryMeta,
+    b: EntryMeta,
+    c: EntryMeta,
+    x: BookSpec,
+    y: BookSpec,
+    z: BookSpec,
+)
+    ensures
+        !outranks(a, a),
+        outranks(a, b) ==> !outranks(b, a),
+        outranks(a, b) && outranks(b, c) ==> outranks(a, c),
+        a != b ==> outranks(a, b) || outranks(b, a),
+        max_entry(a, b) == max_entry(b, a),
+        max_entry(max_entry(a, b), c) == max_entry(a, max_entry(b, c)),
+        max_entry(a, a) == a,
+        merge_book(x, y) == merge_book(y, x),
+        merge_book(merge_book(x, y), z) == merge_book(x, merge_book(y, z)),
+        merge_book(x, x) == x,
+{
+    crate::book::lemma_irreflexive(a);
+    crate::book::lemma_total(a, b);
+    if outranks(a, b) && outranks(b, c) {
+        crate::book::lemma_order_trans(a, b, c);
+    }
+    crate::book::lemma_max_entry_comm(a, b);
+    crate::book::lemma_max_entry_assoc(a, b, c);
+    crate::book::lemma_merge_book_laws(x, y, z);
+}
+
+/// Per-CA no-resurrection: a merge never drops or lowers a slot, and
+/// reconciling keeps the whole partition of a CA exactly while the CA is in
+/// the pool (its expiry drops nothing) and drops every other one.
+pub(crate) proof fn book_per_ca(
+    book: BookSpec,
+    other: BookSpec,
+    pool: PoolSpec,
+    ca: nat,
+    ip: nat,
+)
+    ensures
+        kept(book, merge_book(book, other), ca, ip),
+        book.contains_key(ca) && retained(pool, ca) ==> reconcile(book, pool).contains_key(ca)
+            && reconcile(book, pool)[ca] == book[ca],
+        reconcile(book, pool).contains_key(ca) <==> book.contains_key(ca) && retained(pool, ca),
+{
+    crate::book::lemma_merge_monotone(book, other, ca, ip);
+}
+
+/// A usable winner is under an active CA: an entry admitted under `ca` and
+/// usable at `now` has `ca.nb <= now < ca.na`. So resolution gates on the
+/// winner's own window alone, and ranking every CA of the pool, expired or
+/// not, never makes an entry of an inactive CA usable.
+pub(crate) proof fn book_usable_ca_active(ca: CaBounds, e: EntryMeta, now: i64)
+    requires
+        admissible_spec(ca, e),
+        usable_spec(e, now),
+    ensures
+        ca_active_spec(ca, now),
+{
+    crate::book::lemma_usable_ca_active(ca, e, now);
+}
+
+/// No resurrection: once an entry for `ip` under `ca` outranks `old`, then
+/// through any later merges and reconciles in which the pool keeps `ca`
+/// (expired or not), `ca`'s entry for `ip` still outranks `old` at every
+/// step. Nothing is required of `old` or its CA, and no clock is read: the
+/// shadow (a cross-CA revocation included) holds after `old`'s CA expires or
+/// leaves the pool. With `book_resolve_hides`, resolution (the greatest of
+/// the per-CA entries) never yields `old`.
+pub(crate) proof fn book_no_resurrection(
+    books: Seq<BookSpec>,
+    ops: Seq<BookOp>,
+    ca: nat,
+    ip: nat,
+    old: EntryMeta,
+)
+    requires
+        history(books, ops),
+        keeps_trusting(ops, ca),
+        shadows(books[0], ca, ip, old),
+    ensures
+        forall|i: int| 0 <= i < books.len() ==> shadows(#[trigger] books[i], ca, ip, old),
+{
+    crate::book::lemma_no_resurrection(books, ops, ca, ip, old);
+}
+
+/// A resolution `w` of `entries` (as `resolve_slice` returns) outranks every
+/// entry that some entry of `entries` outranks, so it is never that entry.
+pub(crate) proof fn book_resolve_hides(entries: Seq<EntryMeta>, w: EntryMeta, old: EntryMeta, i: int)
+    requires
+        0 <= i < entries.len(),
+        outranks(entries[i], old),
+        forall|j: int| 0 <= j < entries.len() ==> !outranks(#[trigger] entries[j], w),
+    ensures
+        outranks(w, old),
+        w != old,
+{
+    crate::book::lemma_resolve_shadowed(entries, w, old, i);
+}
+
+// ===================================================================
+// 6. Witnesses: the premises above are reached
 // ===================================================================
 
 struct NoJitter;
@@ -1295,6 +1423,150 @@ proof fn lemma_sends_first(fed: Seq<Fed>)
         }
         lemma_count_prefix(a, a + b, Kind::Send);
     }
+}
+
+/// The address book theorems' premises and interesting cases are reached: a
+/// real certificate (with `nb` far past the time it is admitted at, which
+/// admission does not read) is admissible and later usable, under a CA then
+/// active; an entry outside its CA's window is not admissible; a revocation
+/// at the same `nb` outranks it despite a lower fingerprint, so merging
+/// changes the slot's winner; a reconcile keeps an expired CA's partition and
+/// drops a removed CA's; and through a CA rotation, after the old CA expired
+/// and left the pool, a newer CA's revocation shadows the certificate while
+/// it would otherwise be usable, so resolution picks the revocation.
+#[allow(dead_code)]
+fn witness_book() {
+    let ca_old = CaBounds { nb: 0, na: 1000 };
+    let ca_new = CaBounds { nb: 150, na: 2000 };
+    let cert = EntryMeta { nb: 100, na: 900, keyless: false, fp32: [7u8; 32] };
+    let rev = EntryMeta { nb: 100, na: 1000, keyless: true, fp32: [0u8; 32] };
+    let newer = EntryMeta { nb: 200, na: 2000, keyless: true, fp32: [0u8; 32] };
+    let early = EntryMeta { nb: 100, na: 900, keyless: true, fp32: [0u8; 32] };
+    let admitted = admissible(ca_old, cert);
+    let in_use = usable(cert, 500);
+    let rev_admitted = admissible(ca_old, rev);
+    let newer_admitted = admissible(ca_new, newer);
+    let early_refused = !admissible(ca_new, early);
+    assert(admitted && in_use && rev_admitted && newer_admitted && early_refused);
+    let o = crate::book::order(&rev, &cert);
+    let m = merge_entry(&cert, &rev);
+    assert(o == Ordering::Greater && m == rev && m != cert);
+    let mut winners: Vec<EntryMeta> = Vec::new();
+    winners.push(cert);
+    winners.push(newer);
+    let r = resolve_slice(winners.as_slice());
+    proof {
+        book_usable_ca_active(ca_old, cert, 500);
+        assert(ca_active_spec(ca_old, 500) && !ca_active_spec(ca_old, 1000));
+        witness_reconcile(cert, ca_old);
+        witness_rotation(cert, newer, ca_new);
+        witness_rotation_merge(
+            cert,
+            newer,
+            EntryMeta { nb: 300, na: 2000, keyless: true, fp32: newer.fp32 },
+            ca_old,
+            ca_new,
+        );
+        assert(winners@[1] == newer);
+        assert(outranks(newer, cert));
+        book_resolve_hides(winners@, r.unwrap(), cert, 1);
+    }
+}
+
+/// A CA's partition is kept by a pool holding the CA (whatever its
+/// validity: the reconcile reads no clock), and dropped by a pool without
+/// it.
+proof fn witness_reconcile(cert: EntryMeta, ca: CaBounds)
+    requires
+        ca.na == 1000,
+{
+    let book: BookSpec = map![0nat => map![5nat => cert]];
+    let pool: PoolSpec = map![0nat => ca];
+    let other: PoolSpec = map![1nat => ca];
+    book_per_ca(book, book, pool, 0, 5);
+    assert(retained(pool, 0));
+    assert(reconcile(book, pool).contains_key(0));
+    assert(reconcile(book, pool)[0nat] == book[0nat]);
+    assert(!reconcile(book, other).contains_key(0)) by {
+        book_per_ca(book, book, other, 0, 5);
+    }
+}
+
+/// `book_no_resurrection`'s premises hold of a real rotation, and its
+/// shadowing case is reached: the old CA (ending at 1000) left the pool, yet
+/// at time 500, where the old certificate would be usable, the newer CA's
+/// revocation, kept by the reconcile, still shadows it.
+proof fn witness_rotation(cert: EntryMeta, newer: EntryMeta, ca_new: CaBounds)
+    requires
+        cert == (EntryMeta { nb: 100, na: 900, keyless: false, fp32: cert.fp32 }),
+        newer == (EntryMeta { nb: 200, na: 2000, keyless: true, fp32: newer.fp32 }),
+        ca_new.nb == 150,
+        ca_new.na == 2000,
+{
+    let b0: BookSpec = map![1nat => map![5nat => cert], 2nat => map![5nat => newer]];
+    let pool: PoolSpec = map![2nat => ca_new];
+    let op = BookOp::Reconcile(pool);
+    let b1 = reconcile(b0, pool);
+    let (books, ops) = (seq![b0, b1], seq![op]);
+    assert(admissible_spec(ca_new, newer));
+    assert(b0[2nat][5nat] == newer);
+    assert(outranks(newer, cert));
+    assert(history(books, ops));
+    assert(keeps_trusting(ops, 2)) by {
+        assert(ops[0] == op);
+    }
+    book_no_resurrection(books, ops, 2, 5, cert);
+    assert(usable_spec(cert, 500));
+    assert(shadows(books[1], 2, 5, cert));
+    // The old CA's partition is gone; the shadow is not.
+    assert(!b1.contains_key(1));
+}
+
+/// `book_no_resurrection` over a two-step history whose first step is a
+/// merge (its `Merge` case, with the shadowing slot replaced by a newer
+/// revocation) and whose second is a reconcile keeping the expired old CA:
+/// the certificate stays shadowed after each step.
+proof fn witness_rotation_merge(
+    cert: EntryMeta,
+    newer: EntryMeta,
+    newest: EntryMeta,
+    ca_old: CaBounds,
+    ca_new: CaBounds,
+)
+    requires
+        cert == (EntryMeta { nb: 100, na: 900, keyless: false, fp32: cert.fp32 }),
+        newer == (EntryMeta { nb: 200, na: 2000, keyless: true, fp32: newer.fp32 }),
+        newest == (EntryMeta { nb: 300, na: 2000, keyless: true, fp32: newer.fp32 }),
+        ca_old.na == 1000,
+        ca_new.na == 2000,
+{
+    let b0: BookSpec = map![1nat => map![5nat => cert], 2nat => map![5nat => newer]];
+    let other: BookSpec = map![2nat => map![5nat => newest]];
+    let pool: PoolSpec = map![1nat => ca_old, 2nat => ca_new];
+    let (merge, reconcile_op) = (BookOp::Merge(other), BookOp::Reconcile(pool));
+    let b1 = merge_book(b0, other);
+    let b2 = reconcile(b1, pool);
+    let books = seq![b0, b1, b2];
+    let ops = seq![merge, reconcile_op];
+    assert(b0[2nat][5nat] == newer);
+    assert(outranks(newer, cert));
+    assert(outranks(newest, newer));
+    assert(history(books, ops)) by {
+        assert(books[1] == apply(books[0], ops[0]));
+        assert(books[2] == apply(books[1], ops[1]));
+    }
+    assert(keeps_trusting(ops, 2)) by {
+        assert(ops[1] == reconcile_op);
+    }
+    book_no_resurrection(books, ops, 2, 5, cert);
+    assert(shadows(books[1], 2, 5, cert));
+    assert(shadows(books[2], 2, 5, cert));
+    // The merge replaced the shadowing slot.
+    assert(b1[2nat][5nat] != b0[2nat][5nat]) by {
+        assert(merge_part(b0[2nat], other[2nat])[5nat] == max_entry(newer, newest));
+    }
+    // The reconcile kept the old CA's partition: it is still in the pool.
+    assert(b2.contains_key(1) && b2[1nat] == b1[1nat]);
 }
 
 } // verus!

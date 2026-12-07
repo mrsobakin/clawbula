@@ -9,6 +9,7 @@
 //! - [`prefix`]: CIDR prefix matching for the firewall and overlay
 //! - [`ratelimit`]: the integer token bucket
 //! - [`replay`]: anti-replay window math and a sequential window model
+//! - [`book`]: the address book kernel (entry order, merging, admission)
 //!
 //! This crate is `no_std` so the state machines cannot access clocks, locks,
 //! sockets, or logging directly. Time enters as an [`Instant`], randomness via
@@ -22,6 +23,7 @@ extern crate alloc;
 #[cfg(any(feature = "std", test))]
 extern crate std;
 
+pub mod book;
 pub mod isolation;
 pub mod node;
 pub mod path;

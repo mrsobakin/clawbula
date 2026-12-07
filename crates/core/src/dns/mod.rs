@@ -3,15 +3,22 @@
 //! whose CA sets `derivedV6` also gets an `AAAA` record for its alias, as
 //! long as our own alias is on the TUN (see [`Node::local_alias`]).
 //!
-//! The index is built strictly from certificates verified by this node:
-//! active tunnels (from the hostmap) and cached lookup certificates
-//! (`node::lookup`), so lighthouses cannot spoof name mappings. Queries for
-//! missing or stale names trigger a certificate lookup and wait up to
-//! [`HOLD`] ([`Handled::Held`]). When multiple hosts claim a name (directly
-//! or via label coverage, see [`Index::lookup`]), precedence is: local host
-//! first, then active tunnels ordered by most recently seen certificate
-//! fingerprint (so rekeys do not shift ownership), then cached lookup
-//! certificates.
+//! The index is built from the address book ([`Node::book_snapshot`]):
+//! the usable winner of each address (a certificate this node admitted
+//! itself, not revoked, superseded, expired, or blocklisted, so under a CA
+//! active now), so lighthouses cannot spoof name mappings, and a
+//! revocation, a blocklist change or a reload takes effect at once. When
+//! several hosts claim a name (directly or via label coverage, see
+//! [`Index::lookup`]), the local host wins, then the latest `(notBefore,
+//! fingerprint)`.
+//!
+//! While the book is not synced yet (`book.sync_timeout` at most), names
+//! and addresses the index does not know get `SERVFAIL` rather than a
+//! cacheable `NXDOMAIN`. Once synced, a miss is answered at once from the
+//! index: `NXDOMAIN` or `NODATA` with a negative-caching TTL of at most
+//! [`MAX_NEGATIVE_TTL`] seconds, so a name the book learns a moment later
+//! (sync runs on every session's keepalives) resolves on the client's next
+//! try. No query is ever held.
 //!
 //! [`answer`] implements stateless query handling; [`NodeDns`] keeps the
 //! index synchronized with [`Node`] off the data path.
@@ -25,83 +32,46 @@ mod tests;
 
 pub use name::{covers, host_name, parse_zone};
 pub use resolver::{
-    HostEntry, Index, MAX_TTL, MAX_UDP_PAYLOAD, Transport, Zone, answer, unknown_host,
+    HostEntry, Index, MAX_NEGATIVE_TTL, MAX_TTL, MAX_UDP_PAYLOAD, Transport, Zone, answer,
 };
 
-use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
+use crate::book::{BookEntry, BookSnapshot};
 use crate::config::DnsConfig;
 use crate::node::Node;
 use crate::pki::PkiState;
 use crate::ratelimit::{Full, Keyed, Rate};
-use crate::time::{Instant, Now};
+use crate::time::Now;
 
 /// Per-client query rate limit; excess queries are dropped.
 pub const QUERY_RATE: Rate = Rate::new(20, 50);
 /// Maximum per-client buckets tracked before clearing the table.
 pub const MAX_CLIENTS: usize = 1024;
-/// Maximum time a query waits for an in-flight certificate lookup before
-/// answering from the current index. Lighthouses answer in ~1 RTT while stub
-/// resolvers typically wait seconds (5s in glibc) before retrying.
-pub const HOLD: Duration = Duration::from_millis(500);
-/// Caps on concurrently held queries (global and per-client); queries beyond
-/// these limits are answered immediately from the current index.
-pub const MAX_HELD: usize = 64;
-pub const MAX_HELD_PER_CLIENT: usize = 8;
-
 /// Outcome of handling a single DNS query.
 pub enum Handled {
     /// Response written to `out`.
     Answered,
-    /// Waiting on a certificate lookup; complete later via [`NodeDns::settle`].
-    Held(Held),
     /// Drop without replying.
     Ignore,
 }
 
-/// A query waiting on a certificate lookup; releases its slot on drop.
-pub struct Held {
-    client: IpAddr,
-    msg: Vec<u8>,
-    transport: Transport,
-    deadline: Instant,
-    table: Arc<Mutex<HeldTable>>,
-}
-
-#[derive(Default)]
-struct HeldTable {
-    total: usize,
-    clients: HashMap<IpAddr, usize>,
-}
-
-impl Drop for Held {
-    fn drop(&mut self) {
-        let mut t = self.table.lock();
-        t.total -= 1;
-        if let Some(n) = t.clients.get_mut(&self.client) {
-            *n -= 1;
-            if *n == 0 {
-                t.clients.remove(&self.client);
-            }
-        }
-    }
-}
-
 /// What the current index was built from.
 struct Built {
-    generation: u64,
-    /// The generation of the node's kept certificates.
-    found: u64,
+    book: Option<Arc<BookSnapshot>>,
     pki: Option<Arc<PkiState>>,
-    /// Peer certificate fingerprint -> when a tunnel with it was first seen.
-    seen: HashMap<String, u64>,
-    clock: u64,
+    synced: bool,
+    /// The Unix second the index was built at (a clock stepped back
+    /// rebuilds it too).
+    at: u64,
+    /// The first Unix second at which an entry's validity may change, so
+    /// the index is rebuilt then (a CA's validity needs no rebuild: a usable
+    /// entry's window lies inside its CA's).
+    next_change: u64,
     serial: u32,
 }
 
@@ -112,7 +82,6 @@ pub struct NodeDns {
     index: ArcSwap<Index>,
     built: Mutex<Built>,
     clients: Mutex<Keyed<IpAddr>>,
-    held: Arc<Mutex<HeldTable>>,
 }
 
 impl NodeDns {
@@ -122,15 +91,14 @@ impl NodeDns {
             zone: Arc::new(Zone::from_config(cfg)),
             index: ArcSwap::from_pointee(Index::default()),
             built: Mutex::new(Built {
-                generation: 0,
-                found: 0,
+                book: None,
                 pki: None,
-                seen: HashMap::new(),
-                clock: 0,
+                synced: false,
+                at: 0,
+                next_change: 0,
                 serial: 0,
             }),
             clients: Mutex::new(Keyed::new(QUERY_RATE, MAX_CLIENTS, Full::Clear)),
-            held: Arc::default(),
         };
         d.refresh(Now::system());
         d
@@ -145,81 +113,89 @@ impl NodeDns {
         self.index.load_full()
     }
 
-    /// Rebuilds the DNS index if the hostmap, cached lookup certificates, or
-    /// PKI state changed. Called periodically (~1s) so recency ordering tracks
-    /// active tunnels.
+    /// Rebuilds the DNS index if the address book, the PKI (a reload: CA
+    /// pool, blocklist), or the sync state changed, or an entry's validity
+    /// may have changed since the last build. Called on every query and
+    /// periodically (~1s).
     pub fn refresh(&self, now: Now) {
         let mut b = self.built.lock();
-        let generation = self.node.hostmap.generation();
+        let book = self.node.book_snapshot();
         let pki = self.node.pki();
-        if generation == b.generation
-            && self.node.found_generation(now) == b.found
+        let synced = self.node.book_synced();
+        let unix = now.unix_secs();
+        if b.book.as_ref().is_some_and(|x| Arc::ptr_eq(x, &book))
             && b.pki.as_ref().is_some_and(|p| Arc::ptr_eq(p, &pki))
+            && b.synced == synced
+            && (b.at..b.next_change).contains(&unix)
         {
             return;
         }
-        let mut peers: Vec<(u64, u32, String, HostEntry)> = {
-            let t = self.node.hostmap.read();
-            let certs = t.indexes.values().map(|h| &*h.cs.peer_cert.certificate);
-            self.node.keep_tunnels(now, certs);
-            t.indexes
-                .values()
-                .map(|h| {
-                    let c = &h.cs.peer_cert.certificate;
-                    let entry = HostEntry {
-                        name: c.name().to_string(),
-                        addrs: c.networks().iter().map(|n| n.addr()).collect(),
-                        stale: false,
-                    };
-                    (0, h.local_index, h.cs.peer_cert.fingerprint.clone(), entry)
-                })
-                .collect()
-        };
-        b.clock += 1;
-        let clock = b.clock;
-        b.seen.retain(|fp, _| peers.iter().any(|p| p.2 == *fp));
-        for p in &mut peers {
-            p.0 = *b.seen.entry(p.2.clone()).or_insert(clock);
-        }
-        // Newest first; the local index only makes ties deterministic.
-        peers.sort_by(|x, y| y.0.cmp(&x.0).then(x.1.cmp(&y.1)));
+        let pool = pki.ca_pool();
+        let own = pki.vpn_addrs();
+        // The usable winners, each under its own name, the latest
+        // `(nb, fp32)` first: it takes a name several claim.
+        let mut winners: Vec<&BookEntry> = book
+            .entries()
+            .filter(|e| e.host_name().is_some() && !own.contains(&e.addr()))
+            .filter(|e| {
+                book.resolve_usable(pool, e.addr(), unix)
+                    .is_some_and(|w| w.meta() == e.meta())
+            })
+            .collect();
+        winners.sort_by(|x, y| {
+            let (x, y) = (x.meta(), y.meta());
+            (y.nb, y.fp32).cmp(&(x.nb, x.fp32))
+        });
+        let unix_i = i64::try_from(unix).unwrap_or(i64::MAX);
+        let next_change = book
+            .entries()
+            .flat_map(|e| [e.meta().nb, e.meta().na])
+            .filter(|&t| t > unix_i)
+            .min()
+            .map_or(u64::MAX, |t| u64::try_from(t).unwrap_or(u64::MAX));
         // Without our own alias on the TUN, alias AAAA answers (ours or a
         // peer's) would send IPv6 out the underlay instead of the tunnel.
         let local_alias = self.node.local_alias();
-        let aliases = pki.overlay().aliases();
-        let with_aliases = |mut h: HostEntry| {
+        let peers = winners.into_iter().map(|e| {
+            let mut addrs = vec![e.addr()];
             if local_alias.is_some() {
-                let extra: Vec<IpAddr> = aliases.aliases_of(&h.addrs).collect();
-                h.addrs.extend(extra);
+                addrs.extend(e.alias().map(IpAddr::V6));
             }
-            h
-        };
-        let me = with_aliases(HostEntry {
-            name: pki.certificate().name().to_string(),
-            addrs: pki.vpn_addrs().to_vec(),
-            stale: false,
+            HostEntry {
+                name: e.cert().name().to_string(),
+                addrs,
+            }
         });
+        let mut me_addrs = pki.vpn_addrs().to_vec();
+        if local_alias.is_some() {
+            let extra: Vec<IpAddr> = pki.overlay().aliases().aliases_of(&me_addrs).collect();
+            me_addrs.extend(extra);
+        }
+        let me = HostEntry {
+            name: pki.certificate().name().to_string(),
+            addrs: me_addrs,
+        };
         let mut networks = pki.vpn_networks().to_vec();
         networks.extend(local_alias.map(ipnet::IpNet::V6));
         b.serial = b.serial.wrapping_add(1).max(1);
-        // Tunnels before kept certificates.
-        let (found, kept) = self.node.found_names(now);
-        let ix = Index::build(
-            Some(me),
-            &networks,
-            peers.into_iter().map(|p| p.3).chain(kept).map(with_aliases),
-            b.serial,
+        let mut ix = Index::build(Some(me), &networks, peers, b.serial);
+        ix.set_unsynced(!synced);
+        tracing::debug!(
+            names = ix.len(),
+            serial = b.serial,
+            synced,
+            "DNS index rebuilt"
         );
-        tracing::debug!(names = ix.len(), serial = b.serial, "DNS index rebuilt");
         self.index.store(Arc::new(ix));
-        b.generation = generation;
-        b.found = found;
+        b.book = Some(book);
         b.pki = Some(pki);
+        b.synced = synced;
+        b.at = unix;
+        b.next_change = next_change;
     }
 
-    /// Handles one DNS query from `client`, writing the reply into `out` or
-    /// holding it up to [`HOLD`] while an asynchronous certificate lookup is
-    /// in flight. Drops queries exceeding [`QUERY_RATE`].
+    /// Handles one DNS query from `client`, writing the reply into `out` at
+    /// once. Drops queries exceeding [`QUERY_RATE`].
     pub fn handle_query(
         &self,
         now: Now,
@@ -235,42 +211,10 @@ impl NodeDns {
         }
         self.refresh(now);
         let ix = self.index.load();
-        if let Some(host) = unknown_host(&self.zone, &ix, msg)
-            && let Some(asked) = self.node.look_up(now, &host)
-            && now.mono < asked + HOLD
-        {
-            let mut t = self.held.lock();
-            let n = t.clients.get(&client).copied().unwrap_or(0);
-            if t.total < MAX_HELD && n < MAX_HELD_PER_CLIENT {
-                t.total += 1;
-                t.clients.insert(client, n + 1);
-                return Handled::Held(Held {
-                    client,
-                    msg: msg.to_vec(),
-                    transport,
-                    deadline: asked + HOLD,
-                    table: self.held.clone(),
-                });
-            }
-        }
         if answer(&self.zone, &ix, msg, transport, out) {
             Handled::Answered
         } else {
             Handled::Ignore
         }
-    }
-
-    /// Resolves `held` into `out` once a fresh entry appears or its deadline
-    /// expires; returns false if still waiting. Safe to call after a reload.
-    pub fn settle(&self, now: Now, held: &Held, out: &mut Vec<u8>) -> bool {
-        self.refresh(now);
-        let ix = self.index.load();
-        if now.mono < held.deadline && unknown_host(&self.zone, &ix, &held.msg).is_some() {
-            return false;
-        }
-        // It parsed as a query when it was held, so it gets an answer.
-        let answered = answer(&self.zone, &ix, &held.msg, held.transport, out);
-        debug_assert!(answered);
-        true
     }
 }

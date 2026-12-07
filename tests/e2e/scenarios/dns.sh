@@ -75,7 +75,7 @@ scenario_main() {
 	check "PTR $B" dns_has lighthouse "$L" "$B" PTR "^answer PTR .* phone\.roam\.$Z\.\$"
 	check "unknown name: NXDOMAIN" dns_has lighthouse "$L" "tablet.roam.$Z" A "^status NXDOMAIN aa\$"
 	check "NXDOMAIN carries the zone SOA" dns_has lighthouse "$L" "tablet.roam.$Z" A \
-		"^authority SOA $Z\. lighthouse\.$Z\. hostmaster\.$Z\. [0-9]+ 3600 600 86400 30\$"
+		"^authority SOA $Z\. lighthouse\.$Z\. hostmaster\.$Z\. [0-9]+ 3600 600 86400 5\$"
 	check "unknown overlay address: PTR NXDOMAIN" dns_has lighthouse "$L" "$OVL_NET.77" PTR "^status NXDOMAIN aa\$"
 	check "known name without TXT: NODATA" dns_has lighthouse "$L" "phone.roam.$Z" TXT "^status NOERROR aa\$"
 	check "NODATA has no answer" not dns_has lighthouse "$L" "phone.roam.$Z" TXT "^answer"

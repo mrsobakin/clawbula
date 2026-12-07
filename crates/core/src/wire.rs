@@ -276,10 +276,19 @@ inner_types! {
     /// `0x07`: punch request listing sender candidates for the receiver to
     /// probe in order to open its NAT.
     Punch = 0x07, "punch", true, false;
-    /// `0x08`: certificate lookup sent to a lighthouse (`node::lookup`).
-    CertLookup = 0x08, "cert_lookup", true, false;
-    /// `0x09`: full certificate returned in response to `CertLookup`.
-    CertFound = 0x09, "cert_found", true, false;
+    /// `0x08`: address book listing request (`codec::BookList`): one page of
+    /// a CA's entries below a cursor. Book messages travel only inside a
+    /// session; see `node::sync`.
+    BookList = 0x08, "book_list", true, false;
+    /// `0x09`: one page of a CA's listing (`codec::BookSummary`), answering
+    /// `BookList`.
+    BookSummary = 0x09, "book_summary", true, false;
+    /// `0x0A`: request for the book entries of up to 8 addresses
+    /// (`codec::BookGet`).
+    BookGet = 0x0A, "book_get", true, false;
+    /// `0x0B`: certificates and revocations (`codec::BookCerts`), answering
+    /// `BookGet` or pushed unsolicited (`clawbula book publish`).
+    BookCerts = 0x0B, "book_certs", true, false;
 }
 
 impl Inner {
@@ -548,12 +557,24 @@ mod tests {
     }
 
     #[test]
+    fn book_types_are_framed_roaming_control() {
+        for k in [
+            Inner::BookList,
+            Inner::BookSummary,
+            Inner::BookGet,
+            Inner::BookCerts,
+        ] {
+            assert!(k.is_framed() && !k.is_data() && k.roams(), "{}", k.name());
+        }
+    }
+
+    #[test]
     fn inner_types() {
         for b in 0..=255u8 {
             let t = Inner::from_byte(b);
             match b {
                 0x40..=0x4f | 0x60..=0x6f => assert_eq!(t, Some(Inner::Ip)),
-                1..=9 => assert_eq!(t.and_then(Inner::byte), Some(b)),
+                1..=0x0B => assert_eq!(t.and_then(Inner::byte), Some(b)),
                 _ => assert_eq!(t, None, "{b:#x} is reserved"),
             }
         }

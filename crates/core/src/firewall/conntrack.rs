@@ -196,6 +196,19 @@ impl Conntrack {
         }
     }
 
+    /// Removes every entry of peer `peer` (a [`super::peer_id`]), locking one
+    /// shard at a time. Returns how many were removed.
+    pub fn remove_peer(&self, peer: u64) -> usize {
+        let mut removed = 0;
+        for s in self.shards.iter() {
+            let mut s = s.0.lock();
+            let before = s.map.len();
+            s.map.retain(|k, _| k.peer != peer);
+            removed += before - s.map.len();
+        }
+        removed
+    }
+
     /// Removes entries expired at `now`, locking one shard at a time.
     pub fn purge_expired(&self, now: Instant) -> usize {
         let mut removed = 0;

@@ -24,6 +24,8 @@ pub enum Sent {
     Junk,
     PathProbe,
     PathProbeReply,
+    /// An address book sync message (sent directly).
+    Book(crate::wire::Inner),
 }
 
 thread_local! {

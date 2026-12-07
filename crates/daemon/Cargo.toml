@@ -13,6 +13,7 @@ path = "src/main.rs"
 clawbula-core.workspace = true
 clawbula-net.workspace = true
 clap.workspace = true
+hex.workspace = true
 libc.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

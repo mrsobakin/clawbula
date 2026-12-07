@@ -42,11 +42,23 @@ impl ConnManager {
 
 impl Node {
     /// Returns `Some(reason)` if the peer's certificate should disconnect the
-    /// session. Blocklisted peers are always dropped; other validation errors
-    /// only drop when `pki.disconnect_invalid` is set.
+    /// session. Blocklisted peers, peers whose issuing CA left the pool or is
+    /// outside its validity window (an expired CA: no timer drops its book
+    /// partition, so this periodic check is what evicts its sessions), and
+    /// certificates the address book has superseded with another key or
+    /// revoked (read from the published snapshot, without `control`), are
+    /// always dropped; other validation errors only drop when
+    /// `pki.disconnect_invalid` is set.
     pub(crate) fn is_invalid_certificate(&self, now: Now, hi: &Session) -> Option<&'static str> {
         let pki = self.pki.load();
         let peer = &hi.cs.peer_cert;
+        let book = self.book.load();
+        if let Some(why) =
+            super::book_io::superseded(book.resolve(pki.state.ca_pool(), hi.vpn_addrs[0]), hi)
+        {
+            tracing::debug!(peer = %hi.peer(), fingerprint = %peer.fingerprint, reason = why, "the address book displaced the peer certificate");
+            return Some(why);
+        }
         match pki
             .state
             .ca_pool()
@@ -56,6 +68,10 @@ impl Node {
             Err(CertError::BlockListed) => {
                 tracing::debug!(peer = %hi.peer(), fingerprint = %peer.fingerprint, "peer certificate is blocklisted");
                 Some("certificate blocklisted")
+            }
+            Err(e @ (CertError::CaNotFound | CertError::RootExpired | CertError::NoIssuer)) => {
+                tracing::info!(peer = %hi.peer(), error = %e, fingerprint = %peer.fingerprint, "peer certificate issuer is no longer trusted");
+                Some("issuer no longer trusted")
             }
             Err(e) => {
                 if pki.state.disconnect_invalid() {

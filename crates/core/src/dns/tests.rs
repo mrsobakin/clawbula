@@ -254,7 +254,6 @@ fn host(name: &str, addrs: &[&str]) -> HostEntry {
     HostEntry {
         name: name.to_string(),
         addrs: addrs.iter().map(|a| ip(a)).collect(),
-        stale: false,
     }
 }
 
@@ -564,7 +563,8 @@ fn negative_answers_carry_the_soa() {
     let check_soa = |r: &Resp, owner: &str| {
         let (o, soa) = r.neg_soa().expect("SOA in authority");
         assert_eq!(o.to_ascii_lowercase(), owner);
-        assert_eq!(soa.ttl, 30);
+        // Negative caching is capped (`MAX_NEGATIVE_TTL`), below `dns.ttl`.
+        assert_eq!(soa.ttl, 5);
         let Data::Soa {
             mname,
             rname,
@@ -576,7 +576,7 @@ fn negative_answers_carry_the_soa() {
         };
         assert_eq!(mname, "lighthouse.mynet.internal.");
         assert_eq!(rname, "hostmaster.mynet.internal.");
-        assert_eq!((*serial, *minimum), (7, 30));
+        assert_eq!((*serial, *minimum), (7, 5));
         assert!(r.answer.is_empty() && r.aa());
     };
     let r = ask(&z, &ix, &q("tablet.roam.mynet.internal", TYPE_A));
@@ -600,6 +600,50 @@ fn negative_answers_carry_the_soa() {
     // Names that could never be a host: NXDOMAIN.
     let r = ask(&z, &ix, &q("not a dns name.mynet.internal", TYPE_A));
     assert_eq!(r.rcode(), RCODE_NXDOMAIN);
+}
+
+/// A miss is often transient (a certificate the book syncs a moment
+/// later), so resolvers may cache it for [`MAX_NEGATIVE_TTL`] seconds at
+/// most, and never longer than `dns.ttl`; positive answers keep `dns.ttl`.
+#[test]
+fn negative_caching_is_capped() {
+    let ix = index();
+    let soa_of = |r: &Resp| {
+        let (_, soa) = r.neg_soa().expect("SOA in authority");
+        let Data::Soa { minimum, .. } = soa.data else {
+            panic!()
+        };
+        (soa.ttl, minimum)
+    };
+    let with_ttl = |secs| {
+        Zone::from_config(&DnsConfig {
+            suffix: Z.to_string(),
+            ttl: Duration::from_secs(secs),
+            ..DnsConfig::default()
+        })
+    };
+    let default = Zone::from_config(&DnsConfig {
+        suffix: Z.to_string(),
+        ..DnsConfig::default()
+    });
+    assert_eq!(default.ttl, 60, "the default dns.ttl");
+    for (z, want) in [(default, 5), (with_ttl(2), 2), (with_ttl(5), 5)] {
+        assert!(want <= MAX_NEGATIVE_TTL && z.negative_ttl() == want);
+        let r = ask(&z, &ix, &q("nobody.mynet.internal", TYPE_A));
+        assert_eq!(r.rcode(), RCODE_NXDOMAIN);
+        assert_eq!(soa_of(&r), (want, want), "NXDOMAIN, ttl {}", z.ttl);
+        let r = ask(&z, &ix, &q("phone.roam.mynet.internal", TYPE_AAAA));
+        assert_eq!(r.rcode(), RCODE_NOERROR);
+        assert_eq!(soa_of(&r), (want, want), "NODATA, ttl {}", z.ttl);
+        // Positive answers, and the SOA asked for itself, keep `dns.ttl`.
+        let r = ask(&z, &ix, &q("laptop.roam.mynet.internal", TYPE_A));
+        assert_eq!(r.answer[0].ttl, z.ttl);
+        let r = ask(&z, &ix, &q("mynet.internal", TYPE_SOA));
+        let Data::Soa { minimum, .. } = r.answer[0].data else {
+            panic!()
+        };
+        assert_eq!((r.answer[0].ttl, minimum), (z.ttl, want));
+    }
 }
 
 #[test]
@@ -894,36 +938,6 @@ fn nested_names_collide_like_shared_names() {
 }
 
 #[test]
-fn unknown_names_are_looked_up_once() {
-    let z = zone(Z);
-    let unknown = |ix: &Index, name: &str| unknown_host(&z, ix, &q(name, TYPE_A).bytes());
-    let none = Index::default();
-    assert_eq!(
-        unknown(&none, "a.immich.docker.mynet.internal").as_deref(),
-        Some("a.immich.docker")
-    );
-    assert_eq!(
-        unknown(&none, "docker.mynet.internal").as_deref(),
-        Some("docker")
-    );
-    assert_eq!(unknown(&none, "mynet.internal"), None);
-    assert_eq!(unknown(&none, "docker.example.com"), None);
-    let ix = Index::build(None, &[], [host("docker", &["10.0.0.4"])], 1);
-    assert_eq!(unknown(&ix, "a.immich.docker.mynet.internal"), None);
-    assert_eq!(
-        unknown(&ix, "docker.x.mynet.internal").as_deref(),
-        Some("docker.x")
-    );
-    // Empty non-terminals are known.
-    let ix = Index::build(None, &[], [host("laptop.roam", &["10.0.0.2"])], 1);
-    assert_eq!(unknown(&ix, "roam.mynet.internal"), None);
-    assert_eq!(
-        unknown(&ix, "x.roam.mynet.internal").as_deref(),
-        Some("x.roam")
-    );
-}
-
-#[test]
 fn edns_echo_badvers_and_truncation() {
     let (z, ix) = (zone(Z), index());
     let r = ask(&z, &ix, &q("laptop.roam.mynet.internal", TYPE_A).edns(4096));
@@ -1051,8 +1065,28 @@ fn queries_are_rate_limited_per_client() {
     assert_eq!(stats.get(&stats.dns_queries_limited), 200 - burst - per_sec);
 }
 
+/// Answers a query from `d` at `now` (every query is answered at once).
+fn ask_now(d: &NodeDns, now: crate::time::Now, name: &str, t: u16) -> Resp {
+    let mut out = Vec::new();
+    let client = "10.1.0.7".parse().unwrap();
+    let h = d.handle_query(now, client, &q(name, t).bytes(), Transport::Udp, &mut out);
+    assert!(
+        matches!(h, Handled::Answered),
+        "{name} not answered at once"
+    );
+    decode(&out)
+}
+
+fn suffixed() -> DnsConfig {
+    DnsConfig {
+        enabled: true,
+        suffix: "mynet.internal".into(),
+        ..DnsConfig::default()
+    }
+}
+
 #[test]
-fn lighthouse_answers_for_registered_hosts() {
+fn names_resolve_from_the_synced_book() {
     use crate::node::sim::{Ca, Sim, node_cfg};
     use std::sync::Arc;
 
@@ -1062,7 +1096,8 @@ fn lighthouse_answers_for_registered_hosts() {
     let (ml, _) = ca.host("lighthouse", &["10.0.0.100/24"], &[], &[]);
     let (ma, _) = ca.host("laptop.roam", &["10.0.0.1/24"], &[], &[]);
     let (mb, _) = ca.host("Phone.Roam", &["10.0.0.2/24"], &[], &[]);
-    let (mc, _) = ca.host("laptop.roam", &["10.0.0.3/24"], &[], &[]);
+    // A later certificate claiming the laptop's name.
+    let (mc, _) = ca.host_nb("laptop.roam", &["10.0.0.3/24"], ca.not_before + 10);
     let addr_l = sim.alloc_addr();
     let lh = ip("10.0.0.100");
     let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
@@ -1071,108 +1106,71 @@ fn lighthouse_answers_for_registered_hosts() {
     let a = sim.add_node("a", &yn, ma);
     let b = sim.add_node("b", &yn, mb);
 
-    let cfg = DnsConfig {
-        enabled: true,
-        suffix: "mynet.internal".into(),
-        ..DnsConfig::default()
-    };
+    let cfg = suffixed();
     let dns = NodeDns::new(Arc::clone(sim.node(l)), &cfg);
-    // The simulator's clock: its certificates are valid by it.
-    let query = |d: &NodeDns, now: crate::time::Now, name: &str, t: u16| {
-        let mut out = Vec::new();
-        let client = "10.1.0.7".parse().unwrap();
-        let h = d.handle_query(now, client, &q(name, t).bytes(), Transport::Udp, &mut out);
-        assert!(matches!(h, Handled::Answered));
-        decode(&out)
-    };
-    // Before anyone registered, the lighthouse knows only itself.
-    let r = query(&dns, sim.now, "lighthouse.mynet.internal", TYPE_A);
+    // A lighthouse has no lighthouse to sync with: it is synced at once,
+    // and before anyone registered knows only itself.
+    assert!(sim.node(l).book_synced());
+    let r = ask_now(&dns, sim.now, "lighthouse.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![lh]);
-    let r = query(&dns, sim.now, "lighthouse.mynet.internal", TYPE_AAAA);
+    let r = ask_now(&dns, sim.now, "lighthouse.mynet.internal", TYPE_AAAA);
     assert_eq!(r.addrs(), vec![ip("fc00:a::a00:64")]);
-    let r = query(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
+    let r = ask_now(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
     assert_eq!(r.rcode(), RCODE_NXDOMAIN);
 
     sim.tick();
     assert!(sim.tunnel(a, l) && sim.tunnel(b, l));
-    let r = query(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
+    let r = ask_now(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.1")]);
-    let r = query(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_AAAA);
+    let r = ask_now(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_AAAA);
     assert_eq!(r.addrs(), vec![ip("fc00:a::a00:1")]);
     // The alias's PTR is in the reverse zone of our own alias's network.
-    let r = query(&dns, sim.now, &ip6_arpa("fc00:a::a00:1"), TYPE_PTR);
+    let r = ask_now(&dns, sim.now, &ip6_arpa("fc00:a::a00:1"), TYPE_PTR);
     assert_eq!(
         r.answer[0].data,
         Data::Name("laptop.roam.mynet.internal.".into())
     );
-    let r = query(&dns, sim.now, "PHONE.roam.mynet.internal", TYPE_A);
+    let r = ask_now(&dns, sim.now, "PHONE.roam.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.2")]);
-    let r = query(&dns, sim.now, "2.0.0.10.in-addr.arpa", TYPE_PTR);
+    let r = ask_now(&dns, sim.now, "2.0.0.10.in-addr.arpa", TYPE_PTR);
     assert_eq!(
         r.answer[0].data,
         Data::Name("phone.roam.mynet.internal.".into())
     );
 
-    // A normal node knows the hosts it has tunnels with and looks the
-    // others up: the query waits while the lighthouse sends the
-    // certificate, which the node verifies itself.
+    // A normal node synced the lighthouse's book: it knows every host,
+    // tunnel or not, from certificates it verified itself.
+    assert!(sim.node(b).book_synced());
+    assert!(!sim.tunnel(b, a));
     let dns_b = NodeDns::new(Arc::clone(sim.node(b)), &cfg);
-    let r = query(&dns_b, sim.now, "lighthouse.mynet.internal", TYPE_A);
+    let r = ask_now(&dns_b, sim.now, "lighthouse.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![lh]);
-    let held = |d: &NodeDns, now: crate::time::Now, name: &str| {
-        let client = "10.1.0.7".parse().unwrap();
-        let msg = q(name, TYPE_A).bytes();
-        match d.handle_query(now, client, &msg, Transport::Udp, &mut Vec::new()) {
-            Handled::Held(h) => h,
-            _ => panic!("{name} not held"),
-        }
-    };
-    // A name below the host's, at any depth, finds the host: the
-    // lighthouse answers with the certificate covering it, which answers
-    // the held query, and the next one right away.
-    let h = held(&dns_b, sim.now, "a.b.laptop.roam.mynet.internal");
-    let mut out = Vec::new();
-    assert!(!dns_b.settle(sim.now, &h, &mut out));
-    sim.tick();
-    assert!(dns_b.settle(sim.now, &h, &mut out));
-    assert_eq!(decode(&out).addrs(), vec![ip("10.0.0.1")]);
-    let r = query(&dns_b, sim.now, "a.b.laptop.roam.mynet.internal", TYPE_A);
+    // A name below the host's, at any depth, finds the host.
+    let r = ask_now(&dns_b, sim.now, "a.b.laptop.roam.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.1")]);
-    let r = query(&dns_b, sim.now, "laptop.roam.mynet.internal", TYPE_A);
-    assert_eq!(r.addrs(), vec![ip("10.0.0.1")]);
-    // Looked-up certificates get their alias too.
-    let r = query(&dns_b, sim.now, "laptop.roam.mynet.internal", TYPE_AAAA);
+    let r = ask_now(&dns_b, sim.now, "laptop.roam.mynet.internal", TYPE_AAAA);
     assert_eq!(r.addrs(), vec![ip("fc00:a::a00:1")]);
-    let r = query(&dns_b, sim.now, "1.0.0.10.in-addr.arpa", TYPE_PTR);
+    let r = ask_now(&dns_b, sim.now, "1.0.0.10.in-addr.arpa", TYPE_PTR);
     assert_eq!(
         r.answer[0].data,
         Data::Name("laptop.roam.mynet.internal.".into())
     );
-    // A name nobody has: looked up, and no such name at the deadline.
-    let h = held(&dns_b, sim.now, "nobody.mynet.internal");
-    sim.tick();
-    assert!(!dns_b.settle(sim.now, &h, &mut out));
-    let deadline = sim.now.advance(HOLD);
-    assert!(!dns_b.settle(sim.now.advance(HOLD / 2), &h, &mut out));
-    assert!(dns_b.settle(deadline, &h, &mut out));
-    assert_eq!(decode(&out).rcode(), RCODE_NXDOMAIN);
-    let r = query(&dns_b, deadline, "nobody.mynet.internal", TYPE_A);
-    assert_eq!(r.rcode(), RCODE_NXDOMAIN);
 
-    // A second host with the same name registers later and takes it over.
+    // A later certificate for the name registers: it takes the name over,
+    // on the lighthouse at once and on `b` once synced.
     let c = sim.add_node("c", &yn, mc);
     sim.tick();
     assert!(sim.tunnel(c, l));
-    let r = query(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
+    let r = ask_now(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.3")]);
-    // Both keep rekeying their tunnels to the lighthouse (their updates
-    // are traffic); the name does not move with the new sessions.
+    // Rekeys and keepalives do not move the name; `b` picks the change up
+    // from the lighthouse's advertised digest.
     for _ in 0..300 {
         sim.advance(
             std::time::Duration::from_secs(1),
             std::time::Duration::from_secs(1),
         );
-        let r = query(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
+        let r = ask_now(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
         assert_eq!(r.addrs(), vec![ip("10.0.0.3")]);
     }
     assert!(
@@ -1182,13 +1180,20 @@ fn lighthouse_answers_for_registered_hosts() {
             .load(std::sync::atomic::Ordering::Relaxed)
             >= 2
     );
-    assert!(
-        sim.node(c)
-            .stats
-            .rekeys_started
-            .load(std::sync::atomic::Ordering::Relaxed)
-            >= 2
-    );
+    // A miss for a name nobody has is NXDOMAIN at once; `b` caught up
+    // with the lighthouse through the advertised digests alone.
+    let r = ask_now(&dns_b, sim.now, "nobody.mynet.internal", TYPE_A);
+    assert_eq!(r.rcode(), RCODE_NXDOMAIN);
+    let r = ask_now(&dns_b, sim.now, "laptop.roam.mynet.internal", TYPE_A);
+    assert_eq!(r.addrs(), vec![ip("10.0.0.3")]);
+
+    // The tunnel to c goes away: the name stays with c (the book keeps
+    // its certificate, which outranks the laptop's).
+    let now = sim.now;
+    let vc = sim.nodes[c].vpn;
+    sim.with_node(l, |n, _, out| assert!(n.close_tunnel(now, vc, out)));
+    let r = ask_now(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
+    assert_eq!(r.addrs(), vec![ip("10.0.0.3")]);
     let other = NodeDns::new(
         Arc::clone(sim.node(l)),
         &DnsConfig {
@@ -1196,15 +1201,197 @@ fn lighthouse_answers_for_registered_hosts() {
             ..cfg.clone()
         },
     );
-    let r = query(&other, sim.now, "phone.roam.other.lan", TYPE_A);
+    let r = ask_now(&other, sim.now, "phone.roam.other.lan", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.2")]);
+}
 
-    // The tunnel to c goes away: the older laptop is back.
-    let now = sim.now;
-    let vc = sim.nodes[c].vpn;
-    sim.with_node(l, |n, _, out| assert!(n.close_tunnel(now, vc, out)));
-    let r = query(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
+#[test]
+fn cold_boot_answers_servfail_until_synced() {
+    use crate::node::sim::{Ca, Sim, node_cfg};
+    use std::sync::Arc;
+
+    let mut sim = Sim::new();
+    let ca = Ca::new(sim.now);
+    let (ml, _) = ca.host("lighthouse", &["10.0.0.100/24"], &[], &[]);
+    let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+    let (mb, _) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+    let (mc, _) = ca.host("c", &["10.0.0.3/24"], &[], &[]);
+    let addr_l = sim.alloc_addr();
+    let lh = ip("10.0.0.100");
+    let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
+    let yn = node_cfg(&[(lh, addr_l)], &[lh], "");
+    let l = sim.add_node_at("lh", &yl, ml, addr_l);
+    let a = sim.add_node("a", &yn, ma);
+    let c = sim.add_node("c", &yn, mc);
+    let cfg = suffixed();
+
+    // Before the first sync: misses are SERVFAIL (a stub resolver must not
+    // cache them), what we know is answered.
+    let dns_c = NodeDns::new(Arc::clone(sim.node(c)), &cfg);
+    assert!(!sim.node(c).book_synced());
+    let r = ask_now(&dns_c, sim.now, "a.mynet.internal", TYPE_A);
+    assert_eq!(r.rcode(), RCODE_SERVFAIL);
+    assert!(!r.aa());
+    let r = ask_now(&dns_c, sim.now, "1.0.0.10.in-addr.arpa", TYPE_PTR);
+    assert_eq!(r.rcode(), RCODE_SERVFAIL);
+    let r = ask_now(&dns_c, sim.now, "c.mynet.internal", TYPE_A);
+    assert_eq!(r.addrs(), vec![ip("10.0.0.3")]);
+
+    // The walk against the lighthouse syncs the book: `a` resolves without
+    // a tunnel to it.
+    sim.tick();
+    assert!(sim.tunnel(a, l) && sim.tunnel(c, l) && !sim.tunnel(c, a));
+    assert!(sim.node(c).book_synced());
+    let r = ask_now(&dns_c, sim.now, "a.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.1")]);
+
+    // A node whose walks never get through stays unsynced until
+    // `book.sync_timeout`, then answers NXDOMAIN for what it never learned.
+    sim.drop_fn = Some(Box::new(|d| {
+        matches!(
+            crate::wiretap::kind(&d.data),
+            Some(crate::wiretap::Sent::Book(_))
+        )
+    }));
+    let yb = node_cfg(&[(lh, addr_l)], &[lh], "[book]\nsync_timeout = \"5s\"\n");
+    let b = sim.add_node("b", &yb, mb);
+    let dns_b = NodeDns::new(Arc::clone(sim.node(b)), &cfg);
+    sim.tick();
+    assert!(sim.tunnel(b, l));
+    let r = ask_now(&dns_b, sim.now, "a.mynet.internal", TYPE_A);
+    assert_eq!(r.rcode(), RCODE_SERVFAIL);
+    sim.advance(Duration::from_secs(6), Duration::from_millis(500));
+    assert!(sim.node(b).book_synced());
+    let r = ask_now(&dns_b, sim.now, "a.mynet.internal", TYPE_A);
+    assert_eq!(r.rcode(), RCODE_NXDOMAIN);
+    let (_, soa) = r.neg_soa().expect("SOA in authority");
+    assert!(
+        soa.ttl <= MAX_NEGATIVE_TTL,
+        "a transient miss is cached briefly"
+    );
+}
+
+#[test]
+fn revocations_and_blocklists_remove_names_at_once() {
+    use crate::cert::TbsCertificate;
+    use crate::node::sim::{Ca, Sim, merged, node_cfg};
+    use std::sync::Arc;
+
+    let mut sim = Sim::new();
+    let ca = Ca::new(sim.now);
+    let (ml, _) = ca.host("lighthouse", &["10.0.0.100/24"], &[], &[]);
+    let (ma, cert_a) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+    let (mb, _) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+    let (mp, cert_p) = ca.host("phone", &["10.0.0.4/24"], &[], &[]);
+    let addr_l = sim.alloc_addr();
+    let lh = ip("10.0.0.100");
+    let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
+    let yn = node_cfg(&[(lh, addr_l)], &[lh], "");
+    let l = sim.add_node_at("lh", &yl, ml, addr_l);
+    let a = sim.add_node("a", &yn, ma);
+    let _p = sim.add_node("p", &yn, mp);
+    let b = sim.add_node("b", &yn, mb);
+    sim.tick();
+    assert!(sim.tunnel(a, l) && sim.tunnel(b, l));
+    let cfg = suffixed();
+    let dns_b = NodeDns::new(Arc::clone(sim.node(b)), &cfg);
+    let dns_l = NodeDns::new(Arc::clone(sim.node(l)), &cfg);
+    assert_eq!(
+        ask_now(&dns_b, sim.now, "a.mynet.internal", TYPE_A).addrs(),
+        vec![ip("10.0.0.1")]
+    );
+    assert_eq!(
+        ask_now(&dns_b, sim.now, "phone.mynet.internal", TYPE_A).addrs(),
+        vec![ip("10.0.0.4")]
+    );
+
+    // `b` publishes a key-less revocation of `a`: gone from its DNS at
+    // once, and from the lighthouse's (pushed to it).
+    let rev = TbsCertificate {
+        name: "a".into(),
+        networks: vec!["10.0.0.1/24".parse().unwrap()],
+        not_before: cert_a.not_before() + 5,
+        not_after: ca.not_after,
+        public_key: Vec::new(),
+        ..Default::default()
+    }
+    .sign(Some(&ca.ca.cert), &ca.ca.private_key)
+    .unwrap();
+    let report = sim
+        .with_node(b, |n, now, out| {
+            n.book_publish(now, &[rev.marshal()], false, out)
+        })
+        .unwrap();
+    assert_eq!(report.entries[0].outcome, "revoked");
+    assert_eq!(report.pushed_to, vec![lh]);
+    let r = ask_now(&dns_b, sim.now, "a.mynet.internal", TYPE_A);
+    assert_eq!(r.rcode(), RCODE_NXDOMAIN);
+    let r = ask_now(&dns_l, sim.now, "a.mynet.internal", TYPE_A);
+    assert_eq!(r.rcode(), RCODE_NXDOMAIN);
+    assert!(!sim.tunnel(l, a), "the lighthouse evicted the revoked peer");
+
+    // A reload blocklisting the phone: its name is gone from the new
+    // node's DNS at once (not at its certificate's expiry).
+    let cfg_b = merged(
+        &yn,
+        &format!("[pki]\nblocklist = [\"{}\"]\n", cert_p.fingerprint()),
+    );
+    let material = sim.nodes[b].material.clone();
+    sim.rebuild(b, &cfg_b, material).unwrap();
+    let dns_b = NodeDns::new(Arc::clone(sim.node(b)), &cfg);
+    let r = ask_now(&dns_b, sim.now, "phone.mynet.internal", TYPE_A);
+    assert_eq!(r.rcode(), RCODE_NXDOMAIN);
+    let r = ask_now(&dns_b, sim.now, "4.0.0.10.in-addr.arpa", TYPE_PTR);
+    assert_eq!(r.rcode(), RCODE_NXDOMAIN);
+    // Witness: the entry is still in the book, only not usable.
+    assert!(
+        sim.node(b)
+            .book_snapshot()
+            .get(ca.ca.cert.ca_id(), ip("10.0.0.4"))
+            .is_some()
+    );
+}
+
+/// No query is held: a miss is NXDOMAIN at once, cached briefly, and the
+/// name resolves once the book syncs it through the lighthouse's advert.
+#[test]
+fn a_miss_is_answered_at_once_and_resolves_once_synced() {
+    use crate::node::sim::{Ca, Sim, node_cfg};
+    use std::sync::Arc;
+
+    let mut sim = Sim::new();
+    let ca = Ca::new(sim.now);
+    let (ml, _) = ca.host("lighthouse", &["10.0.0.100/24"], &[], &[]);
+    let (mb, _) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
+    let (md, _) = ca.host("d", &["10.0.0.4/24"], &[], &[]);
+    let addr_l = sim.alloc_addr();
+    let lh = ip("10.0.0.100");
+    let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
+    let yn = node_cfg(&[(lh, addr_l)], &[lh], "");
+    let l = sim.add_node_at("lh", &yl, ml, addr_l);
+    let b = sim.add_node("b", &yn, mb);
+    sim.tick();
+    assert!(sim.tunnel(b, l) && sim.node(b).book_synced());
+    let dns_b = NodeDns::new(Arc::clone(sim.node(b)), &suffixed());
+    // `d` registers with the lighthouse; `b` has not heard of it yet.
+    let _d = sim.add_node("d", &yn, md);
+    let mut missed = false;
+    for _ in 0..120 {
+        if sim.node(b).book_snapshot().len() == 3 {
+            break;
+        }
+        let r = ask_now(&dns_b, sim.now, "d.mynet.internal", TYPE_A);
+        assert_eq!(r.rcode(), RCODE_NXDOMAIN, "no hold, no SERVFAIL");
+        let (_, soa) = r.neg_soa().expect("SOA in authority");
+        assert!(soa.ttl <= MAX_NEGATIVE_TTL);
+        missed = true;
+        sim.advance(Duration::from_millis(500), Duration::from_millis(100));
+    }
+    assert!(missed, "witness: the miss was answered before the sync");
+    assert_eq!(sim.node(l).book_snapshot().len(), 3);
+    assert_eq!(sim.node(b).book_snapshot().len(), 3, "b synced d");
+    let r = ask_now(&dns_b, sim.now, "d.mynet.internal", TYPE_A);
+    assert_eq!(r.addrs(), vec![ip("10.0.0.4")]);
 }
 
 /// The `ip6.arpa` name of `addr`.
@@ -1218,174 +1405,6 @@ fn ip6_arpa(addr: &str) -> String {
         .collect();
     labels.reverse();
     format!("{}.ip6.arpa", labels.join("."))
-}
-
-#[test]
-fn stale_names_are_looked_up_again() {
-    use crate::node::lookup::{FRESH, NEGATIVE};
-    use crate::node::sim::{Ca, FW_ALLOW_ALL, Sim, node_cfg};
-    use std::sync::Arc;
-
-    let mut sim = Sim::new();
-    let ca = Ca::new(sim.now);
-    let (ml, _) = ca.host("lighthouse", &["10.0.0.100/24"], &[], &[]);
-    let (ma, _) = ca.host("laptop", &["10.0.0.1/24"], &[], &[]);
-    let (mb, _) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
-    let (mc, _) = ca.host("laptop", &["10.0.0.3/24"], &[], &[]);
-    let addr_l = sim.alloc_addr();
-    let lh = ip("10.0.0.100");
-    let yl = node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n");
-    let yn = node_cfg(&[(lh, addr_l)], &[lh], FW_ALLOW_ALL);
-    let l = sim.add_node_at("lh", &yl, ml, addr_l);
-    let a = sim.add_node("a", &yn, ma);
-    let b = sim.add_node("b", &yn, mb);
-    sim.tick();
-    assert!(sim.tunnel(a, l) && sim.tunnel(b, l));
-    let dns = NodeDns::new(Arc::clone(sim.node(b)), &DnsConfig::default());
-    // The address answered, or the query held.
-    let ask = |sim: &Sim| {
-        let mut out = Vec::new();
-        let client = "10.1.0.7".parse().unwrap();
-        let msg = q("laptop", TYPE_A).bytes();
-        match dns.handle_query(sim.now, client, &msg, Transport::Udp, &mut out) {
-            Handled::Answered => Ok(decode(&out).addrs()),
-            Handled::Held(h) => Err(h),
-            Handled::Ignore => panic!("ignored"),
-        }
-    };
-    let settle = |sim: &Sim, h: &Held| {
-        let mut out = Vec::new();
-        dns.settle(sim.now, h, &mut out)
-            .then(|| decode(&out).addrs())
-    };
-    let stale = |sim: &Sim| {
-        let kept = sim.node(b).found_names(sim.now).1;
-        kept.iter()
-            .find(|h| h.name == "laptop")
-            .expect("kept")
-            .stale
-    };
-    // Time passes as the driver refreshes the index, about once a second.
-    let pass = |sim: &mut Sim, d: Duration, each: &mut dyn FnMut(&mut Sim)| {
-        let mut left = d;
-        while !left.is_zero() {
-            let step = left.min(Duration::from_secs(1));
-            sim.advance(step, step);
-            dns.refresh(sim.now);
-            each(sim);
-            left -= step;
-        }
-    };
-
-    // A tunnel's name stays fresh however long the tunnel lives.
-    assert!((0..5).any(|_| sim.ping_pong(b, a, 1000, 2000)));
-    pass(&mut sim, FRESH * 2, &mut |sim| {
-        assert!(sim.ping_pong(b, a, 1000, 2000))
-    });
-    assert!(sim.tunnel(b, a));
-    assert!(!stale(&sim));
-    assert_eq!(ask(&sim).ok(), Some(vec![ip("10.0.0.1")]));
-
-    // It ends: fresh for FRESH from then, answered from the kept name.
-    let (now, va, vb) = (sim.now, sim.nodes[a].vpn, sim.nodes[b].vpn);
-    sim.with_node(b, |n, _, out| assert!(n.close_tunnel(now, va, out)));
-    sim.with_node(a, |n, _, out| assert!(n.close_tunnel(now, vb, out)));
-    dns.refresh(sim.now);
-    pass(&mut sim, FRESH - Duration::from_secs(1), &mut |_| {});
-    assert!(!sim.tunnel(b, a) && !stale(&sim));
-    assert_eq!(ask(&sim).ok(), Some(vec![ip("10.0.0.1")]));
-    pass(&mut sim, Duration::from_secs(1), &mut |_| {});
-    assert!(stale(&sim));
-
-    // Stale: looked up once, and a repeat waits for the same lookup; with
-    // no answer the stale name answers both at the deadline, and repeats
-    // right away.
-    let h = ask(&sim).expect_err("held");
-    sim.drop_fn = Some(Box::new(move |d| d.src == addr_l));
-    sim.tick();
-    sim.drop_fn = None;
-    sim.now = sim.now.advance(HOLD / 2);
-    let again = ask(&sim).expect_err("held");
-    assert_eq!(settle(&sim, &h), None);
-    sim.now = sim.now.advance(HOLD / 2);
-    assert_eq!(settle(&sim, &h), Some(vec![ip("10.0.0.1")]));
-    assert_eq!(settle(&sim, &again), Some(vec![ip("10.0.0.1")]));
-    assert_eq!(ask(&sim).ok(), Some(vec![ip("10.0.0.1")]));
-    assert!(stale(&sim));
-
-    // Once NEGATIVE is over, looked up again: the same certificate makes
-    // it fresh again.
-    pass(&mut sim, NEGATIVE, &mut |_| {});
-    let h = ask(&sim).expect_err("held");
-    sim.tick();
-    assert_eq!(settle(&sim, &h), Some(vec![ip("10.0.0.1")]));
-    assert!(!stale(&sim));
-    assert_eq!(ask(&sim).ok(), Some(vec![ip("10.0.0.1")]));
-    pass(&mut sim, FRESH - Duration::from_secs(1), &mut |_| {});
-    assert!(!stale(&sim));
-
-    // The laptop is replaced: the old one goes offline, and the
-    // lighthouse answers with the new host's certificate, which wins.
-    let addr_a = sim.nodes[a].addr;
-    sim.drop_fn = Some(Box::new(move |d| d.src == addr_a || d.dst == addr_a));
-    let now = sim.now;
-    sim.with_node(l, |n, _, out| assert!(n.close_tunnel(now, va, out)));
-    let c = sim.add_node("c", &yn, mc);
-    sim.tick();
-    assert!(sim.tunnel(c, l) && !sim.tunnel(l, a));
-    assert_eq!(ask(&sim).ok(), Some(vec![ip("10.0.0.1")]));
-    pass(&mut sim, Duration::from_secs(1), &mut |_| {});
-    assert!(stale(&sim));
-    let h = ask(&sim).expect_err("held");
-    sim.tick();
-    assert_eq!(settle(&sim, &h), Some(vec![ip("10.0.0.3")]));
-    assert!(!stale(&sim));
-    assert_eq!(ask(&sim).ok(), Some(vec![ip("10.0.0.3")]));
-}
-
-#[test]
-fn held_queries_are_bounded() {
-    use crate::node::sim::{Ca, Sim, node_cfg};
-    use std::sync::Arc;
-
-    let mut sim = Sim::new();
-    let ca = Ca::new(sim.now);
-    let (mb, _) = ca.host("b", &["10.0.0.2/24"], &[], &[]);
-    let lh = ip("10.0.0.100");
-    let addr_l = sim.alloc_addr();
-    let b = sim.add_node("b", &node_cfg(&[(lh, addr_l)], &[lh], ""), mb);
-    let dns = NodeDns::new(Arc::clone(sim.node(b)), &DnsConfig::default());
-    let now = sim.now;
-    let msg = q("nobody", TYPE_A).bytes();
-    let mut out = Vec::new();
-    let mut ask = |client: u8| {
-        let client = IpAddr::from([10, 1, 0, client]);
-        dns.handle_query(now, client, &msg, Transport::Udp, &mut out)
-    };
-    let mut held = Vec::new();
-    for _ in 0..MAX_HELD_PER_CLIENT {
-        let Handled::Held(h) = ask(1) else {
-            panic!("not held")
-        };
-        held.push(h);
-    }
-    assert!(matches!(ask(1), Handled::Answered), "per client");
-    for client in 2.. {
-        if held.len() == MAX_HELD {
-            break;
-        }
-        let Handled::Held(h) = ask(client) else {
-            panic!("not held")
-        };
-        held.push(h);
-    }
-    assert!(matches!(ask(200), Handled::Answered), "overall");
-    let h = held.pop().unwrap();
-    let mut out = Vec::new();
-    assert!(dns.settle(now.advance(HOLD), &h, &mut out));
-    assert_eq!(decode(&out).rcode(), RCODE_NXDOMAIN);
-    drop(h);
-    assert!(matches!(ask(200), Handled::Held(_)));
 }
 
 /// Without our own alias on the TUN (`tun.ipv6 = false` here, or a

@@ -33,6 +33,19 @@ impl CachedCertificate {
             signer_fingerprint: String::new(),
         }
     }
+
+    /// Wraps a certificate whose signature by the CA with fingerprint
+    /// `signer_fingerprint` was already verified (by
+    /// [`crate::book::verify_for_book`]), so it is not checked again.
+    pub(crate) fn verified(
+        certificate: Arc<Certificate>,
+        fingerprint: String,
+        signer_fingerprint: String,
+    ) -> Self {
+        let mut cc = CachedCertificate::new(certificate, fingerprint);
+        cc.signer_fingerprint = signer_fingerprint;
+        cc
+    }
 }
 
 /// A bundle entry this version cannot use: an unknown `critical`
@@ -60,6 +73,9 @@ pub struct CaPoolLoad {
 pub struct CaPool {
     cas: HashMap<String, Arc<CachedCertificate>>,
     blocklist: HashSet<String>,
+    /// [`CaPool::aliases`], rebuilt whenever `cas` changes (only in
+    /// [`CaPool::add_ca`]) so lookups never sort the CAs again.
+    aliases: Aliases,
 }
 
 impl CaPool {
@@ -146,6 +162,7 @@ impl CaPool {
             fp.clone(),
             Arc::new(CachedCertificate::new(Arc::new(c), fp)),
         );
+        self.aliases = self.build_aliases();
         if expired {
             return Err(CertError::named(&name, CertError::Expired));
         }
@@ -203,7 +220,11 @@ impl CaPool {
     }
 
     /// The `derivedV6` aliases of the pool's IPv4 hosts.
-    pub fn aliases(&self) -> Aliases {
+    pub fn aliases(&self) -> &Aliases {
+        &self.aliases
+    }
+
+    fn build_aliases(&self) -> Aliases {
         let mut out: Vec<([u8; DERIVED_V6_LEN], Vec<Ipv4Net>)> = Vec::new();
         let mut cas: Vec<_> = self.cas.values().collect();
         cas.sort_by(|a, b| a.fingerprint.cmp(&b.fingerprint));
@@ -251,7 +272,7 @@ impl CaPool {
             let derived = c.derived_v6().map(|p| IpNet::V6(derived_v6_net(&p)));
             c.networks().iter().copied().chain(derived)
         }))
-        .with_aliases(self.aliases())
+        .with_aliases(self.aliases.clone())
     }
 
     /// Fingerprints of the trusted CAs, sorted for stable output.

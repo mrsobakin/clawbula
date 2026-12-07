@@ -136,6 +136,9 @@ impl Config {
         if self.dns.listen.is_some_and(|a| a.port() == 0) {
             return invalid("dns.listen", "port must not be 0");
         }
+        if self.book.seed.as_deref() == Some("") {
+            return invalid("book.seed", "must be a path (omit it for no seed)");
+        }
         let psk = &self.psk;
         if !psk.keys.is_empty() && !psk.key_files.is_empty() {
             return invalid("psk", "set either keys or key_files, not both");

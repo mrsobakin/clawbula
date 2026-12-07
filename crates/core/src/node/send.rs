@@ -225,6 +225,9 @@ impl Node {
                     Inner::PathProbeReply => {
                         crate::wiretap::record(crate::wiretap::Sent::PathProbeReply, &buf[..n])
                     }
+                    Inner::BookList | Inner::BookSummary | Inner::BookGet | Inner::BookCerts => {
+                        crate::wiretap::record(crate::wiretap::Sent::Book(msg.kind), &buf[..n])
+                    }
                     _ => {}
                 }
                 if fresh {
@@ -554,12 +557,18 @@ impl Node {
         buf: &mut [u8],
         out: &mut dyn Transmit,
     ) {
-        let msg = Msg::new(Inner::TestRequest, &[]);
-        self.send_to(now, hi, snap, None, msg, buf, out);
+        let (body, generation) = self.test_request_body();
+        let msg = Msg::new(Inner::TestRequest, &body);
+        if self.send_to(now, hi, snap, None, msg, buf, out) {
+            hi.advert_sent(generation);
+        }
     }
 
     /// Sends a keepalive (`TestRequest` if our latest move is still unheard, else
-    /// `TestReply`; see [`clawbula_machines::node::keepalive`]).
+    /// `TestReply`; see [`clawbula_machines::node::keepalive`]). A request
+    /// carries our `book_block`; a reply carries `0x00 | book_block` only
+    /// while the advert is due on this session ([`Session::advert_due`]).
+    /// The session counts the advert sent only if the packet went out.
     pub(crate) fn send_keepalive(
         &self,
         now: Now,
@@ -570,7 +579,18 @@ impl Node {
         out: &mut dyn Transmit,
     ) {
         let kind = test_kind(clawbula_machines::node::keepalive(heard));
-        self.send_to(now, hi, snap, None, Msg::new(kind, &[]), buf, out);
+        let (body, generation) = match kind {
+            Inner::TestRequest => {
+                let (b, g) = self.test_request_body();
+                (b, Some(g))
+            }
+            _ => self.keepalive_body(hi),
+        };
+        if self.send_to(now, hi, snap, None, Msg::new(kind, &body), buf, out)
+            && let Some(g) = generation
+        {
+            hi.advert_sent(g);
+        }
     }
 
     /// Sends `msg` on the primary session for `vpn`, or starts a handshake and

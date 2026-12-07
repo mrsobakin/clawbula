@@ -61,10 +61,13 @@ fn parse(toml: &str) -> Result<Config, String> {
 }
 
 /// Starts an instance using `tun_fd`, or creates a new TUN device if `None`, returning its handle.
+/// `book_dir` holds the default address book file when `book.path` is unset (the app's
+/// private files directory on Android); without one the book falls back to RAM only.
 pub fn start(
     toml: &str,
     tun_fd: Option<OwnedFd>,
     protect: Option<clawbula_net::Protect>,
+    book_dir: Option<std::path::PathBuf>,
 ) -> Result<u64, String> {
     let cfg = parse(toml)?;
     init_logging(&cfg);
@@ -74,6 +77,7 @@ pub fn start(
         tun: tun_fd.map_or(TunSource::Create, TunSource::Fd),
         protect,
         watch_local_addrs: true,
+        book_dir,
     };
     let inst = Instance::start(&cfg, &material, opts).map_err(|e| e.to_string())?;
     let h = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -378,6 +382,57 @@ mod jni {
         }
     }
 
+    /// Calls `service.getFilesDir().getAbsolutePath()`; `None` if `service` is null or
+    /// any call fails (pending exceptions are cleared).
+    unsafe fn files_dir(env: *mut JNIEnv, service: jobject) -> Option<String> {
+        if service.is_null() {
+            return None;
+        }
+        unsafe {
+            let no_args: [jvalue; 0] = [];
+            let failed = |env: *mut JNIEnv| {
+                if call!(env, ExceptionCheck) == JNI_TRUE {
+                    call!(env, ExceptionClear);
+                    return true;
+                }
+                false
+            };
+            let cls = call!(env, GetObjectClass, service);
+            let mid = call!(
+                env,
+                GetMethodID,
+                cls,
+                c"getFilesDir".as_ptr(),
+                c"()Ljava/io/File;".as_ptr()
+            );
+            if mid.is_null() {
+                failed(env);
+                return None;
+            }
+            let dir = call!(env, CallObjectMethodA, service, mid, no_args.as_ptr());
+            if failed(env) || dir.is_null() {
+                return None;
+            }
+            let fcls = call!(env, GetObjectClass, dir);
+            let mid = call!(
+                env,
+                GetMethodID,
+                fcls,
+                c"getAbsolutePath".as_ptr(),
+                c"()Ljava/lang/String;".as_ptr()
+            );
+            if mid.is_null() {
+                failed(env);
+                return None;
+            }
+            let path = call!(env, CallObjectMethodA, dir, mid, no_args.as_ptr());
+            if failed(env) || path.is_null() {
+                return None;
+            }
+            get_string(env, path)
+        }
+    }
+
     /// Invokes `service.protectSocket(fd)` from any thread for the lifetime of an instance.
     struct Protector {
         vm: *mut JavaVM,
@@ -477,9 +532,12 @@ mod jni {
             unsafe { throw(env, "config is null") };
             return 0;
         };
+        // The app's private files directory keeps the address book across restarts.
+        let book_dir =
+            unsafe { files_dir(env, service) }.map(|d| std::path::Path::new(&d).join("clawbula"));
         let protect = unsafe { Protector::new(env, service) }
             .map(|p| Box::new(move |fd| p.protect(fd)) as clawbula_net::Protect);
-        match super::start(&toml, fd, protect) {
+        match super::start(&toml, fd, protect, book_dir) {
             Ok(h) => h as jlong,
             Err(e) => {
                 unsafe { throw(env, &e) };
@@ -824,9 +882,9 @@ mod tests {
 
     #[test]
     fn start_errors_and_addrs() {
-        let e = start("[pki]\n", None, None).unwrap_err();
+        let e = start("[pki]\n", None, None, None).unwrap_err();
         assert!(e.contains("pki.key"), "{e}");
-        let e = start("[pki]\nkye = 1\n", None, None).unwrap_err();
+        let e = start("[pki]\nkye = 1\n", None, None, None).unwrap_err();
         assert!(e.contains("unknown field `kye`"), "{e}");
         assert!(udp_fds(12345).is_empty());
         assert!(set_local_addrs(12345, None, false).is_err());
@@ -1001,7 +1059,7 @@ mod tests {
             s.lock().push(fd);
             true
         });
-        let h = start(&toml, None, Some(cb)).unwrap();
+        let h = start(&toml, None, Some(cb), None).unwrap();
         let protected = seen.lock().clone();
         assert_eq!(protected, udp_fds(h));
         let st: Value = serde_json::from_str(&status(h)).unwrap();

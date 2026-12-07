@@ -22,12 +22,14 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use clawbula_core::config::Config;
+use clawbula_core::book::store::{self as book_store, OpenError};
+use clawbula_core::config::{BookLocation, Config};
 use clawbula_core::logging::List;
 use clawbula_core::node::{
     HEADROOM, ListenSettings, LocalInterface, Node, NodeError, SortKey, TAILROOM, Transmit,
@@ -81,6 +83,8 @@ pub enum StartError {
     Tun(#[from] TunError),
     #[error("Failed to open udp listener: {0}")]
     Udp(#[from] UdpError),
+    #[error("Failed to open the address book: {0}")]
+    Book(#[from] OpenError),
     #[error("{op}: {source}")]
     Io {
         op: &'static str,
@@ -103,6 +107,8 @@ pub enum ReloadError {
     RestartRequired(Vec<&'static str>),
     #[error("Failed to open the new udp listener: {0}")]
     Udp(#[from] UdpError),
+    #[error("Failed to read the address book seed: {0}")]
+    Book(#[from] OpenError),
     #[error("{op}: {source}")]
     Io {
         op: &'static str,
@@ -148,6 +154,10 @@ pub struct StartOptions {
     /// Intercept UDP DNS queries to [`DNS_TAP_ADDRS`] on the TUN device via
     /// [`DnsTap`] instead of binding DNS sockets.
     pub dns_tap: bool,
+    /// The directory of the default book file when `book.path` is unset,
+    /// instead of `/var/lib/clawbula` (e.g. the Android app's files
+    /// directory). An unwritable one still falls back to RAM only.
+    pub book_dir: Option<PathBuf>,
 }
 
 impl Default for StartOptions {
@@ -157,6 +167,7 @@ impl Default for StartOptions {
             protect: None,
             watch_local_addrs: true,
             dns_tap: false,
+            book_dir: None,
         }
     }
 }
@@ -401,7 +412,38 @@ fn restart_required(old: &Side<'_>, new: &Side<'_>, own_tun: bool) -> Vec<&'stat
         "logging.disable_timestamp",
     );
     check(old.cfg.control != new.cfg.control, "control.socket");
+    // `book.require_sync`, `book.sync_timeout` and `book.seed` (merged
+    // again) apply on reload; the file stays the one opened at startup.
+    check(old.cfg.book.path != new.cfg.book.path, "book.path");
     v
+}
+
+/// Where the book is kept: `book.path`, or the default file named after the
+/// TUN device (`tun`, `None` without one) in `dir` if given.
+fn book_location(cfg: &Config, tun: Option<&str>, dir: Option<&Path>) -> BookLocation {
+    match (cfg.book.location(tun), dir) {
+        (BookLocation::Default(p), Some(dir)) => match p.file_name() {
+            Some(name) => BookLocation::Default(dir.join(name)),
+            None => BookLocation::Default(p),
+        },
+        (loc, _) => loc,
+    }
+}
+
+/// Reads `book.seed`, if set, against `node`'s CA pool (a reload merges it
+/// into the inherited book).
+fn read_seed(cfg: &Config, node: &Node, now: Now) -> Result<Option<book_store::Opened>, OpenError> {
+    let Some(seed) = cfg.book.seed.as_deref() else {
+        return Ok(None);
+    };
+    let pki = node.pki();
+    book_store::open(
+        &BookLocation::Disabled,
+        Some(Path::new(seed)),
+        pki.ca_pool(),
+        now.unix_secs(),
+    )
+    .map(Some)
 }
 
 fn open_sockets_for(sh: &Shared, plane: &Plane) -> Result<(Vec<Arc<UdpSocket>>, u16), UdpError> {
@@ -465,6 +507,24 @@ impl Instance {
             Some(t) => t.queues(routines)?,
             None => Vec::new(),
         };
+
+        {
+            let now = Now::system();
+            let loc = book_location(cfg, tun.as_deref().map(Tun::name), opts.book_dir.as_deref());
+            let seed = cfg.book.seed.as_deref().map(Path::new);
+            let pki = node.pki();
+            let opened = book_store::open(&loc, seed, pki.ca_pool(), now.unix_secs())?;
+            match &opened.path {
+                Some(p) => {
+                    debug!(path = %p.display(), entries = opened.book.len(), "address book opened")
+                }
+                None => debug!(
+                    entries = opened.book.len(),
+                    "address book kept in memory only"
+                ),
+            }
+            node.attach_book(opened, now);
+        }
 
         let routed = tun.as_ref().is_some_and(|t| !t.is_adopted());
         let protect = Mutex::new(opts.protect);
@@ -709,6 +769,7 @@ impl Instance {
         if !restart.is_empty() {
             return Err(ReloadError::RestartRequired(restart));
         }
+        let seed = read_seed(cfg, &node, now)?;
 
         // Bind new sockets before retiring old ones so a bind failure leaves
         // the running instance untouched.
@@ -738,6 +799,9 @@ impl Instance {
         // late packets cannot add keys, replay entries, or timestamps after inherit.
         let tunnels = old.node.shutdown();
         node.inherit(&old_node, Now::system());
+        if let Some(seed) = seed {
+            node.attach_book(seed, Now::system());
+        }
 
         {
             let ifs = self.sh.local_ifs.lock();
@@ -881,6 +945,10 @@ impl Instance {
         }
         for h in self.threads.drain(..) {
             let _ = h.join();
+        }
+        // The last unwritten change of the book, with every thread stopped.
+        if let Some(Err(e)) = self.sh.plane().node.flush_book() {
+            warn!(error = %e, "failed to write the address book at shutdown");
         }
         if let Some(t) = &self.sh.tun {
             t.remove_routes();
@@ -1654,6 +1722,19 @@ mod tests {
             needs("", "[logging]\nformat = \"json\"\n", true),
             ["logging.format"]
         );
+        assert_eq!(
+            needs("", "[book]\npath = \"/srv/x.book\"\n", false),
+            ["book.path"]
+        );
+        assert_eq!(needs("", "[book]\npath = \"\"\n", false), ["book.path"]);
+        assert_eq!(
+            needs(
+                "",
+                "[book]\nrequire_sync = true\nsync_timeout = \"1m\"\nseed = \"/etc/s.pem\"\n",
+                true
+            ),
+            none
+        );
     }
 
     fn node_dir(tag: &str) -> (PathBuf, String) {
@@ -1675,6 +1756,16 @@ mod tests {
         std::fs::write(dir.join("ca.crt"), ca.cert.marshal_pem()).unwrap();
         std::fs::write(dir.join("host.crt"), host.cert.marshal_pem()).unwrap();
         std::fs::write(dir.join("host.key"), &host.private_key_pem).unwrap();
+        let peer = new_test_cert(
+            &ca,
+            "peer",
+            now - 60,
+            now + 1800,
+            &["10.1.0.6/16".parse().unwrap()],
+            &[],
+            &[],
+        );
+        std::fs::write(dir.join("peer.crt"), peer.cert.marshal_pem()).unwrap();
         let d = dir.display();
         let toml = format!(
             "[pki]\nca = \"{d}/ca.crt\"\ncert = \"{d}/host.crt\"\nkey = \"{d}/host.key\"\n\
@@ -1709,6 +1800,116 @@ mod tests {
         let c = cfg(toml);
         let m = material(&c);
         inst.reload(&c, &m)
+    }
+
+    fn start_with(toml: &str, opts: StartOptions) -> Result<Instance, StartError> {
+        let c = cfg(toml);
+        let m = material(&c);
+        Instance::start(&c, &m, opts)
+    }
+
+    fn quiet() -> StartOptions {
+        StartOptions {
+            watch_local_addrs: false,
+            ..StartOptions::default()
+        }
+    }
+
+    fn book_entries(dir: &Path, file: &Path) -> usize {
+        let now = Now::system().unix_secs();
+        let mut pool = clawbula_core::cert::CaPool::new();
+        let ca = std::fs::read(dir.join("ca.crt")).unwrap();
+        let (c, _) = clawbula_core::cert::unmarshal_certificate_from_pem(&ca).unwrap();
+        pool.add_ca(c, now).unwrap();
+        book_store::load_from_file(file, &pool).unwrap().0.len()
+    }
+
+    #[test]
+    fn the_book_file_follows_book_path() {
+        let (dir, base) = node_dir("book");
+        let d = dir.display();
+        // An explicit file: written at the latest when the instance stops.
+        let file = dir.join("node.book");
+        let inst = start(&format!("{base}[book]\npath = \"{d}/node.book\"\n"));
+        assert_eq!(inst.node().book_path().as_deref(), Some(file.as_path()));
+        inst.stop();
+        assert_eq!(book_entries(&dir, &file), 1, "our own certificate");
+        // Loaded again at the next start.
+        let inst = start(&format!("{base}[book]\npath = \"{d}/node.book\"\n"));
+        assert_eq!(inst.node().book_snapshot().len(), 1);
+        inst.stop();
+
+        // Disabled: no file at all.
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        let inst = start(&format!("{base}[book]\npath = \"\"\n"));
+        assert_eq!(inst.node().book_path(), None);
+        inst.stop();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
+
+        // The default file, in an embedder's directory (named after the
+        // missing TUN device).
+        let opts = StartOptions {
+            book_dir: Some(dir.join("app")),
+            ..quiet()
+        };
+        let inst = start_with(&base, opts).unwrap();
+        let default = dir.join("app").join("clawbula.book");
+        assert_eq!(inst.node().book_path().as_deref(), Some(default.as_path()));
+        inst.stop();
+        assert_eq!(book_entries(&dir, &default), 1);
+        // An unwritable default falls back to RAM only.
+        std::fs::write(dir.join("blocker"), b"x").unwrap();
+        let opts = StartOptions {
+            book_dir: Some(dir.join("blocker")),
+            ..quiet()
+        };
+        let inst = start_with(&base, opts).unwrap();
+        assert_eq!(inst.node().book_path(), None);
+        inst.stop();
+        // An unwritable explicit file is a startup error.
+        let e = start_with(
+            &format!("{base}[book]\npath = \"{d}/blocker/x.book\"\n"),
+            quiet(),
+        );
+        assert!(matches!(e, Err(StartError::Book(_))), "{:?}", e.err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_book_seed_is_merged_at_start_and_reload() {
+        let (dir, base) = node_dir("seed");
+        let d = dir.display();
+        let inst = start(&format!(
+            "{base}[book]\npath = \"\"\nseed = \"{d}/peer.crt\"\n"
+        ));
+        assert_eq!(inst.node().book_snapshot().len(), 2);
+        inst.stop();
+        let e = start_with(
+            &format!("{base}[book]\npath = \"\"\nseed = \"{d}/none.pem\"\n"),
+            quiet(),
+        );
+        assert!(matches!(e, Err(StartError::Book(_))), "{:?}", e.err());
+
+        // A reload carries the book over and merges the seed into it.
+        let inst = start(&format!("{base}[book]\npath = \"\"\n"));
+        assert_eq!(inst.node().book_snapshot().len(), 1);
+        let e = reload(
+            &inst,
+            &format!("{base}[book]\npath = \"\"\nseed = \"{d}/none.pem\"\n"),
+        );
+        assert!(matches!(e, Err(ReloadError::Book(_))), "{e:?}");
+        reload(
+            &inst,
+            &format!("{base}[book]\npath = \"\"\nseed = \"{d}/peer.crt\"\n"),
+        )
+        .unwrap();
+        assert_eq!(inst.node().book_snapshot().len(), 2);
+        reload(&inst, &format!("{base}[book]\npath = \"\"\n")).unwrap();
+        assert_eq!(inst.node().book_snapshot().len(), 2, "inherited");
+        let e = reload(&inst, &format!("{base}[book]\npath = \"{d}/moved.book\"\n"));
+        assert!(e.as_ref().is_err_and(|e| e.restart_required()), "{e:?}");
+        inst.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

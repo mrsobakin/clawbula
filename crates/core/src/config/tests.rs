@@ -396,3 +396,37 @@ fn junk_is_shorter_than_any_message_1() {
         "{e}"
     );
 }
+
+#[test]
+fn book_section() {
+    let c = parse("");
+    assert_eq!(c.book, BookConfig::default());
+    assert!(!c.book.require_sync);
+    assert_eq!(c.book.sync_timeout, Duration::from_secs(10));
+    assert_eq!(
+        c.book.location(Some("clawbula1")),
+        BookLocation::Default("/var/lib/clawbula/clawbula1.book".into())
+    );
+    assert_eq!(
+        c.book.location(None),
+        BookLocation::Default("/var/lib/clawbula/clawbula.book".into())
+    );
+
+    let c = parse(
+        "[book]\npath = \"/srv/b.book\"\nseed = \"/etc/clawbula/seed.pem\"\nrequire_sync = true\nsync_timeout = \"30s\"\n",
+    );
+    assert_eq!(
+        c.book.location(Some("x")),
+        BookLocation::Explicit("/srv/b.book".into())
+    );
+    assert_eq!(c.book.seed.as_deref(), Some("/etc/clawbula/seed.pem"));
+    assert!(c.book.require_sync);
+    assert_eq!(c.book.sync_timeout, Duration::from_secs(30));
+    assert_eq!(parse(&c.to_toml_string()), c);
+
+    let c = parse("[book]\npath = \"\"\n");
+    assert_eq!(c.book.location(Some("x")), BookLocation::Disabled);
+
+    assert!(err("[book]\nseed = \"\"\n").contains("book.seed"));
+    assert!(err("[book]\nsync = true\n").contains("unknown field"));
+}

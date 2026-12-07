@@ -31,8 +31,10 @@ use std::time::Duration;
 
 use parking_lot::RwLock;
 
+use super::book_io::PeerCert;
 use super::conn_state::Peer;
 use super::relay::OwnedVia;
+use crate::book::VerifiedBookCert;
 use crate::config::Level;
 use crate::crypto::dh::PublicKey;
 use crate::handshake::Head;
@@ -114,8 +116,10 @@ pub(crate) struct HeadCrypto {
     /// a copy (and gets `p1`), so a PSK holder cannot reflect `p1` with
     /// short forgeries under the same ephemeral key.
     pub head_fp: Fingerprint,
-    /// The verified certificate, its addresses, and the isolation level.
+    /// The verified certificate (as admitted to the book, merged when the
+    /// tail comes), its addresses, and the isolation level.
     pub peer: Peer,
+    pub book: VerifiedBookCert,
     pub vpn_addrs: Vec<IpAddr>,
     pub any_common: bool,
     pub level: Level,
@@ -126,7 +130,7 @@ pub(crate) struct HeadCrypto {
 impl HeadCrypto {
     pub fn new(
         (head, head_fp): (Head, Fingerprint),
-        peer: Peer,
+        PeerCert { peer, book }: PeerCert,
         (vpn_addrs, any_common): (Vec<IpAddr>, bool),
         level: Level,
     ) -> HeadCrypto {
@@ -134,6 +138,7 @@ impl HeadCrypto {
             head,
             head_fp,
             peer,
+            book,
             vpn_addrs,
             any_common,
             level,
@@ -666,9 +671,10 @@ mod tests {
     }
 
     /// A real head (read by a responder) and its peer, to relabel.
-    fn fixture() -> (Head, Vec<u8>, Peer) {
+    fn fixture() -> (Head, Vec<u8>, PeerCert) {
         let ca = new_test_ca(0, u64::MAX / 2, &[], &[], &[]);
-        let host = new_test_cert(&ca, "a", 0, u64::MAX / 2, &[], &[], &[]);
+        let net: ipnet::IpNet = "10.0.0.1/24".parse().unwrap();
+        let host = new_test_cert(&ca, "a", 0, u64::MAX / 2, &[net], &[], &[]);
         let psks = PskSet::configured(vec![Psk::new([3; 32])]).unwrap();
         let cred = |priv_key: dh::PrivateKey| Credential {
             cert: host.cert.marshal(),
@@ -691,12 +697,16 @@ mod tests {
         )
         .unwrap();
         let read = read_head(&rc, &head).unwrap();
+        let mut pool = crate::cert::CaPool::new();
+        pool.add_ca(ca.cert.clone(), 1).unwrap();
+        let book = crate::book::verify_for_book(&pool, host.cert.clone()).unwrap();
         let peer = Arc::new(CachedCertificate {
             certificate: Arc::new(host.cert),
             inverted_groups: Default::default(),
             fingerprint: String::new(),
             signer_fingerprint: String::new(),
         });
+        let peer = PeerCert { peer, book };
         (read, head, peer)
     }
 
@@ -710,7 +720,7 @@ mod tests {
     struct Heads {
         head: Head,
         bytes: Vec<u8>,
-        peer: Peer,
+        peer: PeerCert,
     }
 
     impl Heads {

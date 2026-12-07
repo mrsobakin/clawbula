@@ -37,7 +37,12 @@ pub fn frame_pad(kind: Inner, first: bool, body: usize) -> usize {
         first_pad(body)
     } else if matches!(
         kind,
-        Inner::RelayControl | Inner::Punch | Inner::CertLookup | Inner::CertFound
+        Inner::RelayControl
+            | Inner::Punch
+            | Inner::BookList
+            | Inner::BookSummary
+            | Inner::BookGet
+            | Inner::BookCerts
     ) {
         CONTROL_PAD
     } else {

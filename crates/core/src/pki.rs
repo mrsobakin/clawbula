@@ -63,15 +63,16 @@ and set `[psk] key_files = [\"/path/to/net.psk\"]` (or put the key inline in `ps
 /// Non-fatal diagnostic emitted while loading PKI state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PkiWarning {
-    ExpiredCa {
-        name: String,
-        fingerprint: String,
-    },
+    /// A CA past its validity in `pki.ca`. It stays in the pool: the book
+    /// keeps its partition (its entries still shadow older ones under other
+    /// CAs) until it is removed from `pki.ca`, though nothing it signed is
+    /// usable.
+    ExpiredCa { name: String, fingerprint: String },
+    /// A CA whose `notBefore` lies in the future in `pki.ca` (for example a
+    /// pre-distributed rotation CA, or a local clock behind real time).
+    NotYetValidCa { name: String, fingerprint: String },
     /// A CA bundle entry this version cannot use, by position.
-    SkippedCa {
-        index: usize,
-        error: CertError,
-    },
+    SkippedCa { index: usize, error: CertError },
 }
 
 impl fmt::Display for PkiWarning {
@@ -80,7 +81,18 @@ impl fmt::Display for PkiWarning {
             PkiWarning::ExpiredCa { name, fingerprint } => {
                 write!(
                     f,
-                    "expired certificate present in CA pool: {name} ({fingerprint})"
+                    "expired certificate present in CA pool: {name} ({fingerprint}); \
+                     its address book entries stay in force (and its key can still \
+                     sign shadowing entries for addresses with notBefore below its \
+                     expiry): remove it from pki.ca once no revocation it signed is \
+                     still needed"
+                )
+            }
+            PkiWarning::NotYetValidCa { name, fingerprint } => {
+                write!(
+                    f,
+                    "not-yet-valid certificate present in CA pool: {name} ({fingerprint}); \
+                     it will become active at its notBefore (or check the local clock)"
                 )
             }
             PkiWarning::SkippedCa { index, error } => {
@@ -349,10 +361,18 @@ fn ca_pool_from_config(
         .collect();
     if !load.expired.is_empty() {
         for cc in &load.expired {
-            warnings.push(PkiWarning::ExpiredCa {
-                name: cc.certificate.name().to_string(),
-                fingerprint: cc.fingerprint.clone(),
-            });
+            let w = if now < cc.certificate.not_before() {
+                PkiWarning::NotYetValidCa {
+                    name: cc.certificate.name().to_string(),
+                    fingerprint: cc.fingerprint.clone(),
+                }
+            } else {
+                PkiWarning::ExpiredCa {
+                    name: cc.certificate.name().to_string(),
+                    fingerprint: cc.fingerprint.clone(),
+                }
+            };
+            warnings.push(w);
         }
         if load.expired.len() >= load.pool.cas().len() {
             return Err(PkiError::NoValidCa);

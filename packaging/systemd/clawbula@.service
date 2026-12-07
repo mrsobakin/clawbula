@@ -18,6 +18,9 @@ RestartSec=5s
 # must not remove it under the others.
 RuntimeDirectory=clawbula
 RuntimeDirectoryPreserve=yes
+# The address book's directory (/var/lib/clawbula/<tun>.book), writable under
+# ProtectSystem=strict and shared by every instance.
+StateDirectory=clawbula
 # The TUN device, routes, SO_MARK and forced socket buffers need
 # CAP_NET_ADMIN; [dns] binds port 53.
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE

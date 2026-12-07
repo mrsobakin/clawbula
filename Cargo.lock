@@ -368,6 +368,7 @@ dependencies = [
  "clap",
  "clawbula-core",
  "clawbula-net",
+ "hex",
  "libc",
  "serde_json",
  "thiserror",

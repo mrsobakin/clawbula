@@ -105,7 +105,30 @@ impl Ca {
         self.host_valid(name, networks, unsafe_networks, groups, self.not_after)
     }
 
-    /// Re-signs the certificate in `material` with the same key and fields but a new `not_after`.
+    /// [`Ca::host`] with its own `not_before` (to order certificates for one
+    /// address in the book: a later `not_before` outranks).
+    pub fn host_nb(
+        &self,
+        name: &str,
+        networks: &[&str],
+        not_before: u64,
+    ) -> (PkiMaterial, Certificate) {
+        let nets: Vec<IpNet> = networks.iter().map(|n| n.parse().unwrap()).collect();
+        let h = try_new_test_cert(&self.ca, name, not_before, self.not_after, &nets, &[], &[])
+            .expect("signing test cert");
+        (
+            PkiMaterial {
+                cert_pem: h.cert.marshal_pem(),
+                key_pem: h.private_key_pem,
+                ca_pem: self.ca.cert.marshal_pem(),
+                psk_files: Vec::new(),
+            },
+            h.cert,
+        )
+    }
+
+    /// Re-signs the certificate in `material` with the same key and fields but a new `not_after`,
+    /// and a `not_before` one second later (a renewal outranks the certificate it renews).
     pub fn reissue(&self, material: &PkiMaterial, not_after: u64) -> PkiMaterial {
         let (cert, _) = crate::cert::unmarshal_certificate_from_pem(&material.cert_pem).unwrap();
         let tbs = crate::cert::TbsCertificate {
@@ -114,7 +137,7 @@ impl Ca {
             unsafe_networks: cert.unsafe_networks().to_vec(),
             groups: cert.groups().to_vec(),
             is_ca: false,
-            not_before: cert.not_before(),
+            not_before: cert.not_before() + 1,
             not_after,
             public_key: cert.public_key().to_vec(),
             derived_v6: None,
@@ -680,6 +703,17 @@ impl Sim {
             }
         }
         self.run();
+    }
+
+    /// Runs node `i`'s due timers and queues what it sent, delivering
+    /// nothing (step with [`Sim::deliver_one`]).
+    pub fn fire(&mut self, i: usize) {
+        let n = &mut self.nodes[i];
+        if n.node.poll_timeout().is_some_and(|t| t <= self.now.mono) {
+            crate::wiretap::set_node(i);
+            n.node.handle_timeout(self.now, &mut n.out);
+        }
+        self.flush(i);
     }
 
     pub fn advance(&mut self, total: Duration, step: Duration) {

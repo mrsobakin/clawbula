@@ -232,11 +232,17 @@ pub fn keygen(a: KeygenArgs) -> Result<()> {
     Ok(())
 }
 
+/// Loads and checks the signing CA and its key. A CA past its end is
+/// refused; a CA whose validity has not started yet is refused unless
+/// `allow_future` (`--allow-future-ca`): what it signs starts in the future,
+/// and in the timeless address book a future `notBefore` outranks every
+/// current entry for the address at once.
 fn load_ca(
     crt: &Path,
     key: &Path,
     passphrase_file: Option<&Path>,
     now: u64,
+    allow_future: bool,
 ) -> Result<(Certificate, Zeroizing<Vec<u8>>)> {
     let pem = read_input("CA certificate", crt)?;
     let (ca, _) = unmarshal_certificate_from_pem(&pem)
@@ -248,12 +254,28 @@ fn load_ca(
         crt.display()
     );
     ensure!(
-        !ca.expired(now),
-        "CA certificate {} is not valid now (valid {} to {})",
+        (now as i128) < ca.not_after_raw() as i128,
+        "CA certificate {} has expired (valid {} to {})",
         crt.display(),
         format_unix(ca.not_before_raw()),
         format_unix(ca.not_after_raw())
     );
+    if (now as i128) < ca.not_before_raw() as i128 {
+        ensure!(
+            allow_future,
+            "CA certificate {} is not valid yet (valid {} to {}): what it signs would start \
+             then, and once published would outrank the address's current certificate at once; \
+             check this machine's clock, or use --allow-future-ca to pre-sign for a CA rotation",
+            crt.display(),
+            format_unix(ca.not_before_raw()),
+            format_unix(ca.not_after_raw())
+        );
+        eprintln!(
+            "warning: CA {:?} is not valid until {}: do not publish what it signs before then",
+            ca.name(),
+            format_unix(ca.not_before_raw())
+        );
+    }
 
     let pem = Zeroizing::new(read_input("CA key", key)?);
     let parse = || format!("parsing CA key {}", key.display());
@@ -306,7 +328,13 @@ pub fn sign(a: SignArgs) -> Result<()> {
     check_outputs(planned, a.force)?;
 
     let now = now();
-    let (ca, ca_key) = load_ca(&a.ca_crt, &a.ca_key, a.passphrase_file.as_deref(), now)?;
+    let (ca, ca_key) = load_ca(
+        &a.ca_crt,
+        &a.ca_key,
+        a.passphrase_file.as_deref(),
+        now,
+        a.allow_future_ca,
+    )?;
     check_unsafe_vs_overlay(&ca, &unsafe_networks)?;
 
     let (public_key, private_key) = match &a.in_pub {
@@ -325,9 +353,11 @@ pub fn sign(a: SignArgs) -> Result<()> {
     let backdate = if a.no_backdate { 0 } else { SIGN_BACKDATE };
     let not_before = now.saturating_sub(backdate).max(ca.not_before());
     // Validity is half-open, [not_before, not_after), so ending with the CA
-    // is the full lifetime (as for revocations).
+    // is the full lifetime (as for revocations). A duration counts from now,
+    // or from the start of a CA not valid yet.
+    let start = now.max(ca.not_before());
     let not_after = match a.duration {
-        Some(d) => now.checked_add(d.0).context("--duration is too large")?,
+        Some(d) => start.checked_add(d.0).context("--duration is too large")?,
         None => ca.not_after(),
     };
     ensure!(
@@ -336,7 +366,7 @@ pub fn sign(a: SignArgs) -> Result<()> {
          (at most {})",
         format_unix(not_after as i64),
         format_unix(ca.not_after_raw()),
-        Duration(ca.not_after().saturating_sub(now))
+        Duration(ca.not_after().saturating_sub(start))
     );
 
     let tbs = TbsCertificate {
@@ -440,7 +470,15 @@ pub fn revoke(a: RevokeArgs) -> Result<()> {
     check_name(&name)?;
     check_outputs([("certificate", a.out_crt.as_path())], a.force)?;
 
-    let (ca, ca_key) = load_ca(&a.ca_crt, &a.ca_key, a.passphrase_file.as_deref(), now)?;
+    let (ca, ca_key) = load_ca(
+        &a.ca_crt,
+        &a.ca_key,
+        a.passphrase_file.as_deref(),
+        now,
+        a.allow_future_ca,
+    )?;
+    // Never before the CA (one not valid yet, with --allow-future-ca).
+    let not_before = not_before.max(ca.not_before());
     if let Some((path, t)) = &target
         && t.issuer() != ca.fingerprint()
     {

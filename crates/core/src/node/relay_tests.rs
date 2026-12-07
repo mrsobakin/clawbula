@@ -843,3 +843,52 @@ fn a_stale_remote_answered_by_the_peers_probes() {
     );
     assert_eq!(first_ok, Some(100), "B's next data gets through at once");
 }
+
+/// Book messages (`0x08..=0x0B`) with the largest body stay within the
+/// on-wire bounds [`crate::codec::book::MAX_BOOK_BODY`] documents: 1,089 B
+/// direct and 1,138 B relayed, padding included.
+#[test]
+fn book_messages_stay_within_their_wire_bounds() {
+    use crate::codec::book::MAX_BOOK_BODY;
+    use crate::node::send::Msg;
+    use crate::wire::Inner;
+
+    let mut net = relay_net(Opts::default());
+    let (r, a, b) = (net.r, net.a, net.b);
+    let sim = &mut net.sim;
+    kick(sim, a, b, 2);
+    assert_eq!(relayed_via(sim, a, b), Some(vec![ip(R)]));
+    let addr_r = sim.nodes[r].addr;
+    let body = [0xA5u8; MAX_BOOK_BODY];
+    for kind in [
+        Inner::BookList,
+        Inner::BookSummary,
+        Inner::BookGet,
+        Inner::BookCerts,
+    ] {
+        // (peer, bound, whether the datagram goes to the relay)
+        for (to, bound, via_relay) in [(ip(R), 1089, false), (ip(B), 1138, true)] {
+            let sizes = sim.with_node(a, |n, now, out| {
+                let hi = n.hostmap.by_vpn_addr(to).unwrap();
+                let snap = hi.path.load();
+                let mut sizes = Vec::new();
+                for _ in 0..1500 {
+                    out.udp.clear();
+                    let msg = Msg::new(kind, &body);
+                    let mut buf = vec![0u8; msg.buf_len()];
+                    assert!(n.send_to(now, &hi, &snap, None, msg, &mut buf, out));
+                    assert_eq!(out.udp.len(), 1);
+                    assert_eq!(out.udp[0].0 == addr_r, via_relay || to == ip(R));
+                    sizes.push(out.udp[0].1.len());
+                }
+                out.udp.clear();
+                sizes
+            });
+            let (min, max) = (sizes.iter().min().unwrap(), sizes.iter().max().unwrap());
+            assert!(*max <= bound, "{kind:?} to {to}: {max} > {bound}");
+            // Witness: the padding reached the top of its range, so the
+            // bound is tight.
+            assert_eq!(*max, bound, "{kind:?} to {to}: {min}..={max}");
+        }
+    }
+}

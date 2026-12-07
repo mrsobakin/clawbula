@@ -4,12 +4,12 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use clawbula_core::node::NodeStatus;
+use clawbula_core::node::{BookStatus, NodeStatus, PublishReport};
 use clawbula_core::time::Now;
 use serde::Serialize;
 
-use super::Shared;
 use super::dns::DnsService;
+use super::{AuxTx, Shared, View};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
@@ -51,5 +51,26 @@ impl StatusSource {
             started: self.started,
             version: env!("CARGO_PKG_VERSION"),
         }
+    }
+
+    /// The active node's address book; see [`clawbula_core::node::Node::book_status`].
+    pub fn book_status(&self) -> BookStatus {
+        self.sh.node().book_status(Now::system())
+    }
+
+    /// Admits `ders` (certificates or key-less revocations, all or none) into
+    /// the active node's book and pushes them to peers from the calling
+    /// thread; see [`clawbula_core::node::Node::book_publish`] (`force`
+    /// admits certificates whose `notBefore` lies in the future).
+    pub fn book_publish(&self, ders: Vec<Vec<u8>>, force: bool) -> Result<PublishReport, String> {
+        let sh = &*self.sh;
+        let view = View::new(sh);
+        let mut tx = AuxTx::new(sh);
+        let r = view
+            .plane
+            .node
+            .book_publish(Now::system(), &ders, force, &mut tx.tx(sh, &view));
+        tx.flush(&view);
+        r
     }
 }

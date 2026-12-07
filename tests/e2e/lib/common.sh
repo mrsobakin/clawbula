@@ -23,14 +23,16 @@ NS_LIST=()
 # nft matchers. The wire format has no fixed bytes, so datagrams can only be
 # told apart by size (udp length = payload + 8):
 #   NEB_ANY       any clawbula datagram
-#   NEB_BIG       payload over 1208 bytes: only data (a handshake message is at
-#                 most 1200 bytes, control messages are far smaller); send big
-#                 pings (ping_n ... 1200) or TCP to produce such packets
-#   NEB_HS_SIZED  payload 240..1200 bytes: handshake messages, and nothing
-#                 else while only small pings and control messages flow
+#   NEB_BIG       payload over 1208 bytes: only data (handshake and book sync
+#                 datagrams are at most 1100 bytes); send big pings
+#                 (ping_n ... 1200) or TCP to produce such packets
+#   NEB_HS_SIZED  payload 240..2200 bytes: handshake datagrams (including a
+#                 GSO-coalesced head+tail or p1+p2 pair on veth); large book
+#                 sync replies can also match when digests differ, so callers
+#                 count during steady-digest windows where only small pings flow
 NEB_ANY='meta l4proto udp'
 NEB_BIG='meta l4proto udp udp length > 1216'
-NEB_HS_SIZED='meta l4proto udp udp length >= 248 udp length <= 1208'
+NEB_HS_SIZED='meta l4proto udp udp length >= 248 udp length <= 2208'
 
 # Listen ports: lighthouses (and the other fixed-port nodes) use a port that
 # looks plausible for UDP; everything else a random one.

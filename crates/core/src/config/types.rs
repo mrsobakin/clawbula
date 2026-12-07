@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -32,6 +33,7 @@ pub struct Config {
     pub isolation: Vec<IsolationRule>,
     pub logging: LoggingConfig,
     pub control: ControlConfig,
+    pub book: BookConfig,
     pub android: AndroidConfig,
 }
 
@@ -52,6 +54,7 @@ impl Default for Config {
             isolation: Vec::new(),
             logging: LoggingConfig::default(),
             control: ControlConfig::default(),
+            book: BookConfig::default(),
             android: AndroidConfig::default(),
         }
     }
@@ -580,6 +583,67 @@ pub struct ControlConfig {
     /// (`clawbula.sock` with `tun.disabled`); empty: no socket.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub socket: Option<String>,
+}
+
+/// The directory of the default book file (systemd's `StateDirectory`).
+pub const BOOK_STATE_DIR: &str = "/var/lib/clawbula";
+
+/// `[book]`: the address book's persistence and initial sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BookConfig {
+    /// The book file. `None`: `/var/lib/clawbula/<tun device>.book`
+    /// (`clawbula.book` with `tun.disabled`), or RAM only with a warning if
+    /// that is not writable; empty: RAM only; a path: that file (an error
+    /// if not writable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// A read-only file of entries merged at startup (a binary book file or
+    /// a PEM bundle), for nodes without storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seed: Option<String>,
+    /// Hold handshakes with peers other than configured lighthouses until
+    /// every trusted CA is synced (or `sync_timeout` passes).
+    pub require_sync: bool,
+    /// How long after startup a trusted CA counts as synced anyway.
+    #[serde(with = "humantime_serde")]
+    pub sync_timeout: Duration,
+}
+
+impl Default for BookConfig {
+    fn default() -> Self {
+        BookConfig {
+            path: None,
+            seed: None,
+            require_sync: false,
+            sync_timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Where the book is kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BookLocation {
+    /// The default file: fall back to RAM only if it is not writable.
+    Default(PathBuf),
+    /// A configured file: an error if it is not writable.
+    Explicit(PathBuf),
+    /// RAM only.
+    Disabled,
+}
+
+impl BookConfig {
+    /// Where the book of the node with TUN device `tun` (`None` with
+    /// `tun.disabled`) is kept.
+    pub fn location(&self, tun: Option<&str>) -> BookLocation {
+        match self.path.as_deref() {
+            Some("") => BookLocation::Disabled,
+            Some(p) => BookLocation::Explicit(PathBuf::from(p)),
+            None => BookLocation::Default(
+                Path::new(BOOK_STATE_DIR).join(format!("{}.book", tun.unwrap_or("clawbula"))),
+            ),
+        }
+    }
 }
 
 /// `[android]`: settings only the Android app reads (other drivers ignore

@@ -177,9 +177,7 @@ impl Node {
             let handled = match kind {
                 PendingKind::Drop => return,
                 PendingKind::Round(_) | PendingKind::CertReply => {
-                    self.note_now(now);
-                    let mut ctl = self.control.lock();
-                    self.handle_msg2(&mut ctl, now, via, index, buf, out)
+                    self.handle_msg2(now, via, index, buf, out)
                 }
                 PendingKind::Tail(crypto) => self.handle_tail(now, via, index, crypto, buf, out),
                 PendingKind::Reply(session) => self.handle_tail_copy(now, via, session, buf, out),
@@ -344,7 +342,14 @@ impl Node {
                 inc(&self.stats.replies_limited);
                 return;
             }
-            Inner::TestRequest => Body::Session(Packet::TestRequest),
+            Inner::TestRequest => {
+                match crate::codec::book::decode_test_request(&buf[body.clone()]) {
+                    Ok(Some(block)) => self.on_book_block(now, hi, &block, out),
+                    Ok(None) => {}
+                    Err(_) => inc(&self.stats.rx_invalid),
+                }
+                Body::Session(Packet::TestRequest)
+            }
             Inner::PathProbe | Inner::PathProbeReply => {
                 let Some(token) = super::path::parse_probe(&buf[body]) else {
                     inc(&self.stats.rx_invalid);
@@ -364,9 +369,14 @@ impl Node {
                 Body::Punch(super::path::Candidates::new(&cands))
             }
             Inner::TestReply => {
-                if let Ok((seen, _)) = crate::codec::decode_cands(&buf[body])
-                    && let Some(&seen) = seen.first()
-                {
+                let Ok((seen, block)) = crate::codec::book::decode_test_reply(&buf[body]) else {
+                    inc(&self.stats.rx_invalid);
+                    return;
+                };
+                if let Some(block) = block {
+                    self.on_book_block(now, hi, &block, out);
+                }
+                if let Some(&seen) = seen.first() {
                     self.note_now(now);
                     let mut ctl = self.control.lock();
                     if let Some(&lh) = hi
@@ -393,16 +403,20 @@ impl Node {
                 self.handle_control_msg(&mut ctl, now, hi, body, out);
                 return;
             }
-            Inner::CertLookup if !hi.reply_allowed(now.mono) => {
-                inc(&self.stats.replies_limited);
+            Inner::BookList => {
+                self.answer_book_list(now, hi, &buf[body], &mut bufs.scratch, out);
                 return;
             }
-            Inner::CertLookup => {
-                self.answer_lookup(now, hi, &buf[body], &mut bufs.scratch, out);
+            Inner::BookGet => {
+                self.answer_book_get(now, hi, &buf[body], &mut bufs.scratch, out);
                 return;
             }
-            Inner::CertFound => {
-                self.lookup_found(now, hi, &buf[body]);
+            Inner::BookSummary => {
+                self.on_book_summary(now, hi, &buf[body], out);
+                return;
+            }
+            Inner::BookCerts => {
+                self.on_book_certs(now, hi, &buf[body], out);
                 return;
             }
             Inner::RelayForward => {
@@ -416,14 +430,29 @@ impl Node {
         let move_heard = hi.path.move_heard(snap);
         let then = clawbula_machines::node::then(ask, from, hi.level, move_heard, lighthouse);
         if let Some(p) = then.answer {
-            let mut body = Vec::new();
-            crate::codec::encode_cands(&mut body, via.direct_addr().as_slice());
             // Send on the primary session (not `hi` when superseded) so we do not
             // inadvertently confirm an orphaned pending session on the peer.
             let on = clawbula_machines::node::session(snap.primary.as_deref(), hi, hi.usable());
             if let Some(on) = on {
+                // A reply carries the observed candidates and our book
+                // digests; a request (answering a request whose sender has
+                // not heard our latest move) carries only the digests.
+                // One load of the advert gives both the block and its
+                // generation, so a concurrent publish cannot mark a newer
+                // advert sent with an older block.
+                let (block, generation) = self.test_request_body();
+                let body = if p == Packet::TestReply {
+                    let mut body = Vec::new();
+                    crate::codec::encode_cands(&mut body, via.direct_addr().as_slice());
+                    body.extend(block);
+                    body
+                } else {
+                    block
+                };
                 let msg = Msg::new(super::send::test_kind(p), &body);
-                self.send_to(now, on, snap, None, msg, &mut bufs.scratch, out);
+                if self.send_to(now, on, snap, None, msg, &mut bufs.scratch, out) {
+                    on.advert_sent(generation);
+                }
             }
         }
         if let Some(ev) = then.path {
@@ -515,10 +544,17 @@ impl Node {
                 return;
             }
         };
+        // The certificate's signature is checked before `control` is taken.
+        let checked = super::book_io::verify_peer_cert(
+            &pki,
+            now.unix_secs(),
+            &head.payload().cert,
+            Some(head.peer_static()),
+        );
         self.note_now(now);
         let taken = {
             let mut ctl = self.control.lock();
-            self.accept_head(&mut ctl, now, via, (head, fp), out)
+            self.accept_head(&mut ctl, now, via, (head, fp), checked, out)
         };
         // Tails that overtook the head, opened with `control` released.
         if let Some((id, orphans)) = taken {

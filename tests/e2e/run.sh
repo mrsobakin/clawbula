@@ -6,7 +6,7 @@ set -u -o pipefail
 E2E_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$E2E_DIR/../.." && pwd)
 
-FUNCTIONAL=(basic ipv6 firewall punch nat_move relay unsafe_routes full_tunnel roaming promote promote_relay reload dns psk_mismatch psk_rotation rekey wire_obfs)
+FUNCTIONAL=(basic ipv6 firewall punch nat_move relay unsafe_routes full_tunnel roaming promote promote_relay reload dns book psk_mismatch psk_rotation rekey wire_obfs)
 ALL=("${FUNCTIONAL[@]}" bench)
 
 usage() {

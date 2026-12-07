@@ -486,6 +486,13 @@ impl Firewall {
         self.conntrack.purge_expired(now)
     }
 
+    /// Forgets every tracked connection of the peer with conntrack id `peer`
+    /// ([`peer_id`]): its sessions were evicted, so its flows must be
+    /// established again. Returns how many entries were removed.
+    pub fn flush_peer(&self, peer: u64) -> usize {
+        self.conntrack.remove_peer(peer)
+    }
+
     #[cfg(test)]
     pub fn conntrack_len(&self) -> usize {
         self.conntrack.len()

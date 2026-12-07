@@ -16,6 +16,12 @@ pub const MAX_UDP_PAYLOAD: u16 = 1232;
 /// Largest `dns.ttl`, in seconds (RFC 2181: TTLs are 31-bit).
 pub const MAX_TTL: u32 = i32::MAX as u32;
 
+/// Longest negative-caching TTL, in seconds: the SOA `minimum`, and the
+/// SOA's own TTL in `NXDOMAIN` and `NODATA` answers, are capped to it (and
+/// to `dns.ttl`). A miss is often transient (a certificate the book has not
+/// synced yet), so resolvers must not cache it for long.
+pub const MAX_NEGATIVE_TTL: u32 = 5;
+
 const SOA_REFRESH: u32 = 3600;
 const SOA_RETRY: u32 = 600;
 const SOA_EXPIRE: u32 = 86400;
@@ -42,6 +48,11 @@ impl Zone {
         }
     }
 
+    /// The negative-caching TTL: `dns.ttl`, at most [`MAX_NEGATIVE_TTL`].
+    pub fn negative_ttl(&self) -> u32 {
+        self.ttl.min(MAX_NEGATIVE_TTL)
+    }
+
     fn fqdn(&self, host: &str) -> Vec<String> {
         host.split('.')
             .map(str::to_string)
@@ -54,9 +65,6 @@ impl Zone {
 pub struct HostEntry {
     pub name: String,
     pub addrs: Vec<IpAddr>,
-    /// A kept certificate gone stale (`node::lookup`): a query it would
-    /// answer is looked up first ([`unknown_host`]).
-    pub stale: bool,
 }
 
 /// A reverse zone (`in-addr.arpa` / `ip6.arpa`) for one of our networks,
@@ -115,7 +123,6 @@ struct Named {
     /// Its place in the order of preference: lower wins.
     rank: usize,
     addrs: Vec<IpAddr>,
-    stale: bool,
 }
 
 /// Everything the resolver knows about the hosts. Names are stored without the
@@ -130,6 +137,9 @@ pub struct Index {
     self_name: Option<String>,
     reverse: Vec<ReverseZone>,
     serial: u32,
+    /// The address book is not synced yet: a name or address the index
+    /// does not know gets `SERVFAIL` (not a cacheable `NXDOMAIN`).
+    unsynced: bool,
 }
 
 impl Index {
@@ -170,8 +180,7 @@ impl Index {
                 rest = parent;
             }
             let rank = ranked.len();
-            let stale = h.stale;
-            ix.names.insert(name.clone(), Named { rank, addrs, stale });
+            ix.names.insert(name.clone(), Named { rank, addrs });
             ranked.push(name);
         }
         for n in ix.names.keys() {
@@ -221,6 +230,16 @@ impl Index {
 
     pub fn len(&self) -> usize {
         self.names.len()
+    }
+
+    /// Marks the index as built from an address book not synced yet
+    /// (misses answer `SERVFAIL`).
+    pub fn set_unsynced(&mut self, unsynced: bool) {
+        self.unsynced = unsynced;
+    }
+
+    pub fn is_unsynced(&self) -> bool {
+        self.unsynced
     }
 
     pub fn is_empty(&self) -> bool {
@@ -279,10 +298,6 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
-    fn ttl(&self) -> u32 {
-        self.zone.ttl
-    }
-
     /// The name our NS records point to: our own name in the zone, or the
     /// zone apex when that is not a valid name.
     fn ns_name(&self) -> Vec<String> {
@@ -308,13 +323,14 @@ impl Ctx<'_> {
                 mname: self.ns_name(),
                 rname,
                 serial: self.ix.serial,
-                minimum: self.ttl(),
+                minimum: self.zone.negative_ttl(),
             },
         }
     }
 
     /// NOERROR with no answer, or NXDOMAIN, with the SOA for negative
-    /// caching when there is a zone.
+    /// caching when there is a zone (sent with the negative TTL, see
+    /// [`Zone::negative_ttl`]).
     fn negative(&self, rcode: u8, apex: Option<&Apex>) -> Outcome {
         let mut o = Outcome::rcode(rcode, true);
         if let Some(a) = apex {
@@ -399,6 +415,8 @@ impl Ctx<'_> {
         let Some(addrs) = self.ix.lookup(&host) else {
             let rcode = if self.ix.empty_non_terminals.contains(&host) {
                 RCODE_NOERROR
+            } else if self.ix.unsynced {
+                return Outcome::rcode(RCODE_SERVFAIL, false);
             } else {
                 RCODE_NXDOMAIN
             };
@@ -466,6 +484,9 @@ impl Ctx<'_> {
         let (Some(z), Some(apex)) = (zone, apex) else {
             return Outcome::rcode(RCODE_REFUSED, false);
         };
+        if self.ix.unsynced && valid.as_ref().is_some_and(|ds| ds.len() == full) {
+            return Outcome::rcode(RCODE_SERVFAIL, false);
+        }
         if digits.len() == z.digits.len() {
             return self.apex(&apex);
         }
@@ -610,7 +631,14 @@ pub fn answer(
         let sections = [&o.answer, &o.authority, &o.additional];
         for (i, rrs) in sections.iter().enumerate() {
             for rr in rrs.iter() {
-                put_rr(out, rr, zone.ttl);
+                // An authority SOA is only ever the negative-caching SOA of
+                // an NXDOMAIN or NODATA answer (RFC 2308 section 3).
+                let ttl = if i == 1 && rr.rtype == TYPE_SOA {
+                    zone.negative_ttl()
+                } else {
+                    zone.ttl
+                };
+                put_rr(out, rr, ttl);
             }
             set_count(out, i + 1, rrs.len() as u16);
         }
@@ -630,42 +658,6 @@ pub fn answer(
         put_opt_rr(out);
     }
     true
-}
-
-/// Returns the lowercase host name (without zone suffix) if `msg` is an
-/// in-zone `A`/`AAAA`/`ANY` query that `ix` does not resolve or only resolves
-/// from a stale cached entry, indicating a `node::lookup` should be issued.
-pub fn unknown_host(zone: &Zone, ix: &Index, msg: &[u8]) -> Option<String> {
-    let Parsed::Query(q) = parse_query(msg) else {
-        return None;
-    };
-    if q.qclass != CLASS_IN || !matches!(q.qtype, TYPE_A | TYPE_AAAA | TYPE_ANY) {
-        return None;
-    }
-    let labels: Vec<Vec<u8>> = q.name.labels().map(|l| l.to_ascii_lowercase()).collect();
-    let (n, s) = (labels.len(), zone.suffix.len());
-    let in_zone = n > s
-        && labels[n - s..]
-            .iter()
-            .zip(&zone.suffix)
-            .all(|(a, b)| a == b.as_bytes());
-    let host = &labels[..n.saturating_sub(s)];
-    if !in_zone
-        || labels.last().is_some_and(|l| l == b"arpa")
-        || !host.iter().all(|l| valid_label(l))
-    {
-        return None;
-    }
-    let host: Vec<&str> = host
-        .iter()
-        .map(|l| std::str::from_utf8(l).unwrap_or(""))
-        .collect();
-    let host = host.join(".");
-    match ix.owner(&host) {
-        Some(h) => h.stale,
-        None => !ix.empty_non_terminals.contains(&host),
-    }
-    .then_some(host)
 }
 
 fn resolve(zone: &Zone, ix: &Index, q: &Query) -> Outcome {

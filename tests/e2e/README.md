@@ -20,7 +20,7 @@ OFFLOADS=1 tests/e2e/run.sh      # run with TUN and UDP offloads enabled
 
 `run.sh` builds release binaries unless given `--no-build` (or overrides via `CLAWBULA`, `CLAWBULA_CERT`, `NODE_A_BIN`, etc.), generates a fresh CA and PSK per run, and reports `PASS`/`FAIL` per check. Failed runs keep their temp directory (configs, logs, `--test` output, PKI, and namespace dumps); pass `--keep` to retain passing runs as well.
 
-Scenarios live in `scenarios/`: `basic`, `ipv6`, `firewall`, `punch`, `nat_move`, `relay`, `unsafe_routes`, `full_tunnel`, `roaming`, `promote`, `promote_relay`, `reload`, `dns`, `psk_mismatch`, `psk_rotation`, `rekey` (~5 min, tests real session lifetimes), and `wire_obfs` (verifies packet captures contain no fixed bytes). Because the wire format has no plaintext header bytes, nftables counters classify packets by size (`lib/common.sh`).
+Scenarios live in `scenarios/`: `basic`, `ipv6`, `firewall`, `punch`, `nat_move`, `relay`, `unsafe_routes`, `full_tunnel`, `roaming`, `promote`, `promote_relay`, `reload`, `dns`, `book`, `psk_mismatch`, `psk_rotation`, `rekey` (~5 min, tests real session lifetimes), and `wire_obfs` (verifies packet captures contain no fixed bytes). Because the wire format has no plaintext header bytes, nftables counters classify packets by size (`lib/common.sh`).
 
 Benchmark tuning env vars: `BENCH_TIME`, `BENCH_MTU`, `BENCH_ROUTINES`, `BENCH_OFFLOADS`, `BENCH_UDP_LEN`, `BENCH_OUT`. Other options: `--timeout SEC`, `LOG_LEVEL=debug`, `E2E_TMPDIR`.
 

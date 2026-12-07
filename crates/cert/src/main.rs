@@ -162,6 +162,12 @@ struct SignArgs {
     /// Overwrite existing output files.
     #[arg(long)]
     force: bool,
+    /// Sign with a CA whose validity has not started yet (pre-signing for a
+    /// CA rotation). The certificate starts when the CA does; published
+    /// earlier, it would outrank the host's current certificate everywhere
+    /// at once and leave the host unreachable until then.
+    #[arg(long)]
+    allow_future_ca: bool,
 }
 
 /// A revocation is valid from now until the CA expires, and outranks older
@@ -201,6 +207,11 @@ struct RevokeArgs {
     /// Revoke --cert even when --ca-crt did not sign it.
     #[arg(long, conflicts_with = "ip")]
     allow_other_issuer: bool,
+    /// Revoke under a CA whose validity has not started yet. The revocation
+    /// starts when the CA does, and outranks the address's current entries
+    /// at once once published.
+    #[arg(long)]
+    allow_future_ca: bool,
 }
 
 #[derive(Args)]

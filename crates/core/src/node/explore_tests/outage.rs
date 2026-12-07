@@ -1465,12 +1465,28 @@ const GUARD_STEADY_SEEDS: u64 = 200;
 const GUARD_RESUME_SEEDS: u64 = 300;
 
 /// Max allowed delivery gap under steady bidirectional traffic with one-end
-/// loss on `a`'s link (~1.5x the worst of 1500 seeds: 10.4 s at 10%, 12.1 s at
-/// 30%). Worst gaps occur at phase 3 entry after a phase-2 blackout or
-/// lighthouse outage while relayed rehandshakes wait for their next attempt
-/// (10 tries over ~6.5 s via `HANDSHAKE_TRY_INTERVAL` and `HANDSHAKE_RETRIES`).
+/// loss on `a`'s link. At 10% loss ~1.5x the worst of 1500 seeds (10.4 s).
+/// At 30% loss a sweep of 7,500 seeds found a rare tail of ~1 run in 3,000
+/// (worst 26.5 s and 21.4 s before the address book, 28.4 s after, with the
+/// same p99 of 4.5 to 4.7 s and the same handshake timeout counts), so the
+/// bound is ~1.3x that tail; [`GUARD_TAIL`] keeps the guard sensitive to a
+/// shifted distribution the max alone would miss. Worst gaps occur at phase
+/// 3 entry after a phase-2 blackout or lighthouse outage while relayed
+/// rehandshakes wait for their next attempt (10 tries over ~6.5 s via
+/// `HANDSHAKE_TRY_INTERVAL` and `HANDSHAKE_RETRIES`), and compound when
+/// consecutive handshake rounds are lost.
 const GUARD_GAP: [(u32, Duration); 2] =
-    [(10, Duration::from_secs(16)), (30, Duration::from_secs(18))];
+    [(10, Duration::from_secs(16)), (30, Duration::from_secs(36))];
+
+/// Tail guard over the [`GUARD_STEADY_SEEDS`] steady runs per loss rate:
+/// (loss %, gap, most runs whose worst gap may exceed it). Baseline counts
+/// over the 200 seeds: 5 over 6 s at 10% loss, 5 over 8 s at 30% loss; the
+/// limit of 10 gives <2% false-alarm probability on RNG shifts while still
+/// catching any real distribution regression.
+const GUARD_TAIL: [(u32, Duration, usize); 2] = [
+    (10, Duration::from_secs(6), 10),
+    (30, Duration::from_secs(8), 10),
+];
 
 /// Max allowed resumption delay after silence (~1.5x the worst of 1500 seeds):
 /// - `Nothing` (1.8 s), `Rebind` (2.3 s): sessions expired during silence
@@ -1489,8 +1505,8 @@ const GUARD_RESUME: [(Quiet, Duration); 6] = [
     (Quiet::Untold, Duration::from_millis(5500)),
 ];
 
-/// Regression guard invoked by `cargo xtask explore`: checks [`GUARD_GAP`] and
-/// [`GUARD_RESUME`] over fixed seeds under [`Cond::REAL`].
+/// Regression guard invoked by `cargo xtask explore`: checks [`GUARD_GAP`],
+/// [`GUARD_TAIL`] and [`GUARD_RESUME`] over fixed seeds under [`Cond::REAL`].
 #[test]
 #[ignore]
 fn outage_guard() {
@@ -1503,14 +1519,38 @@ fn outage_guard() {
         .flat_map(|s| GUARD_RESUME.map(|(q, _)| (s, q, false, 0)))
         .collect();
     let mut failed = Vec::new();
+    let mut gaps: Vec<(u32, Duration)> = Vec::new();
     for r in outage_jobs(steady, threads, false) {
         let Some(Bad::End(p)) = r.bad else { continue };
+        gaps.push((p, r.worst()));
         let bound = GUARD_GAP.iter().find(|g| g.0 == p).unwrap().1;
         if r.worst() > bound {
             failed.push(format!(
                 "gap {:.1}s > {bound:?}: {}",
                 r.worst().as_secs_f64(),
                 replay(&r)
+            ));
+        }
+    }
+    for (p, over, most) in GUARD_TAIL {
+        let mut mine: Vec<Duration> = gaps.iter().filter(|g| g.0 == p).map(|g| g.1).collect();
+        mine.sort_unstable();
+        assert_eq!(
+            mine.len() as u64,
+            GUARD_STEADY_SEEDS,
+            "every seed ran at {p}%"
+        );
+        let tail = mine.iter().filter(|g| **g > over).count();
+        let p99 = mine[(mine.len() * 99).div_ceil(100) - 1];
+        println!(
+            "outage guard: {p}% loss: p50 {:.1}s, p99 {:.1}s, max {:.1}s, {tail} over {over:?}",
+            mine[mine.len() / 2].as_secs_f64(),
+            p99.as_secs_f64(),
+            mine.last().unwrap().as_secs_f64(),
+        );
+        if tail > most {
+            failed.push(format!(
+                "{tail} steady runs at {p}% loss over {over:?} (at most {most})"
             ));
         }
     }

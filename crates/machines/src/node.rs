@@ -69,7 +69,7 @@ pub enum Kind {
     Probe,
     ProbeReply,
     Punch,
-    /// Node-internal control packets (relay control, forwards, cert lookups).
+    /// Node-internal control packets (relay control, forwards, book sync).
     /// `data` is true if the packet expects a response.
     Other { data: bool },
 }

@@ -25,7 +25,10 @@
 # Node credentials. Each field accepts a file path or inline PEM text.
 [pki]
 # Trusted CA certificate(s) created by `clawbula-cert ca`. CA networks define the
-# overlay IP range, which is excluded from all unsafe routes.
+# overlay IP range, which is excluded from all unsafe routes. An expired CA left
+# here cannot issue usable certificates, but its existing entries (and any new
+# shadowing entry signed with its key below its notAfter) stay in force: remove
+# it once no revocation it signed is still needed.
 ca = "/etc/clawbula/ca.crt"
 cert = "/etc/clawbula/host.crt"
 key = "/etc/clawbula/host.key"
@@ -134,7 +137,8 @@ port = 0
 #listen = "10.100.0.1:53"
 # Zone suffix (e.g. "mynet.internal"). Empty serves bare certificate names.
 #suffix = "mynet.internal"
-# Record and negative-cache TTL.
+# Record TTL. Negative answers (NXDOMAIN, NODATA) are cached at most 5 s
+# (or this, if lower), as a miss may be a host the book has not synced yet.
 #ttl = "60s"
 
 # TUN interface and routing settings. Overlay IP addresses come from pki.cert.
@@ -208,6 +212,31 @@ format = "text"
 # Defaults to /run/clawbula/<tun.dev>.sock. Empty string disables it. Needs a restart.
 [control]
 #socket = "/run/clawbula/clawbula1.sock"
+
+# The address book: every host certificate and key-less revocation the network
+# has gossiped, kept per CA for as long as that CA is in pki.ca (expired or not)
+# and re-verified on load. It reads no clock: a wrong clock loses no entry.
+# Every book setting lives here (including the seed).
+[book]
+# Where the book is saved (atomically, mode 0600, at most every 5 s).
+# Defaults to /var/lib/clawbula/<tun.dev>.book (clawbula.book with tun.disabled),
+# or the app's private files directory on Android, falling back to RAM only
+# with a warning if that is not writable. An explicit
+# path must be writable. Empty string keeps the book in RAM only (no disk writes,
+# e.g. for flash storage or stateless nodes).
+#path = "/var/lib/clawbula/clawbula1.book"
+# Read-only entries merged at startup, for nodes without storage (container or
+# router images): a saved book file or a PEM bundle of certificates/revocations.
+# An entry whose notBefore is more than 300 s ahead is merged with a warning.
+#seed = "/etc/clawbula/book-seed.pem"
+# Changing path needs a restart; require_sync, sync_timeout and seed (merged again)
+# apply on reload.
+# Hold handshakes with non-lighthouse peers until every trusted CA has synced
+# with the configured lighthouses (recommended for servers). With it, outbound
+# and inbound handshakes with other peers wait until synced (or sync_timeout).
+#require_sync = false
+# Count every trusted CA as synced this long after startup regardless.
+#sync_timeout = "10s"
 
 # Android-only settings (ignored on Linux).
 #[android]

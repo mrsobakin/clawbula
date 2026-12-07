@@ -526,7 +526,8 @@ fn retries_send_distinct_message_1s() {
             .flatten()
     });
     assert!(open.is_some());
-    assert_eq!(sim.node(a).with_control(|c| c.hs.by_index.len()), 1);
+    // The open round and the certificate request riding along with it.
+    assert_eq!(sim.node(a).with_control(|c| c.hs.by_index.len()), 2);
 }
 
 #[test]

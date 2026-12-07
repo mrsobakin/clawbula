@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use clawbula_core::config::{DNS_PORT, DnsConfig};
-use clawbula_core::dns::{Handled, Held, NodeDns, Transport};
+use clawbula_core::dns::{Handled, NodeDns, Transport};
 use clawbula_core::node::Node;
 use clawbula_core::time::Now;
 use parking_lot::{Mutex, RwLock};
@@ -29,10 +29,9 @@ use crate::linux::sys::Shutdown;
 const MAX_TCP_CONNS: usize = 16;
 /// Idle read/write timeout per TCP connection.
 const TCP_TIMEOUT: Duration = Duration::from_secs(10);
-/// Idle refresh cadence so duplicate-name ordering stays aligned with active tunnels.
+/// Idle refresh cadence, so the index follows the published address book,
+/// the sync state and certificate expiry without waiting for a query.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-/// Poll interval for queries held waiting on a lookup.
-const HOLD_POLL: Duration = Duration::from_millis(20);
 
 /// Shared resolver handle swapped in place on config reload.
 pub(crate) type Resolver = Arc<RwLock<Arc<NodeDns>>>;
@@ -199,19 +198,13 @@ impl Drop for Server {
 fn udp_loop(sock: UdpSocket, stop: &Shutdown, dns: &Resolver) {
     let mut buf = vec![0u8; 65535];
     let mut out = Vec::with_capacity(1500);
-    let mut held: Vec<(Held, SocketAddr)> = Vec::new();
     let send = |out: &[u8], to: SocketAddr| {
         if let Err(e) = sock.send_to(out, to) {
             debug!(error = %e, client = %to, "failed to send a dns response");
         }
     };
     loop {
-        let wait = if held.is_empty() {
-            REFRESH_INTERVAL
-        } else {
-            HOLD_POLL
-        };
-        match stop.wait_timeout(sock.as_raw_fd(), libc::POLLIN, Some(wait)) {
+        match stop.wait_timeout(sock.as_raw_fd(), libc::POLLIN, Some(REFRESH_INTERVAL)) {
             Err(_) => return,
             Ok(false) => dns.read().refresh(Now::system()),
             Ok(true) => loop {
@@ -221,7 +214,6 @@ fn udp_loop(sock: UdpSocket, stop: &Shutdown, dns: &Resolver) {
                         let now = Now::system();
                         match d.handle_query(now, src.ip(), &buf[..n], Transport::Udp, &mut out) {
                             Handled::Answered => send(&out, src),
-                            Handled::Held(h) => held.push((h, src)),
                             Handled::Ignore => {}
                         }
                     }
@@ -232,17 +224,6 @@ fn udp_loop(sock: UdpSocket, stop: &Shutdown, dns: &Resolver) {
                     }
                 }
             },
-        }
-        if !held.is_empty() {
-            let d = dns.read().clone();
-            let now = Now::system();
-            held.retain(|(h, src)| {
-                let done = d.settle(now, h, &mut out);
-                if done {
-                    send(&out, *src);
-                }
-                !done
-            });
         }
     }
 }
@@ -315,11 +296,6 @@ fn serve_tcp(mut s: TcpStream, dns: &Resolver) -> io::Result<()> {
         let d = dns.read().clone();
         match d.handle_query(Now::system(), client, &msg[..n], Transport::Tcp, &mut out) {
             Handled::Answered => {}
-            Handled::Held(h) => {
-                while !dns.read().clone().settle(Now::system(), &h, &mut out) {
-                    std::thread::sleep(HOLD_POLL);
-                }
-            }
             Handled::Ignore => return Ok(()),
         }
         let mut framed = Vec::with_capacity(2 + out.len());
@@ -334,7 +310,7 @@ mod tests {
     use super::*;
     use clawbula_core::cert::test_helpers::{new_test_ca, new_test_cert};
     use clawbula_core::config::Config;
-    use clawbula_core::dns::HOLD;
+    use clawbula_core::node::Transmit;
     use clawbula_core::pki::PkiMaterial;
     use std::time::Instant;
 
@@ -369,33 +345,94 @@ mod tests {
         outcome(&r)
     }
 
-    #[test]
-    fn held_queries_are_answered_at_the_deadline() {
-        let now = Now::system();
+    #[derive(Default)]
+    struct Out(Vec<(SocketAddr, Vec<u8>)>);
+
+    impl Transmit for Out {
+        fn send_udp(&mut self, dst: SocketAddr, data: &[u8]) {
+            self.0.push((dst, data.to_vec()));
+        }
+        fn write_tun(&mut self, _packet: &[u8]) {}
+    }
+
+    /// Builds a node `me` (10.0.0.1) and its lighthouse (10.0.0.100) at
+    /// `now`; with `sync`, exchanges their datagrams in memory until `me`
+    /// has synced its book with the lighthouse (without, `me` is left
+    /// unsynced, as on a cold boot).
+    fn node(now: Now, sync: bool) -> Arc<Node> {
         let s = now.unix_secs();
         let ca = new_test_ca(s - 60, s + 3600, &[], &[], &[]);
-        let host = new_test_cert(
-            &ca,
-            "me",
-            s - 60,
-            s + 3600,
-            &["10.0.0.1/24".parse().unwrap()],
-            &[],
-            &[],
-        );
-        let material = PkiMaterial {
-            cert_pem: host.cert.marshal_pem(),
-            key_pem: host.private_key_pem.clone(),
-            ca_pem: ca.cert.marshal_pem(),
-            psk_files: Vec::new(),
+        let material = |name: &str, ip: &str| {
+            let host = new_test_cert(
+                &ca,
+                name,
+                s - 60,
+                s + 3600,
+                &[format!("{ip}/24").parse().unwrap()],
+                &[],
+                &[],
+            );
+            PkiMaterial {
+                cert_pem: host.cert.marshal_pem(),
+                key_pem: host.private_key_pem.clone(),
+                ca_pem: ca.cert.marshal_pem(),
+                psk_files: Vec::new(),
+            }
         };
-        let cfg = Config::from_toml_str(
+        let psk = "[psk]\nkeys = [\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=\"]\n";
+        let lh_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let me_addr: SocketAddr = "127.0.0.1:10".parse().unwrap();
+        let cfg = Config::from_toml_str(&format!(
             "[lighthouse]\nhosts = [\"10.0.0.100\"]\n\
-             [static_host_map]\n\"10.0.0.100\" = [\"127.0.0.1:9\"]\n\
-             [psk]\nkeys = [\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=\"]\n",
-        )
+             [static_host_map]\n\"10.0.0.100\" = [\"{lh_addr}\"]\n{psk}"
+        ))
         .unwrap_or_else(|e| panic!("{e}"));
-        let node = Arc::new(Node::new(&cfg, &material, now).unwrap());
+        let lh_cfg = Config::from_toml_str(&format!(
+            "[lighthouse]\nam_lighthouse = true\n[listen]\nport = 9\npublic = true\n{psk}"
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let me = Arc::new(Node::new(&cfg, &material("me", "10.0.0.1"), now).unwrap());
+        let lh = Arc::new(Node::new(&lh_cfg, &material("lh", "10.0.0.100"), now).unwrap());
+        me.set_listen_port(me_addr.port());
+        lh.set_listen_port(lh_addr.port());
+        if !sync {
+            assert!(!me.book_synced());
+            return me;
+        }
+        let (mut wm, mut wl) = (me.new_worker(), lh.new_worker());
+        let mut t = now;
+        for _ in 0..200 {
+            if me.book_synced() {
+                return me;
+            }
+            let (mut om, mut ol) = (Out::default(), Out::default());
+            me.handle_timeout(t, &mut om);
+            lh.handle_timeout(t, &mut ol);
+            while !om.0.is_empty() || !ol.0.is_empty() {
+                let (mut nm, mut nl) = (Out::default(), Out::default());
+                wl.handle_udp_batch(t, &mut nl, |f| {
+                    for (dst, d) in &mut om.0 {
+                        if *dst == lh_addr {
+                            f(me_addr, d);
+                        }
+                    }
+                });
+                wm.handle_udp_batch(t, &mut nm, |f| {
+                    for (dst, d) in &mut ol.0 {
+                        if *dst == me_addr {
+                            f(lh_addr, d);
+                        }
+                    }
+                });
+                (om, ol) = (nm, nl);
+            }
+            t = t.advance(Duration::from_millis(50));
+        }
+        panic!("the node never synced with its lighthouse");
+    }
+
+    fn serve(node: Arc<Node>) -> (Server, SocketAddr) {
+        let cfg = Config::default();
         let resolver = Arc::new(RwLock::new(Arc::new(NodeDns::new(node, &cfg.dns))));
         let port = UdpSocket::bind("127.0.0.1:0")
             .unwrap()
@@ -403,28 +440,50 @@ mod tests {
             .unwrap()
             .port();
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let server = Server::start(addr, resolver).unwrap();
+        (Server::start(addr, resolver).unwrap(), addr)
+    }
 
+    #[test]
+    fn misses_are_answered_at_once() {
+        let (server, addr) = serve(node(Now::system(), true));
         let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut buf = [0u8; 512];
+        // Nothing holds a miss: both answers come back in send order.
         let t = Instant::now();
         udp.send_to(&query("nobody"), addr).unwrap();
         udp.send_to(&query("me"), addr).unwrap();
         let n = udp.recv(&mut buf).unwrap();
-        assert_eq!(outcome(&buf[..n]), (0, 1), "its own name first");
-        assert!(t.elapsed() < HOLD);
+        assert_eq!(outcome(&buf[..n]), (3, 0), "NXDOMAIN at once");
         let n = udp.recv(&mut buf).unwrap();
-        assert_eq!(outcome(&buf[..n]), (3, 0), "NXDOMAIN at the deadline");
-        assert!(t.elapsed() >= HOLD);
+        assert_eq!(outcome(&buf[..n]), (0, 1), "its own name");
+        assert!(t.elapsed() < Duration::from_secs(1));
 
-        let t = Instant::now();
-        let mut held = tcp_ask(addr, "nobody.else");
-        let mut other = tcp_ask(addr, "me");
-        assert_eq!(tcp_read(&mut other), (0, 1), "not held up by the other");
-        assert!(t.elapsed() < HOLD);
-        assert_eq!(tcp_read(&mut held), (3, 0));
-        assert!(t.elapsed() >= HOLD);
+        let mut miss = tcp_ask(addr, "nobody.else");
+        assert_eq!(tcp_read(&mut miss), (3, 0));
+        let mut hit = tcp_ask(addr, "me");
+        assert_eq!(tcp_read(&mut hit), (0, 1));
+        server.stop();
+    }
+
+    #[test]
+    fn misses_are_servfail_until_synced() {
+        let (server, addr) = serve(node(Now::system(), false));
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buf = [0u8; 512];
+        udp.send_to(&query("nobody"), addr).unwrap();
+        let n = udp.recv(&mut buf).unwrap();
+        assert_eq!(
+            outcome(&buf[..n]),
+            (2, 0),
+            "SERVFAIL, not a cacheable NXDOMAIN"
+        );
+        udp.send_to(&query("me"), addr).unwrap();
+        let n = udp.recv(&mut buf).unwrap();
+        assert_eq!(outcome(&buf[..n]), (0, 1), "known names still answer");
+        let mut miss = tcp_ask(addr, "nobody.else");
+        assert_eq!(tcp_read(&mut miss), (2, 0));
         server.stop();
     }
 }

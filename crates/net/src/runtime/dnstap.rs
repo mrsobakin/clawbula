@@ -14,11 +14,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use clawbula_core::dns::{Handled, Held, Transport, answer};
+use clawbula_core::dns::{Handled, Transport, answer};
 use clawbula_core::packet::{checksum, set_transport_checksum};
 use clawbula_core::time::{Instant, Now};
 use parking_lot::{Condvar, Mutex};
-use tracing::debug;
 
 use super::dns::Resolver;
 
@@ -34,8 +33,6 @@ const UDP: u8 = 17;
 const MAX_ASKED: usize = 256;
 /// Expiry timeout for in-flight host-delegated queries.
 const ASK_TIMEOUT: Duration = Duration::from_secs(10);
-/// Poll interval for overlay queries held waiting on a lookup.
-const HOLD_POLL: Duration = Duration::from_millis(20);
 const RCODE_SERVFAIL: u8 = 2;
 const RCODE_REFUSED: u8 = 5;
 
@@ -58,7 +55,6 @@ struct State {
     next_id: u64,
     foreign: VecDeque<(u64, Vec<u8>)>,
     asked: HashMap<u64, Asked>,
-    held: Vec<(Held, Flow)>,
     closed: bool,
 }
 
@@ -76,21 +72,13 @@ pub struct DnsTap {
 
 impl DnsTap {
     pub(crate) fn start(resolver: Resolver, mtu: usize, sink: Sink) -> Arc<DnsTap> {
-        let tap = Arc::new(DnsTap {
+        Arc::new(DnsTap {
             resolver,
             sink,
             mtu,
             state: Mutex::default(),
             wake: Condvar::new(),
-        });
-        let t = tap.clone();
-        let spawned = std::thread::Builder::new()
-            .name("dns-tap".into())
-            .spawn(move || t.settle_held());
-        if let Err(e) = spawned {
-            debug!(error = %e, "no thread for the dns tap: names being looked up are answered late");
-        }
-        tap
+        })
     }
 
     /// Intercepts `pkt` if it is a UDP DNS query addressed to [`ADDRS`].
@@ -112,10 +100,6 @@ impl DnsTap {
         }
         match dns.handle_query(now, flow.client.ip(), msg, Transport::Udp, &mut out) {
             Handled::Answered => self.reply(flow, &out),
-            Handled::Held(h) => {
-                self.state.lock().held.push((h, flow));
-                self.wake.notify_all();
-            }
             Handled::Ignore => {}
         }
         true
@@ -175,35 +159,6 @@ impl DnsTap {
     pub(crate) fn close(&self) {
         self.state.lock().closed = true;
         self.wake.notify_all();
-    }
-
-    fn settle_held(&self) {
-        let mut out = Vec::with_capacity(512);
-        loop {
-            let mut held = {
-                let mut st = self.state.lock();
-                while st.held.is_empty() && !st.closed {
-                    self.wake.wait(&mut st);
-                }
-                if st.closed {
-                    return;
-                }
-                std::mem::take(&mut st.held)
-            };
-            let dns = self.resolver.read().clone();
-            let now = Now::system();
-            held.retain(|(h, flow)| {
-                let done = dns.settle(now, h, &mut out);
-                if done {
-                    self.reply(*flow, &out);
-                }
-                !done
-            });
-            if !held.is_empty() {
-                self.state.lock().held.append(&mut held);
-                std::thread::sleep(HOLD_POLL);
-            }
-        }
     }
 
     fn reply(&self, flow: Flow, msg: &[u8]) {

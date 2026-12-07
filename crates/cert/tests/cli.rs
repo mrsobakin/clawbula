@@ -1204,3 +1204,78 @@ fn revoke_and_check() {
     assert!(s.contains("FAILED: bad.crt#3"), "{s}");
     assert!(s.contains("exactly 1 network"), "{s}");
 }
+
+/// Writes a CA valid over `[nb, na)` (unix seconds) and its key to `dir`.
+fn write_ca(dir: &Path, nb: u64, na: u64) -> Certificate {
+    let (ca_pub, ca_priv) = ed25519_keypair();
+    let ca = TbsCertificate {
+        name: "timed-ca".into(),
+        networks: vec!["10.1.0.0/16".parse().unwrap()],
+        is_ca: true,
+        not_before: nb,
+        not_after: na,
+        public_key: ca_pub,
+        ..Default::default()
+    }
+    .sign(None, &ca_priv)
+    .unwrap();
+    fs::write(dir.join("ca.crt"), ca.marshal_pem()).unwrap();
+    fs::write(
+        dir.join("ca.key"),
+        marshal_signing_private_key_to_pem(&ca_priv),
+    )
+    .unwrap();
+    ca
+}
+
+#[test]
+fn a_ca_not_valid_yet_needs_allow_future_ca() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let t = now();
+    let ca = write_ca(dir, t + 3600, t + 7200);
+    let sign = ["sign", "--name", "a", "--networks", "10.1.0.5/16"];
+    run(dir, &sign).failure("is not valid yet");
+    assert!(!dir.join("a.crt").exists(), "nothing written");
+    let revoke = ["revoke", "--ip", "10.1.0.6/16", "--out-crt", "b.rev"];
+    run(dir, &revoke).failure("--allow-future-ca");
+    assert!(!dir.join("b.rev").exists(), "nothing written");
+
+    let out = run(dir, &[&sign[..], &["--allow-future-ca"]].concat()).success();
+    assert!(out.stderr().contains("do not publish"), "{}", out.stderr());
+    let a = read_cert(&dir.join("a.crt"));
+    assert_eq!(a.not_before(), ca.not_before(), "starts with the CA");
+    assert_eq!(a.not_after(), ca.not_after());
+    run(
+        dir,
+        &[
+            "sign",
+            "--name",
+            "c",
+            "--networks",
+            "10.1.0.7/16",
+            "--duration",
+            "10m",
+            "--allow-future-ca",
+        ],
+    )
+    .success();
+    let c = read_cert(&dir.join("c.crt"));
+    assert_eq!(
+        c.not_after(),
+        ca.not_before() + 600,
+        "counted from the CA's start"
+    );
+
+    run(dir, &[&revoke[..], &["--allow-future-ca"]].concat()).success();
+    let r = read_cert(&dir.join("b.rev"));
+    assert!(r.is_keyless());
+    assert_eq!(r.not_before(), ca.not_before());
+    assert!(r.check_signature(ca.public_key()));
+
+    // An expired CA is refused, flag or not.
+    let old = TempDir::new().unwrap();
+    write_ca(old.path(), t - 7200, t - 3600);
+    run(old.path(), &[&sign[..], &["--allow-future-ca"]].concat()).failure("has expired");
+    run(old.path(), &revoke).failure("has expired");
+}

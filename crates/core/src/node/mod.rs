@@ -9,7 +9,8 @@
 //! a new `Node` and retire the old one. State is organized in four layers:
 //!
 //! 1. **Snapshots (`ArcSwap`)**: PKI, firewall, routes, runtime settings,
-//!    remote allow list, and local networks, loaded lock-free on the data path.
+//!    remote allow list, local networks, and the address book
+//!    ([`book_io`]), loaded lock-free on the data path.
 //! 2. **Data-plane tables ([`hostmap::HostMap`])**: read-mostly `RwLock` whose
 //!    generation counter bumps on every mutation so each [`Worker`] lookup
 //!    cache avoids locking in steady state.
@@ -21,15 +22,16 @@
 //!    `fetch_add`, one-shot swap flags, or monotonic CAS tied to the snapshot;
 //!    see [`timers`], [`path::SharedPath`], [`session`]).
 //! 4. **Control state (`Mutex<Control>`)**: pending handshakes, timer wheels,
-//!    lighthouse state, and session-machine transitions. The data path only
+//!    lighthouse state, the address book, and session-machine transitions. The data path only
 //!    acquires it on rare events; packets waiting on a running handshake join
 //!    the attempt under the peer lock alone (`inside.rs`).
 //!
 //! Lock order: `control` -> per-peer lock -> `hostmap` -> per-session locks
 //! -> `RemoteList`. Leaves (nothing is acquired while one is held, and none
 //! is held across AEAD or ML-KEM work): `pending_indexes` (written only
-//! under `control`), `orphan_tails`, `psk_misses`, `msg1_limit` and the
-//! timer. Never acquire `control` while holding a hostmap or peer lock, and
+//! under `control`), `orphan_tails`, `psk_misses`, `msg1_limit`, `last_now`, the
+//! timer, and the book store's `writes` ([`book_io::BookStore`]; its
+//! `writing` lock is held across disk writes and never under `control`). Never acquire `control` while holding a hostmap or peer lock, and
 //! never hold a lock across AEAD encryption/decryption for another tunnel.
 //!
 //! # Buffers
@@ -50,18 +52,16 @@
 //! fails its index's checks falls through to the head check. Everything else
 //! is silently dropped.
 
+mod book_io;
 mod conn_mgr;
 pub(crate) mod conn_state;
-mod dup_addr;
 mod events;
 mod halves;
 mod handshake_mgr;
 pub(crate) mod hostmap;
 mod inside;
 pub(crate) mod isolation;
-pub(crate) mod keys;
 mod lh_io;
-pub(crate) mod lookup;
 mod outside;
 pub mod path;
 mod path_io;
@@ -76,6 +76,7 @@ mod send;
 pub(crate) mod session;
 pub(crate) mod settings;
 mod status;
+pub(crate) mod sync;
 pub(crate) mod timer_wheel;
 pub mod timers;
 pub use clawbula_machines::tunnel;
@@ -83,6 +84,8 @@ mod tunnel_io;
 pub(crate) mod window;
 mod worker;
 
+#[cfg(test)]
+mod book_tests;
 #[cfg(test)]
 mod explore_tests;
 #[cfg(test)]
@@ -106,6 +109,8 @@ mod relay_tests;
 #[cfg(test)]
 pub mod sim;
 #[cfg(test)]
+mod sync_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::HashMap;
@@ -118,6 +123,7 @@ use arc_swap::ArcSwap;
 use ipnet::{IpNet, Ipv6Net};
 use parking_lot::Mutex;
 
+use crate::book::{Book, BookSnapshot};
 use crate::cert::Certificate;
 use crate::config::Config;
 #[cfg(test)]
@@ -141,6 +147,9 @@ pub use routes::{Gateway, Route, RouteError};
 pub(crate) use settings::{HandshakeConfig, RuntimeSettings};
 pub use settings::{ListenSettings, TunSettings};
 pub use status::{HandshakeStatus, NodeStatus, PeerStatus};
+pub use sync::{
+    BookCaStatus, BookEntryStatus, BookStatus, BookWalkStatus, PublishReport, PublishedEntry,
+};
 pub use worker::Worker;
 #[cfg(test)]
 pub(crate) use {
@@ -311,11 +320,15 @@ stats! {
     cert_requests_answered,
     rekeys_started,
     sessions_expired,
-    /// Sessions whose certificate claims an overlay address held by another key.
-    duplicate_vpn_addrs,
-    /// Handshakes refused for claiming a lighthouse address held by another key.
-    lighthouse_impostors_refused,
-    /// Peer test requests, path probes, or lookups dropped by [`session::REPLY_RATE`].
+    /// Handshakes refused because the address book holds a newer certificate
+    /// or a revocation for the peer's address.
+    handshakes_superseded,
+    /// Handshakes held back until the initial book sync (`book.require_sync`).
+    handshakes_held,
+    /// Peers whose sessions were evicted by the address book (a new key, a
+    /// revocation, a blocklisted certificate, or an untrusted issuer).
+    book_evictions,
+    /// Peer test requests or path probes dropped by [`session::REPLY_RATE`].
     replies_limited,
     /// DNS queries dropped by [`crate::dns::QUERY_RATE`].
     dns_queries_limited,
@@ -366,9 +379,13 @@ pub(crate) struct Control {
     pub hs: Handshakes,
     pub tunnels: tunnel_io::Tunnels,
     pub cm: ConnManager,
+    /// The address book; published to `Node::book` after every change
+    /// ([`Node::publish_book`]).
+    pub book: Book,
+    pub book_sync: book_io::BookSync,
+    /// The book sync requester ([`sync`]).
+    pub sync: sync::SyncState,
     next_fw_purge: Option<Instant>,
-    dup_addr_warnings: dup_addr::DupAddrWarnings,
-    lh_impostor_warnings: dup_addr::DupAddrWarnings,
     unreachable: events::Unreachable,
     /// Last logged list of excluded local interfaces.
     excluded_ifs: Vec<String>,
@@ -421,6 +438,18 @@ impl LocalInterface {
 
 pub struct Node {
     pki: ArcSwap<PkiSnapshot>,
+    /// The latest published `Control::book` (written only under `control`).
+    book: ArcSwap<BookSnapshot>,
+    /// The trusted CAs and our digests of them, refreshed with every
+    /// publish of `book` (under `control`) and read lock-free by the sync
+    /// responder and advertisers ([`sync::Advert`]).
+    advert: ArcSwap<sync::Advert>,
+    /// Every trusted CA counts as synced (mirrors `Control::book_sync`,
+    /// written under `control`; read lock-free by DNS and the sync trigger).
+    synced_all: AtomicBool,
+    /// Where and when the book is written; shared with the node that
+    /// replaces this one on reload.
+    book_store: ArcSwap<book_io::BookStore>,
     /// Key for unmasking inbound packet indexes (`wire::index_key`); fixed per node.
     index_key: crate::crypto::HpKey,
     /// Whether outbound indexes are masked (`obfuscation.mask_index`), also
@@ -450,7 +479,6 @@ pub struct Node {
     /// Tails that overtook their head (leaf lock; see [`halves::OrphanTails`]).
     pub(crate) orphan_tails: Mutex<halves::OrphanTails>,
     punch_queue: Mutex<Vec<(IpAddr, PunchReason)>>,
-    lookups: Mutex<lookup::Lookups>,
     rekeys: Mutex<Vec<(u32, tunnel::Why)>>,
     promotes: Mutex<Vec<IpAddr>>,
     relay_connect_queue: Mutex<Vec<IpAddr>>,
@@ -512,7 +540,13 @@ impl Node {
         let peers = tunnels.shared();
         let cm = ConnManager::new();
         let routines = tun.routines;
-        Ok(Node {
+        let book_sync = book_io::BookSync::new(
+            &cfg.book,
+            pki.state.ca_pool(),
+            !settings.relays.is_empty(),
+            now.mono,
+        );
+        let node = Node {
             index_key: crate::wire::index_key(pki.credential.keys.public()),
             mask_index: cfg.obfuscation.mask_index,
             data_pad: crate::obfs::DataPad {
@@ -529,6 +563,10 @@ impl Node {
                     .fold(tun.mtu, u32::min) as usize,
             },
             pki: ArcSwap::from_pointee(pki),
+            book: ArcSwap::from_pointee(BookSnapshot::default()),
+            advert: ArcSwap::from_pointee(sync::Advert::default()),
+            synced_all: AtomicBool::new(false),
+            book_store: ArcSwap::from_pointee(book_io::BookStore::default()),
             firewall: ArcSwap::from_pointee(firewall),
             settings: ArcSwap::from_pointee(settings),
             routes: ArcSwap::from_pointee(routes),
@@ -541,9 +579,10 @@ impl Node {
                 hs,
                 tunnels,
                 cm,
+                book: Book::new(),
+                book_sync,
+                sync: sync::SyncState::default(),
                 next_fw_purge: None,
-                dup_addr_warnings: Default::default(),
-                lh_impostor_warnings: Default::default(),
                 unreachable: Default::default(),
                 excluded_ifs: Vec::new(),
                 relay_connects: Vec::new(),
@@ -555,7 +594,6 @@ impl Node {
             psk_misses: Mutex::new(Default::default()),
             orphan_tails: Mutex::new(Default::default()),
             punch_queue: Mutex::new(Vec::new()),
-            lookups: Mutex::new(lookup::Lookups::default()),
             rekeys: Mutex::new(Vec::new()),
             promotes: Mutex::new(Vec::new()),
             relay_connect_queue: Mutex::new(Vec::new()),
@@ -571,7 +609,12 @@ impl Node {
             retired: AtomicBool::new(false),
             deaf: AtomicBool::new(false),
             stats: Stats::default(),
-        })
+        };
+        {
+            let mut ctl = node.control.lock();
+            node.init_book(&mut ctl, now);
+        }
+        Ok(node)
     }
 
     pub fn tun_settings(&self) -> TunSettings {
@@ -662,7 +705,12 @@ impl Node {
             ctl.next_fw_purge,
             ctl.hs.by_index.next_expiry(),
             self.orphan_tails.lock().next_expiry(),
+            self.book_deadline(&ctl),
+            self.sync_deadline(&ctl),
         ];
+        if let Some(now) = asap() {
+            deadlines.push(self.book_write_deadline(now));
+        }
         if !ctl.reconnect.is_empty() {
             deadlines.push(asap());
         }
@@ -670,7 +718,6 @@ impl Node {
             || !self.rekeys.lock().is_empty()
             || !self.promotes.lock().is_empty()
             || !self.relay_connect_queue.lock().is_empty()
-            || self.lookups.lock().queued()
         {
             deadlines.push(asap());
         }
@@ -686,6 +733,12 @@ impl Node {
             return;
         }
         self.note_now(now);
+        self.timeout_under_control(now, out);
+        // The book is written from its published snapshot, without `control`.
+        self.save_book(now.mono, false);
+    }
+
+    fn timeout_under_control(&self, now: Now, out: &mut impl Transmit) {
         let mut ctl = self.control.lock();
         let mut out: &mut dyn Transmit = out;
         ctl.hs.by_index.expire(now.mono);
@@ -704,8 +757,9 @@ impl Node {
             self.request_punch(&mut ctl, now, vpn, reason, &mut out);
         }
 
+        self.book_tick(&mut ctl, now, &mut out);
+        self.sync_tick(&mut ctl, now, &mut out);
         self.run_rekey_requests(&mut ctl, now, &mut out);
-        self.send_lookups(&mut ctl, now, &mut out);
         self.tunnels_tick(&mut ctl, now, &mut out);
         self.promote_tick(&mut ctl, now, &mut out);
         self.relay_connect_tick(&mut ctl, now, &mut out);
@@ -924,38 +978,28 @@ impl Node {
         self.hostmap.primaries().len()
     }
 
-    /// Copies learned keys still trusted by our CA pool, the replay table, the
-    /// monotonic handshake timestamp, and active peers from `old` prior to a
-    /// reload swap. Inherited peers are re-handshaked on the first timeout so
-    /// tunnels migrate immediately.
+    /// Takes over from `old` prior to a reload swap: its address book
+    /// (reconciled with our CA pool, see [`Node::inherit_book`]) and book
+    /// file, the replay table, the monotonic handshake timestamp, and its
+    /// active peers whose certificates still stand under our CA pool,
+    /// blocklist and book. Inherited peers are re-handshaked on the first
+    /// timeout so tunnels migrate immediately; the rest are dropped with the
+    /// old node (and its connection tracking).
     pub fn inherit(&self, old: &Node, now: Now) {
         let old_time = old.hs_time.load(Ordering::Relaxed);
         if old_time.saturating_sub(now.unix_nanos) <= MAX_CLOCK_SKEW.as_nanos() as u64 {
             self.hs_time.fetch_max(old_time, Ordering::Relaxed);
         }
-        let (keys, replay) = {
-            let c = old.control.lock();
-            (c.hs.keys.clone(), c.hs.replay.clone())
-        };
-        let pki = self.pki.load();
-        let pool = pki.state.ca_pool();
-        let now_secs = now.unix_secs();
-        let trusted = |cert: &conn_state::Peer| {
-            !cert
-                .certificate
-                .networks()
-                .iter()
-                .any(|n| pki.state.is_vpn_addr(n.addr()))
-                && pool.verify_cached_certificate(now_secs, cert).is_ok()
-        };
+        let replay = old.control.lock().hs.replay.clone();
+        let book = book_io::InheritedBook::of(old);
         let mut c = self.control.lock();
-        c.hs.keys.inherit(&keys, trusted);
+        self.inherit_book(&mut c, book, now);
         c.hs.replay = replay;
         c.reconnect = old
             .hostmap
             .primaries()
             .iter()
-            .filter(|h| trusted(&h.cs.peer_cert))
+            .filter(|h| self.carries_over(&c, &h.cs.peer_cert, now))
             .map(|h| (h.vpn_addrs.clone(), h.remote()))
             .collect();
     }

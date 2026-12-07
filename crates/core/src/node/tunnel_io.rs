@@ -17,7 +17,6 @@ use parking_lot::RwLock;
 use super::HostSummary;
 use super::conn_state::{REHANDSHAKE_AFTER_MESSAGES, REJECT_AFTER};
 use super::handshake_mgr::{Hello, Pending, PendingIndexes, Round};
-use super::keys::KeyCache;
 use super::path::role_preference;
 use super::peer::{PeerEntry, PeerState, Tracked};
 use super::peer_io::{Brought, Decided};
@@ -26,6 +25,7 @@ use super::settings::HandshakeConfig;
 use super::timer_wheel::TimerWheel;
 use super::tunnel::{self, Action, Built, CHECK_INTERVAL, End, Event, Order, Scope, Timing};
 use super::{Control, Node, PkiSnapshot, Transmit, events, inc};
+use crate::book::Book;
 use crate::config::Level;
 use crate::handshake::{Initiator, Pad, cert_request};
 use crate::logging::List;
@@ -157,16 +157,22 @@ impl Node {
     }
 }
 
-/// Builds a handshake round ([`Action::Build`]): message 1 if the peer's static
-/// key is cached, a certificate request if unknown, or both if doubted.
+/// Builds a handshake round ([`Action::Build`]): message 1 if the address
+/// book holds a usable key for the peer, a certificate request if not, and
+/// both from an attempt's second message 1 on ([`Round::ask`]). Nothing while
+/// the initial book sync holds the peer back ([`Node::sync_holds`]).
 struct RoundBuilder<'a> {
     node: &'a Node,
     now: Now,
     vpn: IpAddr,
     pki: Arc<PkiSnapshot>,
     pending: &'a PendingIndexes,
-    keys: &'a KeyCache,
+    book: &'a Book,
     lighthouse: &'a crate::lighthouse::Lighthouse,
+    /// Held back by the initial book sync.
+    held: bool,
+    /// Message 1 rounds this attempt already built ([`Pending::msg1_rounds`]).
+    msg1_rounds: u8,
 }
 
 impl RoundBuilder<'_> {
@@ -207,11 +213,20 @@ impl RoundBuilder<'_> {
 
     fn build(&mut self, tries: u8) -> Option<(Built, Round)> {
         let pki = self.pki.clone();
+        if self.held {
+            inc(&self.node.stats.handshakes_held);
+            tracing::trace!(peer = %self.vpn, "handshake held: waiting for the initial address book sync");
+            return None;
+        }
         let psk = pki.credential.psks.for_attempt(u32::from(tries).max(1));
-        let Some(rs) = self.keys.get(self.vpn, self.now.unix_secs()) else {
+        let Some(rs) = self
+            .node
+            .peer_entry(self.book, self.vpn, self.now)
+            .and_then(|e| crate::crypto::dh::key_from_slice(e.public_key()))
+        else {
             return self.cert_request(psk);
         };
-        let level = self.node.peer_level(self.keys, self.vpn, self.now);
+        let level = self.node.peer_level(self.book, self.vpn, self.now);
         if level == Level::None {
             return None;
         }
@@ -249,9 +264,11 @@ impl RoundBuilder<'_> {
             crate::wiretap::record(crate::wiretap::Sent::Msg1, &head);
             crate::wiretap::record(crate::wiretap::Sent::Msg1Tail, &tail);
         }
-        // If the cached key is doubted, attach a parallel cert request so a
-        // rekeyed peer can reply with its new key.
-        let ask = if self.keys.doubted(self.vpn) {
+        // From the second message 1 on (the first went unanswered), attach a
+        // parallel cert request so a peer that took a new key (and a newer
+        // certificate) while we were away replies with it, even without a
+        // lighthouse.
+        let ask = if self.msg1_rounds >= 1 {
             self.ask(psk, Some(index))
         } else {
             None
@@ -397,10 +414,18 @@ impl Node {
                     vpn: key,
                     pki: self.pki.load_full(),
                     pending: &ctl.hs.by_index,
-                    keys: &ctl.hs.keys,
+                    book: &ctl.book,
                     lighthouse: &ctl.lighthouse,
+                    held: self.sync_holds(ctl, key),
+                    msg1_rounds: ctl.tunnels.pending(key, |p| p.msg1_rounds).unwrap_or(0),
                 }
                 .build(tries);
+                if let Some((_, r)) = &built
+                    && matches!(r.hello, Hello::Msg1 { .. })
+                {
+                    ctl.tunnels
+                        .pending(key, |p| p.msg1_rounds = p.msg1_rounds.saturating_add(1));
+                }
                 let (round, payload) = built.unzip();
                 let brought = Brought {
                     session: None,
@@ -468,21 +493,12 @@ impl Node {
                         rekey,
                     } => {
                         inc(&self.stats.handshakes_timed_out);
-                        ctl.hs.keys.doubt(key, started);
                         if !payload.packet_store.is_empty() {
                             tracing::trace!(peer = %key, count = payload.packet_store.len(), "dropping the queued packets");
                         }
-                        let addrs = ctl
-                            .hs
-                            .keys
-                            .cert(key, now.unix_secs())
-                            .map(|c| {
-                                c.certificate
-                                    .networks()
-                                    .iter()
-                                    .map(|n| n.addr())
-                                    .collect::<Vec<_>>()
-                            })
+                        let addrs = self
+                            .peer_entry(&ctl.book, key, now)
+                            .map(|e| vec![e.addr()])
                             .unwrap_or_else(|| vec![key]);
                         let lighthouse = ctl.lighthouse.is_any_lighthouse_addr(&addrs);
                         if lighthouse && self.heard_nothing_since(started) {
@@ -534,6 +550,12 @@ impl Node {
                     tracing::debug!(peer = %s.peer(), local_index = s.local_index, primary, reason = %why, "session removed");
                 }
                 self.hostmap.write().remove(&s);
+                if matches!(why, tunnel::Why::Invalid(_)) {
+                    self.firewall.load().flush_peer(s.cs.peer_id);
+                }
+                if self.hostmap.by_vpn_addr(s.vpn_addrs[0]).is_none() {
+                    self.sync_peer_gone(ctl, now, s.vpn_addrs[0]);
+                }
                 self.settle_reply(ctl, &s);
                 *gone = Some(s);
             }
@@ -651,7 +673,7 @@ impl Node {
             return;
         };
         let primary = snap.and_then(|s| s.primary.as_ref());
-        let level = self.sending_level(&ctl.hs.keys, vpn, now);
+        let level = self.sending_level(&ctl.book, vpn, now);
         let remote = snap.and_then(|s| s.remote());
         let remote_addrs = match round_direct(level, scope, primary.is_some(), remote) {
             Direct::Nowhere => Vec::new(),
