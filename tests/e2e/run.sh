@@ -7,19 +7,20 @@ E2E_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$E2E_DIR/../.." && pwd)
 
 FUNCTIONAL=(basic ipv6 firewall punch nat_move relay unsafe_routes full_tunnel roaming promote promote_relay reload dns book psk_mismatch psk_rotation rekey wire_obfs)
-ALL=("${FUNCTIONAL[@]}" bench)
+BENCH=(bench bench_hub bench_flood bench_relay)
+ALL=("${FUNCTIONAL[@]}" "${BENCH[@]}")
 
 usage() {
 	cat <<EOF
 Usage: $0 [options] [scenario...]
 
 Scenarios: ${ALL[*]}
-  (default: all functional scenarios; 'all' also includes bench)
+  (default: all functional scenarios; 'all' also includes the bench scenarios)
 
 Options:
   --no-build            do not run cargo build (use the binaries as they are)
   --keep                keep run directories of passing scenarios too
-  --timeout SEC         per-scenario timeout (default 180, promote* 300, rekey 360, bench 420)
+  --timeout SEC         per-scenario timeout (default 180, promote* 300, rekey 360, bench* 420)
   --list                list scenarios and exit
   -h, --help            this help
 
@@ -29,8 +30,10 @@ Environment:
   LIGHTHOUSE_BIN RELAY_BIN NODE_A_BIN NODE_B_BIN NODE_C_BIN   per-node binary override
   LOG_LEVEL (info|debug),
   OFFLOADS (0|1: tun.use_offloads + listen.udp_offloads on every node)
+  ROUTINES (N: routines on every node unless a scenario sets it)
   E2E_TMPDIR            parent of the per-run directory (default \$TMPDIR or /tmp)
-  BENCH_TIME, BENCH_MTU, BENCH_ROUTINES, BENCH_OFFLOADS   bench tuning
+  BENCH_TIME, BENCH_MTU, BENCH_ROUTINES, BENCH_OFFLOADS   bench tuning (more in
+                        tests/e2e/README.md)
 EOF
 }
 
@@ -60,7 +63,8 @@ done
 # ------------------------------------------------------------ prerequisites
 missing=()
 for t in unshare ip ping pkill nft ss python3 timeout; do command -v "$t" >/dev/null || missing+=("$t"); done
-[[ " ${scenarios[*]} " == *" bench "* || " ${scenarios[*]} " == *" promote "* ]] && { command -v iperf3 >/dev/null || missing+=(iperf3); }
+[[ " ${scenarios[*]} " == *" bench"* || " ${scenarios[*]} " == *" promote "* ]] && { command -v iperf3 >/dev/null || missing+=(iperf3); }
+[[ " ${scenarios[*]} " == *" bench_flood "* ]] && { command -v cc >/dev/null || missing+=(cc); }
 ((${#missing[@]})) && { echo "missing tools: ${missing[*]}" >&2; exit 2; }
 [[ -c /dev/net/tun ]] || { echo "/dev/net/tun missing" >&2; exit 2; }
 
@@ -91,7 +95,7 @@ for s in "${scenarios[@]}"; do
 	dir="$RUN_ROOT/$s"
 	mkdir -p "$dir"
 	t=${timeout_override:-180}
-	[[ $s == bench && -z $timeout_override ]] && t=420
+	[[ $s == bench* && -z $timeout_override ]] && t=420
 	[[ $s == rekey && -z $timeout_override ]] && t=360
 	[[ $s == promote* && -z $timeout_override ]] && t=300
 	echo

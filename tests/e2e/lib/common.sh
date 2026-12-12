@@ -352,7 +352,8 @@ fw_rules() {
 #   fw_out=PROTO:PORT:K=V[,K=V] outbound rule (repeatable; default any:any:host=any)
 #   fw_action=drop|reject      firewall.inbound_action (default drop)
 #   unsafe=CIDR@VIA     tun.unsafe_routes entry (repeatable)
-#   mtu=N  routines=N  lh_interval=SEC
+#   mtu=N  lh_interval=SEC
+#   routines=N          top-level routines (default: $ROUTINES, unset)
 #   offloads=0|1        tun.use_offloads + listen.udp_offloads (default: $OFFLOADS, unset)
 #   psk=NAME[,NAME]     psk.key_files from $PKI/NAME.psk, primary first
 #                       (default: "net")
@@ -362,7 +363,7 @@ node_config() {
 	local name=$1
 	shift
 	local ns=$name port=$LH_PORT listen="::" am_lh=false hosts=""
-	local fw_action=drop mtu=1300 routines="" lh_interval=10 extra="" offloads=${OFFLOADS:-}
+	local fw_action=drop mtu=1300 routines=${ROUTINES:-} lh_interval=10 extra="" offloads=${OFFLOADS:-}
 	local psk=net psk_inline="" public=""
 	local -a statics=() fws=() fws_out=() unsafes=()
 	local kv k v
