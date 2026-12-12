@@ -186,7 +186,7 @@ impl Env {
                     {
                         sh.timers.on_send(now.mono, data);
                     }
-                    self.queue_relay_connect(ctl, now, r);
+                    ctl.queue_relay_connect(r);
                     return false;
                 }
             },
@@ -227,7 +227,7 @@ impl Env {
         let rekey = self.rekey_on_send(hi, sh, now);
         let Some(counted) = count_frame(hi, sh, snap, now, len, roams, stats) else {
             if rekey {
-                self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+                ctl.queue_rekey(hid, super::tunnel::Why::Age);
             }
             return false;
         };
@@ -236,7 +236,7 @@ impl Env {
             Err(e) => {
                 crate::rate_limited!(ERROR, now.mono, hi.vpn_addr(), "failed to encrypt an outgoing packet", peer = %hi.peer(), error = %e, counter = counted.counter);
                 if rekey {
-                    self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+                    ctl.queue_rekey(hid, super::tunnel::Why::Age);
                 }
                 return false;
             }
@@ -262,7 +262,7 @@ impl Env {
             }
         }
         if rekey {
-            self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+            ctl.queue_rekey(hid, super::tunnel::Why::Age);
         }
         match (target, hop) {
             (Remote::Direct(dst), _) => {
@@ -504,7 +504,7 @@ impl Env {
         let Some(via) = self.relay_hop(ctl, relay, now.mono) else {
             crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no session with the relay, dropping packets", peer = %hi.peer(), %relay);
             ctl.stats.relay_drops += 1;
-            self.queue_relay_connect(ctl, now, relay);
+            ctl.queue_relay_connect(relay);
             return;
         };
         let start = off - head;
@@ -539,17 +539,12 @@ impl Env {
         {
             return;
         }
-        self.push_rekey(ctl, hid, why);
-    }
-
-    /// Queues a rekey of `hid` for the next timeout (once).
-    pub(crate) fn push_rekey(&self, ctl: &mut Control, hid: u32, why: super::tunnel::Why) {
         ctl.queue_rekey(hid, why);
     }
 
     pub(crate) fn run_rekey_requests(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        for (idx, why) in ctl.work.take_rekeys() {
-            if ctl.hostmap.by_index(idx).is_none() {
+        for (idx, session, why) in ctl.work.take_rekeys() {
+            if !ctl.hostmap.is_live(idx, session) {
                 continue;
             }
             self.start_rekey(ctl, now, idx, why, out);
@@ -766,7 +761,7 @@ impl Env {
             if let Some((reply, rekey)) = self.reply(hi, sh, snap, packet, now, stats, out) {
                 reply.send(out);
                 if rekey {
-                    self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+                    ctl.queue_rekey(hid, super::tunnel::Why::Age);
                 }
             }
             return;

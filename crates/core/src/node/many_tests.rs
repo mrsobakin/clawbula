@@ -233,16 +233,43 @@ fn the_timer_takes_due_peers_in_chunks() {
     let at = sim.now.advance(Duration::from_secs(40));
     let node = &mut sim.nodes[hub].node;
     let mut out = Sink::default();
+    // Hand the timer more path hints than fit in one hold, with the
+    // tunnels also due. The first hold must leave the tunnel wheel alone.
+    let mut hints = node
+        .ctl
+        .hostmap
+        .primaries()
+        .into_iter()
+        .map(|hid| super::Hint::Path {
+            hid,
+            session: node.ctl.hostmap.entry(hid).unwrap().keys.epoch(),
+        })
+        .collect();
+    assert!(node.env.hints.post(&mut hints));
+    let due = |node: &super::Node| {
+        node.ctl
+            .tunnels
+            .map
+            .values()
+            .filter(|s| s.peer.tunnel().next_wake().is_some_and(|t| t <= at.mono))
+            .count()
+    };
+    assert_eq!(due(node), n);
     let mut holds = 0;
     loop {
         holds += 1;
         let step = node.timer_step(at, &mut out);
+        if holds == 1 {
+            assert!(step.drained && step.more);
+            assert_eq!(node.ctl.work.promotes().len(), n - super::TIMER_CHUNK);
+            assert_eq!(due(node), n);
+        }
         node.release_cells();
         if !step.more {
             break;
         }
     }
-    assert!(holds >= 2, "one hold took {n} due peers");
+    assert!(holds >= 3, "one hold took {n} due peers");
     assert!(
         node.poll_timeout().is_some_and(|t| t > at.mono),
         "work left due"

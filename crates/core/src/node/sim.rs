@@ -1137,7 +1137,8 @@ impl Sim {
     /// node, and its witnesses to the sim.
     fn lane_done(&mut self, i: usize, lane: Lane) {
         let n = &mut self.nodes[i];
-        n.node.apply_posted_hints(self.now, &mut n.out);
+        n.node
+            .apply_posted_hints(self.now, &mut n.out, &mut super::TimerBudget::chunk());
         n.node.add_stats(&lane.stats);
         self.junked += lane.seen.junked;
         self.opened += lane.seen.opened;

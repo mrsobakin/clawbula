@@ -4,13 +4,13 @@ use std::net::IpAddr;
 
 use clawbula_machines::node::App;
 
+use super::WorkerState;
 use super::handshake::CachedPacket;
 use super::path::Snapshot;
 use super::routes::balance_packet;
 use super::send::Clear;
 use super::send::TunJob;
 use super::session::Session;
-use super::WorkerState;
 use super::{Control, Env, Transmit};
 use crate::firewall::{ConntrackCache, DropReason};
 use crate::packet::ParsedPacket;
@@ -160,13 +160,13 @@ impl Env {
         if let Some(dst) = snap.direct() {
             let job = self.send_direct(clear, hi, sh, &snap, dst, padded, now, stats, out);
             if rekey {
-                self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+                ctl.queue_rekey(hid, super::tunnel::Why::Age);
             }
             return job;
         }
         sh.timers.on_send(now.mono, true);
         if rekey {
-            self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+            ctl.queue_rekey(hid, super::tunnel::Why::Age);
         }
         self.send_relayed(ctl, now, &snap, hid, padded, &mut bufs.scratch, out);
         None

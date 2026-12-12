@@ -77,6 +77,7 @@ mod ratelimit;
 pub mod relay;
 pub(crate) mod replay;
 pub(crate) mod routes;
+mod schedule;
 mod send;
 pub(crate) mod session;
 pub(crate) mod settings;
@@ -91,9 +92,9 @@ pub(crate) mod window;
 
 pub(crate) use book::io as book_io;
 pub(crate) use book::sync;
-pub(crate) use handshake::{halves, released};
 #[cfg(test)]
 use handshake as handshake_mgr;
+pub(crate) use handshake::{halves, released};
 pub use peer::path;
 use peer::{io as peer_io, path_io, tunnel_io};
 
@@ -151,8 +152,11 @@ use crate::handshake::{Credential, StaticKeys};
 use crate::lighthouse::{Lighthouse, LighthouseError, RemoteAllowList, ResolveNetwork};
 use crate::pki::{PkiError, PkiMaterial, PkiState, load_psks};
 use crate::time::{Instant, Now};
-use punch::PunchReason;
+use schedule::{PendingWork, TimerBudget};
 
+pub use book::{
+    BookCaStatus, BookEntryStatus, BookStatus, BookWalkStatus, ImportReport, ImportedEntry,
+};
 pub use cells::{ControlGuard, ControlLock};
 pub(crate) use conn_state::MAX_CLOCK_SKEW;
 pub use conn_state::{OpenedHeader, SessionKeys};
@@ -167,9 +171,6 @@ pub use routes::{Gateway, Route, RouteError};
 pub(crate) use settings::{HandshakeConfig, RuntimeSettings};
 pub use settings::{ListenSettings, TunSettings};
 pub use status::{HandshakeStatus, NodeStatus, PeerStatus};
-pub use book::{
-    BookCaStatus, BookEntryStatus, BookStatus, BookWalkStatus, ImportReport, ImportedEntry,
-};
 #[cfg(test)]
 pub(crate) use {
     conn_state::{
@@ -452,23 +453,18 @@ pub(crate) struct Control {
     /// Peer cells and their data-path indexes.
     pub hostmap: HostMap,
     /// Deferred control work drained by [`Env::timeout`].
-    pub work: PendingWork,
+    work: PendingWork,
     /// Latest `now.mono` observed, used by `poll_timeout` to signal immediate work.
     pub last_now: Option<Instant>,
     /// Set by [`Node::shutdown`]; once true, the node drops all packets and timers.
     pub retired: bool,
     pub deaf: bool,
     pub next_fw_purge: Option<Instant>,
-    /// Due timer items the timer step may still take in this hold
-    /// ([`TIMER_CHUNK`]; unbounded for a node driven bare).
-    pub(crate) timer_left: usize,
     /// The last timer step stopped at its bound with due items left.
     pub(crate) timer_more: bool,
     unreachable: events::Unreachable,
     /// Last logged list of excluded local interfaces.
     excluded_ifs: Vec<String>,
-    /// Timestamps of relay handshakes started in the last second (rate limit).
-    pub relay_connects: Vec<Instant>,
     /// Creation sequence numbers of sessions.
     pub next_seq: u64,
     /// The published key table, once a driver asked for one.
@@ -479,63 +475,6 @@ pub(crate) struct Control {
     /// Public-key work planned by control steps, to run with the control
     /// lock released ([`released`]).
     pub released: Vec<released::Job>,
-}
-
-/// Deferred control work drained by [`Env::timeout`].
-/// Every enqueue goes through [`Control`] so `deadline_moved()` is never missed.
-#[derive(Default)]
-pub(crate) struct PendingWork {
-    punches: Vec<(IpAddr, PunchReason)>,
-    rekeys: Vec<(u32, tunnel::Why)>,
-    promotes: Vec<IpAddr>,
-    relay_connects: Vec<IpAddr>,
-    /// Peers inherited from a previous node on reload, reconnected on the next timeout.
-    reconnect: Vec<(Vec<IpAddr>, Option<SocketAddr>)>,
-}
-
-impl PendingWork {
-    pub(crate) fn any(&self) -> bool {
-        !self.reconnect.is_empty()
-            || !self.punches.is_empty()
-            || !self.rekeys.is_empty()
-            || !self.promotes.is_empty()
-            || !self.relay_connects.is_empty()
-    }
-
-    pub(crate) fn has_promotes(&self) -> bool {
-        !self.promotes.is_empty()
-    }
-
-    pub(crate) fn take_punches(&mut self) -> Vec<(IpAddr, PunchReason)> {
-        std::mem::take(&mut self.punches)
-    }
-
-    pub(crate) fn take_rekeys(&mut self) -> Vec<(u32, tunnel::Why)> {
-        std::mem::take(&mut self.rekeys)
-    }
-
-    pub(crate) fn drain_promotes(&mut self, max: usize) -> Vec<IpAddr> {
-        let n = self.promotes.len().min(max);
-        self.promotes.drain(..n).collect()
-    }
-
-    pub(crate) fn take_relay_connects(&mut self) -> Vec<IpAddr> {
-        std::mem::take(&mut self.relay_connects)
-    }
-
-    pub(crate) fn take_reconnect(&mut self) -> Vec<(Vec<IpAddr>, Option<SocketAddr>)> {
-        std::mem::take(&mut self.reconnect)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn promotes(&self) -> &[IpAddr] {
-        &self.promotes
-    }
-
-    #[cfg(test)]
-    pub(crate) fn rekeys(&self) -> &[(u32, tunnel::Why)] {
-        &self.rekeys
-    }
 }
 
 /// What a driver's timer was last armed at ([`Node::arm_timeout`]), and
@@ -575,61 +514,6 @@ impl Control {
     #[inline]
     pub(crate) fn deadline_moved(&mut self) {
         self.timer.moved = true;
-    }
-
-    /// Queues a punch request to `vpn` (deduplicated) and marks the deadline moved.
-    pub(crate) fn queue_punch(&mut self, vpn: IpAddr, reason: PunchReason) {
-        if !self.work.punches.iter().any(|(v, _)| *v == vpn) {
-            self.work.punches.push((vpn, reason));
-            self.deadline_moved();
-        }
-    }
-
-    /// Queues a rekey of `hid` (deduplicated) and marks the deadline moved.
-    pub(crate) fn queue_rekey(&mut self, hid: u32, why: tunnel::Why) {
-        if !self.work.rekeys.iter().any(|r| r.0 == hid) {
-            self.work.rekeys.push((hid, why));
-            self.deadline_moved();
-        }
-    }
-
-    /// Queues a path tick/promotion check for `vpn` (deduplicated) and marks the deadline moved.
-    pub(crate) fn queue_promote(&mut self, vpn: IpAddr) {
-        if !self.work.promotes.contains(&vpn) {
-            self.work.promotes.push(vpn);
-            self.deadline_moved();
-        }
-    }
-
-    /// Queues a rate-limited handshake to relay `host` (capped, deduplicated)
-    /// and marks the deadline moved.
-    pub(crate) fn queue_relay_connect(&mut self, host: IpAddr, max: usize) {
-        if self.work.relay_connects.len() < max && !self.work.relay_connects.contains(&host) {
-            self.work.relay_connects.push(host);
-            self.deadline_moved();
-        }
-    }
-
-    /// Re-queues relay connects deferred by the per-second rate limit.
-    pub(crate) fn requeue_relay_connects(&mut self, hosts: Vec<IpAddr>) {
-        let mut added = false;
-        for h in hosts {
-            if !self.work.relay_connects.contains(&h) {
-                self.work.relay_connects.push(h);
-                added = true;
-            }
-        }
-        if added {
-            self.deadline_moved();
-        }
-    }
-
-    /// Schedules inherited peers to reconnect on the next timeout.
-    pub(crate) fn set_reconnect(&mut self, peers: Vec<(Vec<IpAddr>, Option<SocketAddr>)>) {
-        if !peers.is_empty() {
-            self.work.reconnect = peers;
-            self.deadline_moved();
-        }
     }
 }
 
@@ -810,11 +694,9 @@ impl Node {
             retired: false,
             deaf: false,
             next_fw_purge: None,
-            timer_left: usize::MAX,
             timer_more: false,
             unreachable: Default::default(),
             excluded_ifs: Vec::new(),
-            relay_connects: Vec::new(),
             next_seq: 0,
             keys: None,
             timer: TimerArm::default(),
@@ -959,12 +841,16 @@ impl Node {
     /// holding the node may finish them at the end of its steps instead of
     /// waking its timer. Drops a pending timer wake that nothing else needs.
     pub fn handle_queued(&mut self, now: Now, out: &mut impl Transmit) {
+        self.run_queued(now, out, &mut TimerBudget::chunk());
+    }
+
+    fn run_queued(&mut self, now: Now, out: &mut impl Transmit, budget: &mut TimerBudget) {
         if self.ctl.retired || !self.ctl.work.has_promotes() {
             return;
         }
         let Node { env, ctl, .. } = self;
         let mut out: &mut dyn Transmit = out;
-        env.promote_tick(ctl, now, &mut out);
+        env.promote_tick(ctl, now, &mut out, budget);
         self.publish_packet();
         let t = &self.ctl.timer;
         if t.wake
@@ -1139,15 +1025,11 @@ impl Node {
         let Node { env, ctl, .. } = self;
         for h in hints.drain(..) {
             let (Hint::Rekey { hid, session } | Hint::Path { hid, session }) = h;
-            let live = ctl
-                .hostmap
-                .entry(hid)
-                .is_some_and(|e| e.installed && e.keys.epoch() == session);
-            if !live {
+            if !ctl.hostmap.is_live(hid, session) {
                 continue;
             }
             match h {
-                Hint::Rekey { .. } => env.push_rekey(ctl, hid, tunnel::Why::Age),
+                Hint::Rekey { .. } => ctl.queue_rekey(hid, tunnel::Why::Age),
                 Hint::Path { .. } => env.queue_path(ctl, now, hid),
             }
         }
@@ -1157,13 +1039,18 @@ impl Node {
     /// Drains the hints data steps posted ([`cells::HintQueue`]) and
     /// applies them ([`Node::apply_hints`]), then finishes the path work
     /// they queued ([`Node::handle_queued`]). Returns how many it took.
-    pub(crate) fn apply_posted_hints(&mut self, now: Now, out: &mut impl Transmit) -> usize {
+    fn apply_posted_hints(
+        &mut self,
+        now: Now,
+        out: &mut impl Transmit,
+        budget: &mut TimerBudget,
+    ) -> usize {
         let mut hints = Vec::new();
         self.env.hints.take(&mut hints);
         let n = hints.len();
         if n > 0 {
             self.apply_hints(now, &mut hints);
-            self.handle_queued(now, out);
+            self.run_queued(now, out, budget);
         }
         n
     }
@@ -1174,11 +1061,13 @@ impl Node {
     /// One hold takes at most [`TIMER_CHUNK`] due timer items; with more
     /// left (`more`), the driver lets waiters in and steps again.
     pub(crate) fn timer_step(&mut self, now: Now, out: &mut impl Transmit) -> datapath::Timer {
-        let drained = self.apply_posted_hints(now, out) > 0;
+        let mut budget = TimerBudget::chunk();
+        // Drain once per wake. A steady stream of new hints must not
+        // consume every continuation's budget ahead of the tunnel wheel.
+        let drained = !self.ctl.timer_more && self.apply_posted_hints(now, out, &mut budget) > 0;
         let mut deaf = false;
         if self.ctl.timer_more || self.poll_timeout().is_some_and(|t| t <= now.mono) {
-            self.ctl.timer_left = TIMER_CHUNK;
-            self.timeout_chunk(now, out);
+            self.timeout_chunk(now, out, &mut budget);
             deaf = self.take_deaf();
         }
         datapath::Timer {
@@ -1245,7 +1134,7 @@ impl Node {
                 "book_write",
                 asap.and_then(|now| ctl.book.store.next_write(now)),
             ),
-            ("queued", asap.filter(|_| ctl.work.any())),
+            ("queued", asap.and_then(|now| ctl.work.deadline(now))),
         ]
     }
 
@@ -1263,19 +1152,18 @@ impl Node {
     /// left queued: see [`Node::finish_released`]).
     pub fn handle_timeout(&mut self, now: Now, out: &mut impl Transmit) {
         // Bare: no lock to let waiters in, so every due item at once.
-        self.ctl.timer_left = usize::MAX;
-        self.timeout_chunk(now, out);
+        self.timeout_chunk(now, out, &mut TimerBudget::unlimited());
     }
 
-    /// Due timer work, as much as `ctl.timer_left` allows.
-    fn timeout_chunk(&mut self, now: Now, out: &mut impl Transmit) {
+    /// Due timer work, as much as this hold allows.
+    fn timeout_chunk(&mut self, now: Now, out: &mut impl Transmit, budget: &mut TimerBudget) {
         if self.ctl.retired {
             self.ctl.timer_more = false;
             return;
         }
         let Node { env, ctl, .. } = self;
         env.note_now(ctl, now);
-        env.timeout(ctl, now, out);
+        env.timeout(ctl, now, out, budget);
         env.save_book(ctl, now.mono, false);
         self.publish();
     }
@@ -1429,7 +1317,13 @@ impl Env {
             .all(|hi| hi.last_rx().is_none_or(|rx| rx < t))
     }
 
-    fn timeout(&self, ctl: &mut Control, now: Now, out: &mut impl Transmit) {
+    fn timeout(
+        &self,
+        ctl: &mut Control,
+        now: Now,
+        out: &mut impl Transmit,
+        budget: &mut TimerBudget,
+    ) {
         let mut out: &mut dyn Transmit = out;
         ctl.hs.by_index.expire(now.mono);
         ctl.hs.orphan_tails.purge(now.mono);
@@ -1458,12 +1352,12 @@ impl Env {
         ctl.hostmap.release();
         self.run_rekey_requests(ctl, now, &mut out);
         ctl.hostmap.release();
-        // The passes over due peers take at most `timer_left` of them; the
+        // The passes over due peers share one budget; the
         // rest wait in their wheels for the next hold (each step before is
         // a no-op until its next deadline).
-        self.tunnels_tick(ctl, now, &mut out);
-        self.promote_tick(ctl, now, &mut out);
-        if ctl.timer_left == 0 {
+        self.tunnels_tick(ctl, now, &mut out, budget);
+        self.promote_tick(ctl, now, &mut out, budget);
+        if budget.exhausted() {
             ctl.timer_more = true;
             return;
         }

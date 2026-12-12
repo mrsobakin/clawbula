@@ -191,6 +191,12 @@ impl HostMap {
         self.peer_data(e.vpn)?.session(id)
     }
 
+    /// A deferred action still refers to this installation of the index.
+    pub(super) fn is_live(&self, id: u32, session: u64) -> bool {
+        self.entry(id)
+            .is_some_and(|e| e.installed && e.keys.epoch() == session)
+    }
+
     pub fn contains(&self, id: u32) -> bool {
         self.index.get(&id).is_some_and(|e| e.installed)
     }

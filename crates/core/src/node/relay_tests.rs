@@ -1191,3 +1191,40 @@ fn a_relay_whose_hop_names_a_session_not_live_is_dropped() {
         "{seams:?}"
     );
 }
+
+#[test]
+fn rate_limited_relay_connects_let_the_timer_sleep() {
+    let mut sim = Sim::new();
+    let ca = Ca::new(sim.now);
+    let (ma, _) = ca.host("a", &["10.0.0.1/24"], &[], &[]);
+    let relays: Vec<_> = (0..=relay::CONNECTS_PER_SEC)
+        .map(|i| ip(&format!("10.0.0.{}", 10 + i)))
+        .collect();
+    let hosts: Vec<_> = relays.iter().map(|&v| (v, sim.alloc_addr())).collect();
+    let a = sim.add_node("a", &node_cfg(&hosts, &relays, ""), ma);
+    let now = sim.now;
+    let n = &mut sim.nodes[a];
+    n.node
+        .with_control(|env, ctl| env.relay_refresh(ctl, now, &[ip(B)]));
+    let queued = |node: &Node| {
+        node.deadlines()
+            .into_iter()
+            .find(|(name, _)| *name == "queued")
+            .unwrap()
+            .1
+    };
+    assert_eq!(queued(&n.node), Some(now.mono));
+    let step = n.node.timer_step(now, &mut n.out);
+    assert!(step.next.is_some_and(|d| d > now.mono), "timer would spin");
+    let retry = now.advance(ms(1000));
+    assert_eq!(queued(&n.node), Some(retry.mono));
+    n.node.timer_step(now.advance(ms(999)), &mut n.out);
+    assert_eq!(queued(&n.node), Some(retry.mono));
+    n.node.timer_step(retry, &mut n.out);
+    assert_eq!(queued(&n.node), None);
+    assert!(
+        relays
+            .iter()
+            .all(|&host| n.node.ctl.tunnels.attempting(host))
+    );
+}

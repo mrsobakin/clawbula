@@ -4,6 +4,7 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use crate::logging::List;
 use crate::node::path::{
     Action, Addrs, Allow, Class, Event, Note, PeerPath, Random, Remote, Snapshot, Token, Why,
     class_of, epoch12, serial_gt,
@@ -14,7 +15,6 @@ use crate::node::session::Session;
 use crate::node::timer_wheel::TimerWheel;
 use crate::node::tunnel::{CHECK_INTERVAL, DEAD_PEER_TIMEOUT};
 use crate::node::{Control, Env, Transmit};
-use crate::logging::List;
 use crate::time::{Instant, Now};
 use crate::wire::{Inner, PROBE_TOKEN_LEN};
 use ipnet::IpNet;
@@ -28,7 +28,10 @@ pub(crate) fn probe_timer() -> TimerWheel<IpAddr> {
     let max = CHECK_INTERVAL.mul_f64(1.2).max(DEAD_PEER_TIMEOUT) + Duration::from_secs(1);
     TimerWheel::new(
         PROBE_TICK,
-        max.max(crate::node::path::QUIET_SUSPECT.max(crate::node::path::SUSPECT.1) + crate::node::path::DEATH.1),
+        max.max(
+            crate::node::path::QUIET_SUSPECT.max(crate::node::path::SUSPECT.1)
+                + crate::node::path::DEATH.1,
+        ),
     )
 }
 
@@ -291,22 +294,14 @@ impl Env {
         ctl.queue_promote(vpn);
     }
 
-    pub(crate) fn promote_tick(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        // Queued promotions first, as many as the hold takes.
-        let queued = ctl.work.drain_promotes(ctl.timer_left);
-        ctl.timer_left -= queued.len();
-        ctl.probe_timer.advance(now.mono);
-        let mut seen: std::collections::HashSet<IpAddr> = queued.iter().copied().collect();
-        let mut due: Vec<IpAddr> = queued;
-        while ctl.timer_left > 0
-            && let Some(vpn) = ctl.probe_timer.purge()
-        {
-            if seen.insert(vpn) {
-                due.push(vpn);
-                ctl.timer_left -= 1;
-            }
-        }
-        for vpn in due {
+    pub(in crate::node) fn promote_tick(
+        &self,
+        ctl: &mut Control,
+        now: Now,
+        out: &mut dyn Transmit,
+        budget: &mut crate::node::TimerBudget,
+    ) {
+        for vpn in budget.paths(ctl, now.mono) {
             // Any session of the peer shares the same path machine.
             let hi = ctl.hostmap.first_session(vpn);
             if let Some(hi) = hi {

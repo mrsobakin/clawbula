@@ -11,6 +11,10 @@ use std::time::Duration;
 use clawbula_machines::jitter_range;
 use clawbula_machines::node::{Direct, round_direct};
 
+use crate::book::Book;
+use crate::config::Level;
+use crate::handshake::cert_request;
+use crate::logging::List;
 #[cfg(test)]
 use crate::node::HostSummary;
 use crate::node::conn_state::REJECT_AFTER;
@@ -24,10 +28,6 @@ use crate::node::settings::HandshakeConfig;
 use crate::node::timer_wheel::TimerWheel;
 use crate::node::tunnel::{self, Action, Built, CHECK_INTERVAL, End, Event, Order, Scope, Timing};
 use crate::node::{Control, Env, PkiSnapshot, Stats, Transmit, events};
-use crate::book::Book;
-use crate::config::Level;
-use crate::handshake::cert_request;
-use crate::logging::List;
 use crate::time::Now;
 
 /// Per-peer machines keyed by primary VPN address (or dialed address while
@@ -429,7 +429,8 @@ impl Env {
                 let built = match planned {
                     Planned::Later(job) => {
                         ctl.hs.by_index.reserve(job.index);
-                        ctl.released.push(crate::node::released::Job::Msg1(Box::new(job)));
+                        ctl.released
+                            .push(crate::node::released::Job::Msg1(Box::new(job)));
                         // `Built` comes with the commit.
                         return None;
                     }
@@ -742,7 +743,7 @@ impl Env {
                         }
                         hops.push(via);
                     }
-                    None => self.queue_relay_connect(ctl, now, relay),
+                    None => ctl.queue_relay_connect(relay),
                 }
             }
         }
@@ -756,19 +757,14 @@ impl Env {
         }
     }
 
-    pub(crate) fn tunnels_tick(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        ctl.tunnels.timer.advance(now.mono);
-        let mut due = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        while ctl.timer_left > 0
-            && let Some(k) = ctl.tunnels.timer.purge()
-        {
-            if seen.insert(k) {
-                due.push(k);
-                ctl.timer_left -= 1;
-            }
-        }
-        for k in due {
+    pub(in crate::node) fn tunnels_tick(
+        &self,
+        ctl: &mut Control,
+        now: Now,
+        out: &mut dyn Transmit,
+        budget: &mut crate::node::TimerBudget,
+    ) {
+        for k in budget.tunnels(ctl, now.mono) {
             if ctl
                 .tunnels
                 .get(k)

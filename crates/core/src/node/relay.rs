@@ -25,7 +25,6 @@
 //! operates in place.
 
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
 
 use super::path::{Remote, Snapshot};
 use super::send::Counted;
@@ -200,14 +199,7 @@ impl Env {
             }
         };
         let rekey = self.rekey_on_send(hi, sh, now);
-        let counted = super::send::count(
-            hi,
-            sh,
-            snap,
-            now,
-            wire::RELAY_PREFIX + inner_len,
-            stats,
-        )?;
+        let counted = super::send::count(hi, sh, snap, now, wire::RELAY_PREFIX + inner_len, stats)?;
         Some((counted, fresh, rekey))
     }
 
@@ -238,7 +230,7 @@ impl Env {
             }
         };
         if rekey {
-            self.push_rekey(ctl, via_id, super::tunnel::Why::Age);
+            ctl.queue_rekey(via_id, super::tunnel::Why::Age);
         }
         r
     }
@@ -440,40 +432,13 @@ impl Env {
             .unwrap_or(hop.vpn_addrs[0])
     }
 
-    /// Queues a rate-limited handshake to our relay `host` for the next
-    /// timeout (a relay path without a hop).
-    pub(crate) fn queue_relay_connect(&self, ctl: &mut Control, now: Now, host: IpAddr) {
-        let _ = now;
-        ctl.queue_relay_connect(host, MAX_CONNECT_QUEUE);
-    }
-
     /// Starts queued relay handshakes at up to [`CONNECTS_PER_SEC`] per second.
     pub(crate) fn relay_connect_tick(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        let queued = ctl.work.take_relay_connects();
-        let mut later = Vec::new();
-        for host in queued {
-            ctl.relay_connects
-                .retain(|t| now.mono < *t + Duration::from_secs(1));
-            if ctl.relay_connects.len() >= CONNECTS_PER_SEC {
-                later.push(host);
-                continue;
-            }
-            if ctl
-                .hostmap
-                .session_by_vpn(host)
-                .is_some_and(|h| !h.expired(now.mono))
-                || ctl.tunnels.attempting(host)
-            {
-                continue;
-            }
-            ctl.relay_connects.push(now.mono);
+        while let Some(host) = ctl.next_relay_connect(now.mono) {
             tracing::debug!(%host, "relay: making a tunnel");
             #[cfg(test)]
             crate::wiretap::relay(crate::wiretap::RelayObs::Connect { host });
             self.start_handshake(ctl, now, host, out, |_, _| {});
-        }
-        if !later.is_empty() {
-            ctl.requeue_relay_connects(later);
         }
     }
 
@@ -493,7 +458,7 @@ impl Env {
                 .session_by_vpn(r)
                 .is_none_or(|h| h.expired(now.mono))
             {
-                self.queue_relay_connect(ctl, now, r);
+                ctl.queue_relay_connect(r);
             }
         }
     }

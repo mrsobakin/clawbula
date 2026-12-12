@@ -554,11 +554,14 @@ fn a_stale_hint_is_ignored() {
     ] {
         n.apply_hints(now, &mut vec![stale]);
         assert!(rekeys(n).is_empty(), "{stale:?} ignored");
-        assert!(n.read(|c| c.work.promotes().is_empty()), "{stale:?} ignored");
+        assert!(
+            n.read(|c| c.work.promotes().is_empty()),
+            "{stale:?} ignored"
+        );
     }
     // Witness: the same hints with the live ordinal are taken.
     n.apply_hints(now, &mut vec![super::Hint::Rekey { hid, session }]);
-    assert_eq!(rekeys(n), vec![(hid, super::tunnel::Why::Age)]);
+    assert_eq!(rekeys(n), vec![(hid, session, super::tunnel::Why::Age)]);
     n.apply_hints(now, &mut vec![super::Hint::Path { hid, session }]);
     assert!(n.read(|c| !c.work.promotes().is_empty()));
 }
@@ -728,4 +731,40 @@ fn worker_drops_cached_flows_when_firewall_changes() {
     // Establish the replacement tunnel using a different flow.
     assert!(sim.ping_pong(b, a, 4, 3));
     assert!(receive(&mut sim).is_empty(), "old flow bypassed new rules");
+}
+
+/// A rekey accepted by control may still be in the queue when its session
+/// goes away. Reuse its index before the timer gets the lock.
+#[test]
+fn queued_rekey_belongs_to_the_original_session() {
+    let (mut sim, a, b) = pair();
+    let vpn = sim.nodes[b].vpn;
+    let now = sim.now.advance(ms(2));
+    let n = &mut sim.nodes[a];
+    let hid = n.node.hostmap().by_vpn_addr(vpn).unwrap();
+    let session = n.node.hostmap().entry(hid).unwrap().keys.epoch();
+    n.node
+        .apply_hints(now, &mut vec![super::Hint::Rekey { hid, session }]);
+    assert_eq!(n.node.ctl.work.rekeys().len(), 1);
+    crate::random::index_space(Some(16));
+    assert!(n.node.close_tunnel(now, vpn, &mut n.out));
+    sim.restart(b);
+    sim.now = now.advance(ms(5));
+    assert!(sim.ping_pong(a, b, 13, 16));
+    crate::random::index_space(None);
+    let n = &mut sim.nodes[a];
+    assert_eq!(n.node.hostmap().by_vpn_addr(vpn), Some(hid));
+    let replacement = n.node.hostmap().entry(hid).unwrap().keys.epoch();
+    assert_ne!(replacement, session);
+    n.node.timer_step(sim.now, &mut n.out);
+    assert_eq!(n.node.stats().rekeys_started, 0, "the old request expired");
+    n.node.apply_hints(
+        sim.now,
+        &mut vec![super::Hint::Rekey {
+            hid,
+            session: replacement,
+        }],
+    );
+    n.node.timer_step(sim.now, &mut n.out);
+    assert_eq!(n.node.stats().rekeys_started, 1, "the live request ran");
 }

@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 
 use clawbula_machines::node::{Body, Packet, Probed};
 
+use super::WorkerState;
 use super::book_io::PeerCert;
 use super::conn_state::OpenedHeader;
 use super::halves::Fingerprint;
@@ -16,7 +17,6 @@ use super::peer::Event;
 use super::peer_io::{Brought, Step};
 use super::relay::{Hop, Relayed, Via};
 use super::tunnel::Event as TunnelEvent;
-use super::WorkerState;
 use super::{Control, Env, Transmit};
 use crate::cert::CertError;
 use crate::handshake::{HandshakeError, Head, cert_request, head_mac};
@@ -281,7 +281,7 @@ impl Env {
         if let Some((hi, sh)) = ctl.hostmap.sp(hid)
             && receive::rekey_wanted(self, hi, sh, now)
         {
-            self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+            ctl.queue_rekey(hid, super::tunnel::Why::Age);
         }
         if kind == Inner::Ip {
             self.promote_check(ctl, now, hid, &snap, out);
