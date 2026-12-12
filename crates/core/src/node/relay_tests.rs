@@ -1228,3 +1228,50 @@ fn rate_limited_relay_connects_let_the_timer_sleep() {
             .all(|&host| n.node.ctl.tunnels.attempting(host))
     );
 }
+
+#[test]
+fn an_unreachable_hop_does_not_spend_the_senders_allowance() {
+    let Net {
+        mut sim, r, a, b, ..
+    } = relay_net(Opts::default());
+    kick(&mut sim, a, b, 5);
+    assert_eq!(relayed_via(&sim, a, b), Some(vec![ip(R)]));
+    sim.now = sim.now.advance(ms(1001));
+    sim.node_mut(r).tweaks.set_relay_pps(1);
+    sim.node_mut(r).publish();
+    let snap = sim.node(r).snap(ip(B)).unwrap();
+    assert!(snap.hop(sim.now.mono).is_some());
+    let mut down = snap;
+    down.gates.remote = path::Remote::None;
+    let publish = |sim: &mut Sim, snap| {
+        let n = sim.node_mut(r);
+        n.ctl.hostmap.shared_mut(ip(B)).unwrap().path.publish(snap);
+        n.release_cells();
+    };
+    publish(&mut sim, down);
+    let before = sim.node(r).stats().clone();
+    let handed = sim.handed_in.get(&r).copied();
+    let packet = |i| udp_packet(ip(A), ip(B), 9, i, b"relay");
+    sim.send_tun(a, &packet(10));
+    assert_eq!(sim.node(r).stats().relay_drops, before.relay_drops + 1);
+    assert_eq!(
+        sim.handed_in.get(&r).copied(),
+        handed,
+        "handled by the cells"
+    );
+    publish(&mut sim, snap);
+    sim.send_tun(a, &packet(11));
+    sim.send_tun(a, &packet(12));
+    let received = &sim.nodes[b].tun_rx;
+    assert!(!received.contains(&packet(10)));
+    assert!(
+        received.contains(&packet(11)),
+        "first reachable hop gets the allowance"
+    );
+    assert!(!received.contains(&packet(12)), "budget enforced");
+    assert_eq!(
+        sim.node(r).stats().relay_forwarded,
+        before.relay_forwarded + 1
+    );
+    assert_eq!(sim.node(r).stats().relay_drops, before.relay_drops + 2);
+}

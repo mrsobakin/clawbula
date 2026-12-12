@@ -182,7 +182,7 @@ impl Env {
             remote,
             relay,
             path: self.current_class(ctl, s.local_index),
-            relaying_for: s.relay.seen(now.mono),
+            relaying_for: s.relaying_for(now.mono),
             latest_handshake: unix_ms(now, latest),
             up_since: sh.and_then(|sh| sh.up_since()).map(|t| unix_ms(now, t)),
             last_rx: timers.and_then(|t| t.last_rx()).map(|t| unix_ms(now, t)),

@@ -28,7 +28,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use super::path::{Remote, Snapshot};
 use super::send::Counted;
-use super::session::{PeerShared, Session};
+use super::session::{PeerShared, RelaySender, Session};
 use super::{Control, Env, Transmit};
 use crate::crypto::TAG_LEN;
 use crate::obfs::FRESH_FLOW_AFTER;
@@ -315,29 +315,25 @@ impl Env {
             .find(|&r| self.relay_hop(ctl, r, now).is_some())
     }
 
-    /// The verified forward decision ([`forward`]) for a packet session
-    /// `hi` (its sender's) asks us to relay to `dest`, `reach` being how we
-    /// reach it: charges the sender's relay budget if it would go. For both
-    /// sides of the locks.
+    /// Both forwarding paths judge the actual destination snapshot
+    /// while holding its cell. The verified rule spends the sender's
+    /// allowance only for a valid destination with a usable direct hop.
     pub(crate) fn relay_decision(
         &self,
-        hi: &mut Session,
+        sender: &RelaySender,
         dest: IpAddr,
-        reach: Reach,
+        snap: Option<&Snapshot>,
         now: Now,
     ) -> Forward {
         let limit = self.relay_pps();
         let pki = &self.pki;
-        let Session {
-            relay, vpn_addrs, ..
-        } = hi;
-        let mut budget = Some(|| relay.take(now.mono, limit));
+        let mut budget = Some(|| sender.counters.lock().take(now.mono, limit));
         forward(
             self.settings.am_lighthouse,
             pki.state.in_vpn_networks(dest),
             pki.state.is_vpn_addr(dest),
-            reach,
-            vpn_addrs,
+            reach(snap, now.mono),
+            &sender.addresses,
             dest,
             &mut budget,
         )
@@ -372,7 +368,7 @@ impl Env {
         }
         let dest = ctl.hostmap.path_to(addr);
         let hi = ctl.hostmap.get_mut(hid)?;
-        let decision = self.relay_decision(hi, addr, reach(dest.as_ref(), now.mono), now);
+        let decision = self.relay_decision(hi.relay_sender(), addr, dest.as_ref(), now);
         #[cfg(test)]
         let sender = hi.vpn_addrs[0];
         #[cfg(test)]
@@ -392,7 +388,7 @@ impl Env {
                 if self.send_via_in_place(ctl, now, &to, stamp, buf, inner_len, out) {
                     ctl.stats.relay_forwarded += 1;
                     if let Some(hi) = ctl.hostmap.get_mut(hid) {
-                        hi.relay.saw(now.mono, addr);
+                        hi.relay_sender().counters.lock().saw(now.mono, addr);
                     }
                 }
             }

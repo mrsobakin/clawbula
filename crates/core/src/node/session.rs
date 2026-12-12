@@ -3,9 +3,10 @@
 //!
 //! Ownership: every [`Session`] lives in the node's session table and every
 //! [`PeerShared`] in its peer's state; both are mutated through `&mut` only,
-//! so no field here needs an atomic or a lock.
+//! only a relay sender's accounting follows a packet to another cell.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::conn_state::ConnectionState;
@@ -272,12 +273,23 @@ impl TxSize {
     }
 }
 
+/// Authenticated addresses and accounting for one sending session. A
+/// relay carries this handle from the sender to the destination, so it
+/// can charge the original session only after checking the live hop.
+/// The counters are a leaf lock under either peer. No holder acquires a
+/// cell or calls back into control. Index reuse gets a fresh account.
+pub(crate) struct RelaySender {
+    pub addresses: Box<[IpAddr]>,
+    pub counters: parking_lot::Mutex<RelayCounters>,
+}
+
 /// Per-session relay rate-limiting and status counters on a lighthouse.
 #[derive(Debug)]
 pub struct RelayCounters {
     base: Instant,
-    /// 1-second budget window: start (ms since `base`) and packets in it.
-    window: (u32, u32),
+    /// A delayed worker spends from the current window. It cannot reset
+    /// the allowance by arriving with an earlier timestamp.
+    window: (u64, u32),
     /// Last `seen` update timestamp (ms + 1).
     seen_at: u64,
     /// Recently relayed destinations (for status display).
@@ -306,7 +318,7 @@ impl RelayCounters {
     #[inline]
     fn in_window(&self, now: Instant) -> bool {
         let (start, n) = self.window;
-        n != 0 && (0..1000).contains(&(self.ms(now) as u32).wrapping_sub(start))
+        n != 0 && self.ms(now).saturating_sub(start) < 1000
     }
 
     /// Whether the 1-second relay budget (`limit` pps) is spent at `now`:
@@ -325,7 +337,7 @@ impl RelayCounters {
         if self.in_window(now) {
             self.window.1 += 1;
         } else {
-            self.window = (self.ms(now) as u32, 1);
+            self.window = (self.ms(now), 1);
         }
         true
     }
@@ -613,7 +625,7 @@ pub struct Session {
     /// sessions. Mirrors the control side's record, written together with
     /// it (under the control lock and the cell's).
     pub(crate) live: bool,
-    pub relay: RelayCounters,
+    relay: Option<Arc<RelaySender>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -627,6 +639,29 @@ impl std::fmt::Debug for Session {
 }
 
 impl Session {
+    /// Allocated only for sessions that actually ask us to relay.
+    pub(crate) fn relay_sender(&mut self) -> &Arc<RelaySender> {
+        self.relay.get_or_insert_with(|| {
+            Arc::new(RelaySender {
+                addresses: self.vpn_addrs.clone().into_boxed_slice(),
+                counters: parking_lot::Mutex::new(RelayCounters::new(self.created)),
+            })
+        })
+    }
+
+    pub(crate) fn relay_exhausted(&self, now: Instant, limit: u64) -> bool {
+        self.relay
+            .as_ref()
+            .is_some_and(|s| s.counters.lock().exhausted(now, limit))
+    }
+
+    pub(crate) fn relaying_for(&self, now: Instant) -> Vec<IpAddr> {
+        self.relay
+            .as_ref()
+            .map(|s| s.counters.lock().seen(now))
+            .unwrap_or_default()
+    }
+
     /// Builds a session of the peer whose shared state is `shared`, with
     /// creation sequence number `seq`.
     pub fn new(init: SessionInit, shared: &PeerShared, seq: u64) -> Session {
@@ -667,7 +702,7 @@ impl Session {
             rx_rekey_at,
             reject_at,
             live: false,
-            relay: RelayCounters::new(now),
+            relay: None,
         }
     }
 
@@ -887,6 +922,7 @@ mod tests {
         let mut c = RelayCounters::new(t);
         assert!((0..3).all(|_| c.take(ms(5000), 3)));
         assert!(!c.take(ms(5100), 3));
+        assert!(!c.take(ms(4999), 3), "late worker cannot reopen a window");
         assert!(c.take(ms(6000), 3), "a new window");
         c.saw(ms(1), ip("10.0.0.7"));
         c.saw(ms(2), ip("10.0.0.8"));
@@ -1079,7 +1115,10 @@ mod tests {
             (1 << 22, 1 << 24),
             (1 << 32, (1 << 32) - 1),
             ((1 << 40) + 12_345, (5 << 32) + 12_345),
-            ((1 << 40) + 99_999, crate::node::conn_state::REJECT_AFTER - 1),
+            (
+                (1 << 40) + 99_999,
+                crate::node::conn_state::REJECT_AFTER - 1,
+            ),
         ] {
             m.record(armed, c);
             assert!(m.acked(armed, ack(c)), "{c:#x}");

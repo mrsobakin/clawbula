@@ -27,7 +27,9 @@
 //!   ([`next_ordinal`]).
 //! - Status reads take the [`DataStats`] registry then one lane slot. A lane
 //!   updates only its own slot after releasing its other locks.
-//! - All peer-local state is plain data, mutated through `&mut`.
+//! - Relay accounting ([`super::session::RelaySender`]) is a leaf lock
+//!   taken under either cell. The two cells are never held together by
+//!   a data worker. Other peer-local state is plain data under its cell.
 //!
 //! [`Node`]: super::Node
 

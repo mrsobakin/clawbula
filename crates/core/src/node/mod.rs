@@ -1668,7 +1668,7 @@ impl Node {
             message_counter: h.cs.message_counter(),
             current_remote: remote.addr(),
             current_relay: remote.relay(),
-            current_relays_through_me: h.relay.seen(crate::time::Instant::now()),
+            current_relays_through_me: h.relaying_for(crate::time::Instant::now()),
             psk_id: h.cs.psk_id,
         }
     }

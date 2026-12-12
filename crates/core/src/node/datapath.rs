@@ -34,10 +34,11 @@ use super::cells::{ControlGuard, ControlLock, PeerCell, PeerData};
 use super::inside::Payload;
 use super::keys::{Classified, KeyTable, Opened};
 use super::outside::receive::{self, Plan};
-use super::relay::{self, Forward, Via};
+use super::relay::{Forward, Via};
 use super::released::{Done as ReleasedDone, Job as Released};
 use super::send::{Reply, Wants};
 use super::send::{SealJob, TunJob};
+use super::session::RelaySender;
 use super::{Node, Stats, Transmit};
 use crate::crypto::TAG_LEN;
 use crate::firewall::ConntrackCache;
@@ -557,8 +558,8 @@ pub(crate) struct Relay<'b> {
     /// Borrowed from the same batch snapshot as the sender's cell.
     cell: &'b PeerCell,
     dest: IpAddr,
-    /// The sender's address, stamped on the hop.
-    stamp: IpAddr,
+    /// The authenticated sender and its per-session budget.
+    sender: Arc<RelaySender>,
     buf: &'b mut [u8],
     inner_len: usize,
 }
@@ -570,7 +571,7 @@ pub(crate) struct HeldRelay {
     table: Arc<KeyTable>,
     cell: PeerCell,
     dest: IpAddr,
-    stamp: IpAddr,
+    sender: Arc<RelaySender>,
     buf: Vec<u8>,
     inner_len: usize,
 }
@@ -582,7 +583,7 @@ impl HeldRelay {
             table: table.clone(),
             cell: r.cell.clone(),
             dest: r.dest,
-            stamp: r.stamp,
+            sender: r.sender,
             buf: r.buf.to_vec(),
             inner_len: r.inner_len,
         }
@@ -599,7 +600,7 @@ pub(crate) fn forward_held(h: &mut HeldRelay, lane: &mut Lane, now: Now, out: &m
     let r = Relay {
         cell: &h.cell,
         dest: h.dest,
-        stamp: h.stamp,
+        sender: h.sender.clone(),
         buf: &mut h.buf,
         inner_len: h.inner_len,
     };
@@ -669,10 +670,10 @@ fn forward_on<'b>(
             #[cfg(test)]
             {
                 crate::wiretap::seam_dropped(_why);
-                let sender = r.stamp;
+                let sender = r.sender.addresses[0];
                 crate::wiretap::relay(crate::wiretap::RelayObs::Unforwardable { sender });
             }
-            crate::rate_limited!(DEBUG, now.mono, r.stamp, "dropping relay packets", from = %r.stamp, to = %r.dest, why = "unreachable");
+            crate::rate_limited!(DEBUG, now.mono, r.sender.addresses[0], "dropping relay packets", from = %r.sender.addresses[0], to = %r.dest, why = "unreachable");
             return None;
         }
     };
@@ -683,12 +684,20 @@ fn forward_on<'b>(
         crate::wiretap::seam_commit(hop, "relayed off the destination's hop");
         crate::wiretap::seam_commit(hi.live, "relayed on a session not live");
     }
+    let stamp = match env.relay_decision(&r.sender, r.dest, Some(&snap), now) {
+        Forward::Send { stamp } => stamp,
+        Forward::Drop(why) => {
+            lane.stats.relay_drops += 1;
+            crate::rate_limited!(DEBUG, now.mono, r.sender.addresses[0], "dropping relay packets", from = %r.sender.addresses[0], to = %r.dest, why = why.as_str());
+            return None;
+        }
+    };
     let dst = snap.direct()?;
     let (c, fresh, rekey) = env.hop_frame(
         hi,
         sh,
         &snap,
-        r.stamp,
+        stamp,
         r.buf,
         r.inner_len,
         Some(out.epoch()),
@@ -709,11 +718,12 @@ fn forward_on<'b>(
             },
         );
     }
+    r.sender.counters.lock().saw(now.mono, r.dest);
     lane.stats.relay_forwarded += 1;
     #[cfg(test)]
     crate::wiretap::relay(crate::wiretap::RelayObs::Forwarded {
-        sender: r.stamp,
-        stamp: r.stamp,
+        sender: r.sender.addresses[0],
+        stamp,
         dest: r.dest,
         direct: true,
     });
@@ -818,25 +828,15 @@ pub(crate) fn commit<'b>(
         hints.emit(lane, now, h);
     }
     if let Some(((dest, cell), inner_len)) = relay {
-        // The verified decision, reaching `dest` as the table says (the
-        // destination's cell re-checks it, [`forward_on`]).
-        return match env.relay_decision(hi, dest, relay::Reach::Direct, now) {
-            Forward::Send { stamp } => {
-                hi.relay.saw(now.mono, dest);
-                Committed::Relay(Relay {
-                    cell,
-                    dest,
-                    stamp,
-                    buf: o.buf,
-                    inner_len,
-                })
-            }
-            Forward::Drop(why) => {
-                lane.stats.relay_drops += 1;
-                crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "dropping relay packets", peer = %hi.peer(), to = %dest, why = why.as_str());
-                Committed::Done
-            }
-        };
+        // A directory entry identifies the cell but cannot prove a
+        // live direct hop. Decide and charge under the destination cell.
+        return Committed::Relay(Relay {
+            cell,
+            dest,
+            sender: hi.relay_sender().clone(),
+            buf: o.buf,
+            inner_len,
+        });
     }
     let cache = lane.conntrack.as_mut();
     let stats = &mut lane.stats;

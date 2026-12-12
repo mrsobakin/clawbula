@@ -239,7 +239,7 @@ pub(crate) fn plan(
             None => Some(Refused::Reserved(buf[HEADER_LEN])),
             Some(Inner::RelayForward) if !relays => Some(Refused::Nested),
             Some(Inner::RelayForward)
-                if env.settings.am_lighthouse && hi.relay.exhausted(now.mono, env.relay_pps()) =>
+                if env.settings.am_lighthouse && hi.relay_exhausted(now.mono, env.relay_pps()) =>
             {
                 Some(Refused::RelayBudget)
             }
