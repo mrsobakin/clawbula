@@ -442,8 +442,7 @@ impl Node {
 
     /// Mirrors `ctl.book_sync` into the lock-free flag.
     pub(crate) fn refresh_synced_flag(&self, ctl: &Control) {
-        let pki = &self.pki;
-        let all = ctl.book_sync.all_synced(pki.state.ca_pool());
+        let all = ctl.book_sync.all_synced(&self.ca_ids);
         self.synced_all
             .store(all, std::sync::atomic::Ordering::Release);
     }

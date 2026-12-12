@@ -437,6 +437,9 @@ impl LocalInterface {
 
 pub struct Node {
     pki: Arc<PkiSnapshot>,
+    /// The ids of the trusted CAs (`pki`'s pool, fixed for the node's life),
+    /// computed once: each is a SHA-256 of its certificate.
+    ca_ids: Box<[crate::book::CaId]>,
     /// The latest published `Control::book` (written only under `control`).
     book: ArcSwap<BookSnapshot>,
     /// The trusted CAs and our digests of them, refreshed with every
@@ -543,6 +546,7 @@ impl Node {
             now.mono,
         );
         let node = Node {
+            ca_ids: book_io::ca_ids(pki.state.ca_pool()).collect(),
             index_key: crate::wire::index_key(pki.credential.keys.public()),
             data_pad: crate::obfs::DataPad {
                 range: (

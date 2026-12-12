@@ -180,9 +180,9 @@ impl BookSync {
             .unwrap_or(Instant::from_nanos(u64::MAX))
     }
 
-    /// Every CA of `pool` is synced.
-    pub fn all_synced(&self, pool: &CaPool) -> bool {
-        ca_ids(pool).all(|id| self.synced.contains(&id))
+    /// Every CA of `cas` (the node's trusted CAs, `Node::ca_ids`) is synced.
+    pub fn all_synced(&self, cas: &[CaId]) -> bool {
+        cas.iter().all(|id| self.synced.contains(id))
     }
 
     pub fn is_synced(&self, ca: CaId) -> bool {
@@ -195,7 +195,9 @@ impl BookSync {
     }
 }
 
-fn ca_ids(pool: &CaPool) -> impl Iterator<Item = CaId> + '_ {
+/// The ids of `pool`'s CAs: a SHA-256 of each certificate, so the node keeps
+/// them (`Node::ca_ids`) instead of asking again on every timer wake.
+pub(super) fn ca_ids(pool: &CaPool) -> impl Iterator<Item = CaId> + '_ {
     pool.cas().values().map(|c| c.certificate.ca_id())
 }
 
@@ -617,11 +619,9 @@ impl Node {
     /// the book keeps its partition, and the periodic session check,
     /// [`Node::is_invalid_certificate`], evicts the sessions it issued.)
     pub(crate) fn book_tick(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        let pki = self.pki.clone();
-        let pool = pki.state.ca_pool();
-        if !ctl.book_sync.all_synced(pool) && now.mono >= ctl.book_sync.deadline() {
+        if !ctl.book_sync.all_synced(&self.ca_ids) && now.mono >= ctl.book_sync.deadline() {
             tracing::debug!("book sync grace period over: every trusted CA counts as synced");
-            ctl.book_sync.synced.extend(ca_ids(pool));
+            ctl.book_sync.synced.extend(self.ca_ids.iter().copied());
             self.refresh_synced_flag(ctl);
             self.release_held(ctl, now, out);
         }
@@ -629,8 +629,7 @@ impl Node {
 
     /// The next instant [`Node::book_tick`] has work.
     pub(crate) fn book_deadline(&self, ctl: &Control) -> Option<Instant> {
-        let pki = &self.pki;
-        (!ctl.book_sync.all_synced(pki.state.ca_pool())).then(|| ctl.book_sync.deadline())
+        (!ctl.book_sync.all_synced(&self.ca_ids)).then(|| ctl.book_sync.deadline())
     }
 
     /// Marks the trusted CA `ca` synced (a sync walk finished, or a
@@ -653,13 +652,12 @@ impl Node {
         now: Now,
         out: &mut dyn Transmit,
     ) {
-        let pki = self.pki.clone();
-        if !ca_ids(pki.state.ca_pool()).any(|id| id == ca) || !ctl.book_sync.synced.insert(ca) {
+        if !self.ca_ids.contains(&ca) || !ctl.book_sync.synced.insert(ca) {
             return;
         }
         tracing::debug!(ca_id = %hex::encode(ca), "the address book is synced for a CA");
         self.refresh_synced_flag(ctl);
-        if ctl.book_sync.all_synced(pki.state.ca_pool()) {
+        if ctl.book_sync.all_synced(&self.ca_ids) {
             self.release_held(ctl, now, out);
         }
     }
@@ -690,7 +688,7 @@ impl Node {
         let pool = pki.state.ca_pool();
         !ctl.lighthouse
             .is_lighthouse_addr(pool.aliases().canonical(vpn))
-            && !ctl.book_sync.all_synced(pool)
+            && !ctl.book_sync.all_synced(&self.ca_ids)
     }
 
     /// Writes the book if a write is due at `now` (or, with `force`, if any
