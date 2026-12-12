@@ -1048,6 +1048,7 @@ impl Sim {
                         break;
                     }
                 }
+                n.node.save_book(self.now.mono, false);
                 self.flush(i);
             }
             // As a driver's timer does: every later packet step then checks

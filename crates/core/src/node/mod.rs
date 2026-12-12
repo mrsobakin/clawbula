@@ -91,6 +91,7 @@ pub use clawbula_machines::tunnel;
 pub(crate) mod window;
 
 pub(crate) use book::io as book_io;
+pub use book::persist::BookWriter;
 pub(crate) use book::sync;
 #[cfg(test)]
 use handshake as handshake_mgr;
@@ -1153,6 +1154,7 @@ impl Node {
     pub fn handle_timeout(&mut self, now: Now, out: &mut impl Transmit) {
         // Bare: no lock to let waiters in, so every due item at once.
         self.timeout_chunk(now, out, &mut TimerBudget::unlimited());
+        self.save_book(now.mono, false);
     }
 
     /// Due timer work, as much as this hold allows.
@@ -1164,7 +1166,6 @@ impl Node {
         let Node { env, ctl, .. } = self;
         env.note_now(ctl, now);
         env.timeout(ctl, now, out, budget);
-        env.save_book(ctl, now.mono, false);
         self.publish();
     }
 
@@ -1246,6 +1247,7 @@ impl Node {
     /// Returns the number of active tunnels.
     pub fn shutdown(&mut self) -> usize {
         self.ctl.retired = true;
+        self.ctl.book.store.wake_writer();
         self.ctl.hostmap.retire();
         self.ctl.hostmap.primaries().len()
     }

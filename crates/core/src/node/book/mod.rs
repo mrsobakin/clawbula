@@ -2,6 +2,7 @@
 
 pub(crate) mod admin;
 pub(crate) mod io;
+pub(super) mod persist;
 pub(crate) mod sync;
 
 pub use admin::{
@@ -26,7 +27,7 @@ pub(crate) struct BookState {
     /// Every trusted CA counts as synced (mirrors `gate`).
     pub synced_all: bool,
     /// Where and when the book is written; handed to the successor on reload.
-    pub store: io::BookStore,
+    pub store: persist::BookStore,
     /// Initial-sync gate tracking which CAs have finished syncing.
     pub gate: io::BookSync,
     /// The book sync requester.
@@ -50,7 +51,7 @@ impl BookState {
             snap,
             advert,
             synced_all,
-            store: io::BookStore::default(),
+            store: persist::BookStore::default(),
             gate,
             sync: sync::SyncState::default(),
         }

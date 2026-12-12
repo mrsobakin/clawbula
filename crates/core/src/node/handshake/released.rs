@@ -341,9 +341,13 @@ pub(crate) mod witness {
         HELD.set(HELD.get() - 1);
     }
 
+    pub(crate) fn unlocked(what: &str) {
+        assert_eq!(HELD.get(), 0, "{what} with the control lock held");
+    }
+
     /// Asserts the control lock is not held, and tallies `what`.
     pub(crate) fn crypto(what: &str) {
-        assert_eq!(HELD.get(), 0, "{what} with the control lock held");
+        unlocked(what);
         RAN.set(RAN.get() + 1);
     }
 

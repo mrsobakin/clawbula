@@ -15,10 +15,10 @@
 //!
 //! # Persistence
 //!
-//! A [`BookStore`] holds where the book is written and a
-//! [`WriteThrottle`]. Publishing marks the throttle dirty; the timeout
-//! writes the latest snapshot at most once per [`store::WRITE_INTERVAL`],
-//! and once more at shutdown ([`Node::flush_book`]).
+//! A [`BookStore`] holds the file and its [`WriteThrottle`]. A runtime
+//! [`BookWriter`](super::persist::BookWriter) wakes on the first change and takes the latest immutable
+//! snapshot when due. It never holds control during encoding or filesystem
+//! I/O. A bare node uses its own timeout and [`Node::flush_book`].
 //!
 //! # Initial sync
 //!
@@ -29,23 +29,23 @@
 //! ([`Env::sync_holds`]) until every trusted CA is synced.
 
 use std::collections::HashSet;
-use std::io;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::node::conn_state::Peer;
-use crate::node::session::Session;
-use crate::node::tunnel::{Event, Why};
-use crate::node::{Control, Env, Node, PkiSnapshot, Transmit};
-use crate::book::store::{self, WriteThrottle};
+use super::persist::BookStore;
+use crate::book::store;
 use crate::book::{
     Book, BookEntry, BookSnapshot, CaId, MergeOutcome, VerifiedBookCert, verify_for_book,
 };
 use crate::cert::{CaPool, CachedCertificate, CertError, Certificate};
 use crate::config::BookConfig;
 use crate::crypto::dh::PublicKey;
+use crate::node::conn_state::Peer;
+use crate::node::session::Session;
+use crate::node::tunnel::{Event, Why};
+use crate::node::{Control, Env, Node, PkiSnapshot, Transmit};
 use crate::time::{Instant, Now};
 
 /// A peer certificate verified outside `control` for a handshake: admitted
@@ -224,32 +224,6 @@ impl InheritedBook {
     }
 }
 
-/// Where the book is written, and when. Handed to the node that replaces
-/// this one on reload, so their writes never interleave.
-#[derive(Debug, Default)]
-pub(crate) struct BookStore {
-    /// The book file (`None`: RAM only).
-    path: Option<PathBuf>,
-    throttle: WriteThrottle,
-}
-
-impl BookStore {
-    /// When the next write is due, if one is pending.
-    pub fn next_write(&self, now: Instant) -> Option<Instant> {
-        self.path.as_ref()?;
-        self.throttle.next_write(now)
-    }
-
-    /// The book file, if any.
-    pub fn path(&self) -> Option<PathBuf> {
-        self.path.clone()
-    }
-
-    pub(super) fn mark_dirty(&mut self) {
-        self.throttle.mark_dirty();
-    }
-}
-
 impl Node {
     /// The latest published book: an immutable view.
     pub fn book_snapshot(&self) -> Arc<BookSnapshot> {
@@ -277,7 +251,7 @@ impl Node {
         ctl.book.table.reconcile_pool(pki.state.ca_pool());
         env.admit_own(ctl, now);
         if let Some(path) = opened.path {
-            ctl.book.store.path = Some(path);
+            ctl.book.store.attach(path);
         }
         if ctl.book.table.same_entries(&reference) {
             env.publish_clean(ctl);
@@ -300,12 +274,6 @@ impl Node {
         self.publish();
     }
 
-    /// Writes any unwritten change of the book (clean shutdown).
-    pub fn flush_book(&mut self) -> Option<io::Result<()>> {
-        let now = self.ctl.last_now.unwrap_or_else(Instant::now);
-        self.env.save_book(&mut self.ctl, now, true)
-    }
-
     /// The usable key for `vpn` in the book at `now_secs` (tests).
     #[cfg(test)]
     pub(crate) fn book_key(&self, vpn: IpAddr, now_secs: u64) -> Option<PublicKey> {
@@ -319,8 +287,7 @@ impl Node {
 
 impl Env {
     /// Publishes `ctl.book.table` after a change, and marks it for writing (an
-    /// idle node writes a merge one [`store::WRITE_INTERVAL`] later at most:
-    /// `poll_timeout` includes the write deadline).
+    /// idle writer wakes for the first unwritten change).
     pub(crate) fn publish_book(&self, ctl: &mut Control) {
         ctl.book.publish(self.pki.state.ca_pool(), true);
     }
@@ -411,7 +378,8 @@ impl Env {
     /// head alone, which changes nothing; the merge comes with the tail).
     pub(crate) fn book_outranks(&self, ctl: &Control, v: &VerifiedBookCert) -> bool {
         let pki = &self.pki;
-        ctl.book.table
+        ctl.book
+            .table
             .resolve(pki.state.ca_pool(), v.addr())
             .is_some_and(|w| {
                 let m = *v.entry().meta();
@@ -686,38 +654,6 @@ impl Env {
         !ctl.lighthouse
             .is_lighthouse_addr(pool.aliases().canonical(vpn))
             && !ctl.book.gate.all_synced(pool)
-    }
-
-    /// Writes the book if a write is due at `now` (or, with `force`, if any
-    /// change is unwritten), from the published snapshot. Returns the
-    /// result of the write, if one was made. A retired node never writes
-    /// (it gave its book file to its successor).
-    pub(crate) fn save_book(
-        &self,
-        ctl: &mut Control,
-        now: Instant,
-        force: bool,
-    ) -> Option<io::Result<()>> {
-        if ctl.retired && !force {
-            return None;
-        }
-        let store = &mut ctl.book.store;
-        let path = store.path.clone()?;
-        let due = store.throttle.due(now) || (force && store.throttle.is_dirty());
-        if !due {
-            return None;
-        }
-        let token = store.throttle.begin();
-        let r = store::save(&path, &ctl.book.snap);
-        let store = &mut ctl.book.store;
-        match &r {
-            Ok(()) => store.throttle.wrote(token, now),
-            Err(e) => {
-                store.throttle.failed(now);
-                crate::rate_limited!(WARN, now, 0u8, "failed to write the address book", path = %path.display(), error = %e);
-            }
-        }
-        Some(r)
     }
 
     /// Returns `Some(reason)` if the peer's certificate should disconnect the

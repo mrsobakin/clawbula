@@ -231,7 +231,7 @@ impl ControlLock {
     /// timers, [`super::TIMER_CHUNK`] due peers per hold of the lock
     /// (waiters let in between).
     pub fn timer(&self, now: Now, out: &mut impl Transmit) -> Timer {
-        let (t, jobs) = {
+        let (mut t, jobs, write) = {
             let mut g = self.lock();
             let mut t = g.timer_step(now, out);
             while t.more {
@@ -244,8 +244,11 @@ impl ControlLock {
                     ..n
                 };
             }
-            (t, g.take_released())
+            (t, g.take_released(), g.take_book_write(now.mono, false))
         };
+        if let Some(write) = write {
+            t.next = write.run(self, now.mono);
+        }
         run_released(&mut &*self, now, jobs, out);
         t
     }

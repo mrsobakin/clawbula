@@ -17,6 +17,8 @@
 //! - **timer**: sleeps until the node's next deadline (the core wakes it
 //!   when a step brings it earlier or the data path leaves it work), runs
 //!   [`ControlLock::timer`], sends afterwards.
+//! - **book-writer** (only with a file): saves the latest snapshot outside
+//!   control, coalescing changes while a write is in progress.
 //! - **aux** (DNS for static hosts, local address checks), **route-watch**
 //!   and **addr-watch** threads wait on their own sources and lock the node
 //!   for commands like any other caller ([`Shared::call`]).
@@ -668,6 +670,7 @@ impl Instance {
             None
         };
 
+        let writer = node.book_writer();
         let lock = ControlLock::new(node);
         let node = lock.lock();
         let source = DnsSource::running(&lock);
@@ -754,6 +757,14 @@ impl Instance {
             inst.threads.push(h);
             Ok(())
         };
+        if let Some(writer) = writer {
+            let s = sh.clone();
+            spawn(
+                &mut inst,
+                "book-writer".into(),
+                Box::new(move || writer.run(&s.node)),
+            )?;
+        }
         for i in 0..routines {
             let s = sh.clone();
             spawn(
@@ -1086,10 +1097,6 @@ impl Instance {
         }
         for h in self.threads.drain(..) {
             let _ = h.join();
-        }
-        // The last unwritten change of the book, with every thread stopped.
-        if let Some(Err(e)) = self.sh.command(|n, _| n.flush_book()) {
-            warn!(error = %e, "failed to write the address book at shutdown");
         }
         if let Some(t) = &self.sh.tun {
             t.remove_routes();
