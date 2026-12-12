@@ -21,11 +21,12 @@
 //!   Expiry visits shards one at a time without acquiring any peer.
 //! - **Leaf locks** below both, each taken alone or under the control
 //!   lock and never while holding anything else: the message 1 rate
-//!   limiter ([`Msg1Gate`]), the hint queue ([`HintQueue`]), the data
-//!   path's counters ([`DataStats`]), the timer waker
+//!   limiter ([`Msg1Gate`]), the hint queue ([`HintQueue`]), the timer waker
 //!   ([`ControlLock::set_timer_waker`], called under the control lock: it
 //!   must not block) and the process-wide session ordinals
 //!   ([`next_ordinal`]).
+//! - Status reads take the [`DataStats`] registry then one lane slot. A lane
+//!   updates only its own slot after releasing its other locks.
 //! - All peer-local state is plain data, mutated through `&mut`.
 //!
 //! [`Node`]: super::Node
@@ -247,21 +248,32 @@ impl HintQueue {
     }
 }
 
-/// The data path's counters, added now and then by each lane
-/// ([`super::datapath::Lane`]) and summed with the node's in its status:
-/// a leaf lock no protocol state hides behind.
+/// Each driver lane adds its counters at the end of every batch to its
+/// own slot. A status read takes one slot at a time under the registry
+/// lock. Writers only take their slot, never the registry while holding it.
+/// Slots retain their totals when a lane exits and can then be reused.
 #[derive(Default)]
-pub(crate) struct DataStats(Mutex<Stats>);
+pub(crate) struct DataStats(Mutex<Vec<Arc<Mutex<Stats>>>>);
 
 impl DataStats {
-    pub fn add(&self, s: &Stats) {
-        self.0.lock().add(s);
+    pub fn register(&self) -> Arc<Mutex<Stats>> {
+        let mut slots = self.0.lock();
+        // Registration is the only way to acquire a slot. The registry
+        // being the sole owner means the previous writer has left.
+        if let Some(slot) = slots.iter().find(|s| Arc::strong_count(s) == 1) {
+            return slot.clone();
+        }
+        let slot = Arc::new(Mutex::new(Stats::default()));
+        slots.push(slot.clone());
+        slot
     }
 
     pub fn get(&self) -> Stats {
-        let mut s = Stats::default();
-        s.add(&self.0.lock());
-        s
+        let mut total = Stats::default();
+        for slot in self.0.lock().iter() {
+            total.add(&slot.lock());
+        }
+        total
     }
 }
 

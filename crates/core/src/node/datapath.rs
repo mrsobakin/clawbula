@@ -10,12 +10,12 @@
 //! I/O, and calls [`Transmit::unlocked`] when it holds no lock.
 //!
 //! A step on a peer's cell runs the very code the node's step runs
-//! ([`receive`] inbound; [`Env::send_direct`]
+//! ([`receive`] inbound; [`super::Env::send_direct`]
 //! outbound) and stops before changing anything when the plan it computed
 //! needs the node: inbound, a plan with steps ([`Plan::Control`], from the
 //! verified receive rules run on copies; only a [`Plan::Local`] can be
 //! committed on a cell), and outbound a sending session with a direct
-//! path and no peer step wanted ([`Env::send_wants`]). The untouched packet then goes
+//! path and no peer step wanted ([`super::Env::send_wants`]). The untouched packet then goes
 //! to the node, which runs the same plan and the control work it names.
 //!
 //! What a cell step leaves for the control side without needing it now (a
@@ -38,7 +38,7 @@ use super::relay::{self, Forward, Via};
 use super::released::{Done as ReleasedDone, Job as Released};
 use super::send::{Reply, Wants};
 use super::send::{SealJob, TunJob};
-use super::{Env, Node, Stats, Transmit};
+use super::{Node, Stats, Transmit};
 use crate::crypto::TAG_LEN;
 use crate::firewall::ConntrackCache;
 use crate::packet::MAX_REJECT_PACKET_SIZE;
@@ -55,9 +55,6 @@ pub(crate) const HINT_RATE: Rate = Rate::new(1000, 100);
 /// The most steps (packets) one hold of a lock runs before it yields to
 /// waiters: some 25 µs of inbound work.
 const MAX_HOLD: usize = 64;
-
-/// How often a lane adds its counters to the node's.
-const STATS_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Something a cell step leaves for the control side, naming the session
 /// it concerns by its local index and ordinal.
@@ -86,9 +83,8 @@ pub struct Lane {
     replies: Vec<Reply>,
     /// Empty between TUN bursts ([`recycle`]).
     jobs: Vec<Job<'static>>,
-    /// When the counters were last added to the node's (`None`: never by
-    /// time; the owner takes them).
-    flushed: Option<std::time::Instant>,
+    /// Registered with the batch's node. Test lanes keep their own totals.
+    slot: Option<Arc<parking_lot::Mutex<Stats>>>,
     #[cfg(test)]
     pub(crate) seen: Seen,
 }
@@ -110,8 +106,9 @@ pub(crate) struct Seen {
 
 impl Lane {
     pub fn new(lock: &ControlLock) -> Lane {
-        let mut l = Lane::detached(&lock.table.load());
-        l.flushed = Some(std::time::Instant::now());
+        let table = lock.table.load();
+        let mut l = Lane::detached(&table);
+        l.slot = Some(table.env.data_stats.register());
         l
     }
 
@@ -128,7 +125,7 @@ impl Lane {
             scratch: vec![0u8; super::HEADROOM + super::MTU + super::TAILROOM],
             replies: Vec::new(),
             jobs: Vec::new(),
-            flushed: None,
+            slot: None,
             #[cfg(test)]
             seen: Seen::default(),
         }
@@ -138,19 +135,18 @@ impl Lane {
         let table = r.table();
         if self.firewall.as_ptr() != Arc::as_ptr(&table.env.firewall) {
             self.firewall = Arc::downgrade(&table.env.firewall);
+            if self.slot.is_some() {
+                self.slot = Some(table.env.data_stats.register());
+            }
             let timeout = table.env.conntrack_cache_timeout;
             self.conntrack = (!timeout.is_zero()).then(|| ConntrackCache::new(timeout));
         }
         table
     }
 
-    /// Adds the lane's counters to the node's now and then.
-    fn flush_stats(&mut self, env: &Env) {
-        if let Some(t) = &mut self.flushed
-            && t.elapsed() >= STATS_EVERY
-        {
-            *t = std::time::Instant::now();
-            env.data_stats.add(&std::mem::take(&mut self.stats));
+    fn flush_stats(&mut self) {
+        if let Some(slot) = &self.slot {
+            slot.lock().add(&std::mem::take(&mut self.stats));
         }
     }
 }
@@ -423,7 +419,7 @@ pub(crate) fn udp<R: Reach>(
     for reply in lane.replies.drain(..) {
         reply.send(out);
     }
-    lane.flush_stats(&table.env);
+    lane.flush_stats();
 }
 
 /// [`ControlLock::tun`].
@@ -485,7 +481,7 @@ pub(crate) fn tun<'b, R: Reach>(
         }
     }
     lane.jobs = recycle(jobs);
-    lane.flush_stats(&table.env);
+    lane.flush_stats();
 }
 
 /// Runs the public-key work control steps planned ([`super::released`]) with no
@@ -619,7 +615,7 @@ pub(crate) fn forward_held(h: &mut HeldRelay, lane: &mut Lane, now: Now, out: &m
 /// The second half of a relay, on the destination's cell: its hop session
 /// (re-checked here, under the lock it lives under: a usable direct hop of
 /// a live, unretired cell, else dropped as unreachable), the frame's
-/// counter, timers and accounting ([`Env::hop_frame`]), as a job to seal
+/// counter, timers and accounting ([`super::Env::hop_frame`]), as a job to seal
 /// after every lock.
 fn forward_on<'b>(
     table: &KeyTable,

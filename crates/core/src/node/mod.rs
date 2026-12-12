@@ -434,7 +434,7 @@ pub struct Env {
     pub(crate) firewall: Arc<Firewall>,
     /// Hints data steps posted for the control side (a leaf lock).
     pub(crate) hints: Arc<cells::HintQueue>,
-    /// The data path's counters (a leaf lock).
+    /// Per-lane counters for status reads.
     pub(crate) data_stats: Arc<cells::DataStats>,
     /// The ids of our trusted CAs (`pki`'s pool), computed once.
     pub(crate) ca_ids: Box<[crate::book::CaId]>,

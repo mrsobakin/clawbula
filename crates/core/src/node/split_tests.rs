@@ -768,3 +768,33 @@ fn queued_rekey_belongs_to_the_original_session() {
     n.node.timer_step(sim.now, &mut n.out);
     assert_eq!(n.node.stats().rekeys_started, 1, "the live request ran");
 }
+
+#[test]
+fn status_includes_the_last_batch_of_idle_lanes() {
+    let (mut sim, a, b) = pair();
+    let src = sim.nodes[b].addr;
+    let lock = super::ControlLock::new(sim.nodes.swap_remove(a).node);
+    let now = sim.now;
+    let junk = || {
+        lock.lock()
+            .status(now)
+            .stats
+            .into_iter()
+            .find(|(name, _)| *name == "rx_junk")
+            .unwrap()
+            .1
+    };
+    let before = junk();
+    let mut lanes = [Lane::new(&lock), Lane::new(&lock)];
+    let mut out = super::sim::Sink::default();
+    for lane in &mut lanes {
+        lock.udp(lane, now, vec![(src, &mut [1])], &mut out);
+    }
+    assert!(out.tun.is_empty() && out.udp.is_empty());
+    assert_eq!(junk(), before + 2);
+    drop(lanes);
+    let mut next = Lane::new(&lock);
+    lock.udp(&mut next, now, vec![(src, &mut [1])], &mut out);
+    assert!(out.tun.is_empty() && out.udp.is_empty());
+    assert_eq!(junk(), before + 3);
+}
