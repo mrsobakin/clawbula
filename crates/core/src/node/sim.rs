@@ -638,9 +638,11 @@ impl Sim {
         let n = &mut self.nodes[i];
         crate::wiretap::set_node(i);
         n.vpn = node.vpn_addrs()[0];
-        let mut old = std::mem::replace(&mut n.node, node);
-        // As the driver's control guard does at the end of the swap.
-        old.release_cells();
+        let old = std::mem::replace(&mut n.node, node);
+        assert!(
+            !old.hostmap().any_held(),
+            "retired cells held across the swap"
+        );
         self.retired.push(old);
         let n = &mut self.nodes[i];
         n.cfg = cfg.clone();

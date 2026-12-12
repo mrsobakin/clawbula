@@ -1275,6 +1275,10 @@ impl Node {
             .filter(|h| env.carries_over(ctl, &h.cs.peer_cert, now))
             .map(|h| (h.vpn_addrs.clone(), old.ctl.hostmap.remote_of(h).addr()))
             .collect();
+        // The control guard will release the replacement's cells after
+        // the swap. Workers holding an old table can now observe retirement
+        // without waiting for the old node to be dropped.
+        old.release_cells();
         ctl.set_reconnect(reconnect);
         if let Some(k) = old.ctl.keys.take() {
             ctl.keys = Some(k.handover(env, ctl));
