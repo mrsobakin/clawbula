@@ -23,9 +23,9 @@ use std::time::Duration;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
-use super::path::{self, Key, RELAY_KEY, Remote};
+use super::path::{self, Key, RELAY_KEY, Remote, RolePreference};
 use super::sim::{Ca, Datagram, Sim, node_cfg, udp_packet};
-use crate::check::path::{Judge, PathCheck, World};
+use crate::check::path::{Deaths, Judge, PathCheck, World};
 use crate::check::relay::RelayCheck;
 use crate::check::session::{CALM_HANDSHAKES, SessionCheck};
 use crate::time::Instant;
@@ -70,6 +70,18 @@ const FOLLOWER_DEATH: [u64; 1] = [479];
 
 /// Regression: leader moves to a newly dead path while follower packets arrive elsewhere.
 const UNECHOED_MOVE: [u64; 2] = [3077, 3486];
+
+/// Regression ([`Scenario::with_lighthouse`]): path keys taken once settled
+/// while a side has no tunnel (its sessions removed, the next handshake
+/// under way), so neither the leader nor its classes can be read from one.
+const TUNNELLESS_KEYS: [u64; 2] = [1192, 1580];
+
+/// Regression: a reloaded peer, its sessions gone and the relay of no help
+/// in reaching the other side again, cannot answer a challenge on a path
+/// that delivers (the first with [`Scenario::with_lighthouse`], the rest
+/// without).
+const RELOADED_PEER: [u64; 1] = [191];
+const RELOADED_PEER_BASE: [u64; 3] = [3166, 7565, 8487];
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
@@ -189,6 +201,17 @@ impl Scenario {
         }
     }
 
+    /// Member `x`'s path-leadership preference for the other, as its config
+    /// has it: neither is a hub, and a static address for the peer asks to
+    /// lead (`path::role_preference`).
+    fn role(&self, x: usize) -> RolePreference {
+        if self.extra[x].is_empty() {
+            RolePreference::Either
+        } else {
+            RolePreference::Lead
+        }
+    }
+
     /// Extends [`Scenario::from_seed`] with 1 to 3 lighthouse faults from a
     /// separate RNG stream so base draws stay unchanged.
     fn with_lighthouse(seed: u64) -> Scenario {
@@ -291,6 +314,14 @@ impl World for Run {
         }
     }
 
+    /// A reload drops every session ([`Run::reload`]), and probes are
+    /// sealed on the sender's primary: while `x`'s primary is one its peer
+    /// dropped, no probe of `x`'s can be answered.
+    fn answers(&self, x: usize) -> bool {
+        let primary = self.sim.primary(self.ab[x], self.ab[1 - x]);
+        !primary.is_some_and(|s| self.dropped[1 - x].contains(&s))
+    }
+
     fn delivers(&self, x: usize, r: Remote) -> bool {
         match r {
             Remote::None => false,
@@ -311,6 +342,20 @@ impl World for Run {
             }
         }
     }
+}
+
+/// What a run reached of the cases its checks rest on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Witness {
+    /// The leader ([`Run::lead`]) and each side's role for the other.
+    lead: usize,
+    roles: [RolePreference; 2],
+    /// Steps at which each side's machine confirmed the leader and its
+    /// path classes ([`Run::cross_check`]).
+    led: [u64; 2],
+    /// Path keys taken while a side had no tunnel to confirm them by.
+    tunnelless_keys: u64,
+    deaths: Deaths,
 }
 
 #[derive(Default)]
@@ -339,6 +384,16 @@ struct Run {
     next_traffic: Instant,
     last: [Option<SocketAddr>; 2],
     relay: bool,
+    /// The side leading the tunnel: the smaller `(role, static key)` of the
+    /// scenario's configs and certificates (as `path::Snapshot::leads`
+    /// decides it from the handshake), known with or without a tunnel.
+    lead: usize,
+    roles: [RolePreference; 2],
+    led: [u64; 2],
+    tunnelless_keys: std::cell::Cell<u64>,
+    /// The sessions each side held with the other as it was reloaded: gone
+    /// from it, whatever the other still seals on ([`World::answers`]).
+    dropped: [std::collections::BTreeSet<SessionId>; 2],
     t0: Instant,
     clock: Rc<std::cell::Cell<Instant>>,
     settled: bool,
@@ -375,11 +430,16 @@ impl Run {
         let statics = vec![(lh, addr_l)];
         let relay_node = Some(LH_NODE);
         let mut ab = [0; 2];
+        let mut certs = Vec::new();
         for x in 0..2 {
-            let (m, _) = ca.host(["a", "b"][x], &[&format!("{}/24", [A, B][x])], &[], &[]);
+            let (m, c) = ca.host(["a", "b"][x], &[&format!("{}/24", [A, B][x])], &[], &[]);
             let cfg = node_cfg(&statics, &[lh], &s.extra[x]);
             ab[x] = sim.add_node(["a", "b"][x], &cfg, m);
+            certs.push(c);
         }
+        let roles = [s.role(0), s.role(1)];
+        let rank = |x: usize| (roles[x], certs[x].public_key());
+        let lead = usize::from(rank(1) < rank(0));
         // When both peers are behind cone NATs, place them behind a shared NAT IP.
         let mut shared = None;
         for (x, &i) in ab.iter().enumerate() {
@@ -501,6 +561,11 @@ impl Run {
             released,
             last: [None, None],
             relay: true,
+            lead,
+            roles,
+            led: [0; 2],
+            tunnelless_keys: std::cell::Cell::new(0),
+            dropped: Default::default(),
             t0,
             clock,
             next_traffic: t0,
@@ -553,18 +618,68 @@ impl Run {
         }
     }
 
-    /// Path key in the leader's view (`None` means the relay).
+    /// Path key in the leader's view (`None` means the relay). The leader
+    /// and its classes are the scenario's, not read from a tunnel: either
+    /// side may be without one, and paths are ranked the same meanwhile
+    /// ([`Run::cross_check`] holds both to the nodes' own while one is up).
     fn key(&self, p: Option<Path>) -> Key {
         let Some(p) = p else {
             return RELAY_KEY;
         };
-        let x = usize::from(!self.sim.leads(self.ab[0], self.ab[1]));
-        let n = self.sim.node(self.ab[x]);
-        let class = n
-            .env
-            .path_class(&n.ctl, self.vpn(1 - x), self.addr_on(x, p))
-            .unwrap_or(path::Class::Public);
-        Key(class, self.addr_on(x, p).is_ipv6())
+        if (0..2).any(|x| !self.sim.tunnel(self.ab[x], self.ab[1 - x])) {
+            self.tunnelless_keys.set(self.tunnelless_keys.get() + 1);
+        }
+        let x = self.lead;
+        Key(self.class(x, p), self.addr_on(x, p).is_ipv6())
+    }
+
+    /// The class side `x` gives path `p`: its address against `x`'s
+    /// interfaces as the simulator has them.
+    fn class(&self, x: usize, p: Path) -> path::Class {
+        path::class_of(self.addr_on(x, p), &self.sim.local_nets(self.ab[x]))
+    }
+
+    /// Holds [`Run::lead`] and [`Run::class`] to each node with a tunnel
+    /// up: its machine says whether it leads, and its classes are the ones
+    /// it ranks paths by.
+    fn cross_check(&mut self) {
+        // The meter's runs take no keys, and move interfaces untold.
+        if self.meter.is_some() {
+            return;
+        }
+        for x in 0..2 {
+            let Some(leads) = self.machine(x, |m| m.leads()) else {
+                continue;
+            };
+            self.led[x] += 1;
+            let name = ["a", "b"][x];
+            let mut wrong = (leads != (x == self.lead)).then(|| {
+                let lead = ["a", "b"][self.lead];
+                format!("{name} leads: {leads}, {lead} to lead by {:?}", self.roles)
+            });
+            let n = self.sim.node(self.ab[x]);
+            for p in PATHS {
+                let got = n
+                    .env
+                    .path_class(&n.ctl, self.vpn(1 - x), self.addr_on(x, p));
+                let want = self.class(x, p);
+                if got != Some(want) && wrong.is_none() {
+                    wrong = Some(format!("{name} has {p:?} as {got:?}, not {want:?}"));
+                }
+            }
+            let t = self.sim.now.mono.saturating_duration_since(self.t0);
+            self.log.note("leadership", wrong, Some(t));
+        }
+    }
+
+    fn witness(&self) -> Witness {
+        Witness {
+            lead: self.lead,
+            roles: self.roles,
+            led: self.led,
+            tunnelless_keys: self.tunnelless_keys.get(),
+            deaths: self.check.deaths,
+        }
     }
 
     fn known(&self, _p: Path) -> bool {
@@ -627,7 +742,24 @@ impl Run {
                         false_death: true,
                         rate: self.settled,
                     };
+                    let acquitted = c.deaths.unanswered;
                     c.remote_changed(now, x, from, to, why, judge, &*self);
+                    if c.deaths.unanswered > acquitted {
+                        // For the reader of a log: the sessions each side
+                        // held as the death was put down to them.
+                        let t = now.saturating_duration_since(self.t0);
+                        let held = [0, 1].map(|y| {
+                            let s = self.sim.sessions(self.ab[y], self.ab[1 - y]);
+                            s.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>()
+                        });
+                        writeln!(
+                            self.log.lines,
+                            "{t:?} {}'s challenge of {from:?} went unanswered on a path \
+                             that delivered, its peer reloaded: sessions held {held:?}",
+                            ["a", "b"][x]
+                        )
+                        .unwrap();
+                    }
                 }
             }
         }
@@ -927,6 +1059,7 @@ impl Run {
         self.sim.tick();
         self.app_receive();
         self.track();
+        self.cross_check();
     }
 
     /// Peer `x` reloads its config (a new node inheriting from the old one,
@@ -934,9 +1067,16 @@ impl Run {
     /// steps on stale tables may still reach them.
     fn reload(&mut self, x: usize) {
         let i = self.ab[x];
+        let held = self.sim.sessions(i, self.ab[1 - x]);
         let n = &self.sim.nodes[i];
         let (cfg, m) = (n.cfg.clone(), n.material.clone());
         self.sim.rebuild(i, &cfg, m).unwrap();
+        // What `World::answers` rests on: the new node has none of them.
+        let kept = self.sim.sessions(i, self.ab[1 - x]);
+        let t = self.sim.now.mono.saturating_duration_since(self.t0);
+        let kept = (!kept.is_empty()).then(|| format!("{} kept {kept:?}", ["a", "b"][x]));
+        self.log.note("reload", kept, Some(t));
+        self.dropped[x].extend(held);
         self.sessions.disturbed();
     }
 
@@ -1050,6 +1190,7 @@ struct Outcome {
     data: u64,
     evicted_losses: u32,
     seams: wiretap::Seams,
+    witness: Witness,
 }
 
 fn explore(seed: u64) -> Outcome {
@@ -1185,6 +1326,10 @@ fn explore_scenario(s: Scenario, seed: u64) -> Outcome {
     for b in &seams.broken {
         v.push(format!("seams: {b}"));
     }
+    let witness = run.witness();
+    if witness.led.contains(&0) {
+        v.push(format!("leadership: never confirmed by {:?}", witness.led));
+    }
     let nodes = run.nodes();
     crate::random::seed(None);
     crate::random::index_space(None);
@@ -1197,22 +1342,38 @@ fn explore_scenario(s: Scenario, seed: u64) -> Outcome {
         data: run.data,
         evicted_losses: run.sessions.evicted_losses,
         seams,
+        witness,
     }
 }
 
-fn check_seeds(seeds: impl Iterator<Item = u64>) {
-    check_scenarios(seeds, Scenario::from_seed);
+fn check_seeds(seeds: impl Iterator<Item = u64>) -> Vec<Witness> {
+    check_scenarios(seeds, Scenario::from_seed)
 }
 
-fn check_scenarios(seeds: impl Iterator<Item = u64>, scenario: fn(u64) -> Scenario) {
+/// Runs each seed's scenario, failing on any violation, and returns what
+/// each reached.
+fn check_scenarios(
+    seeds: impl Iterator<Item = u64>,
+    scenario: fn(u64) -> Scenario,
+) -> Vec<Witness> {
     let mut summary = String::new();
     let mut reports = String::new();
     let (mut count, mut failed) = (0, 0);
     let (mut data, mut lost, mut losing) = (0, 0, 0);
     let mut dropped = std::collections::BTreeMap::new();
+    let mut witnesses = Vec::new();
+    let (mut deaths, mut tunnelless) = (Deaths::default(), 0);
     for seed in seeds {
         count += 1;
         let o = explore_scenario(scenario(seed), seed);
+        deaths.add(o.witness.deaths);
+        tunnelless += o.witness.tunnelless_keys;
+        if o.witness.deaths.unanswered > 0 {
+            // Each death put down to a reloaded peer is listed, to be read
+            // in the seed's log.
+            println!("seed {seed}: {:?}", o.witness.deaths);
+        }
+        witnesses.push(o.witness);
         for (why, n) in &o.seams.dropped {
             *dropped.entry(*why).or_insert(0u64) += n;
         }
@@ -1237,15 +1398,72 @@ fn check_scenarios(seeds: impl Iterator<Item = u64>, scenario: fn(u64) -> Scenar
         "{count} seeds: {lost} of {data} data packets lost on evicted sessions, in {losing} seeds"
     );
     println!("{count} seeds: stale tokens dropped by the seams' guards: {dropped:?}");
+    println!("{count} seeds: {deaths:?}, {tunnelless} path keys taken without a tunnel");
     assert!(
         failed == 0,
         "{failed} of {count} seeds failed:\n{summary}\n{reports}"
     );
+    witnesses
 }
 
 #[test]
 fn explore_seeds() {
-    check_seeds(0..24);
+    let w = check_seeds(0..24);
+    // Each way of deciding the leader is reached, for either side, and
+    // (as in every seed that passes) confirmed by both machines: by role
+    // where only one side has a static address for the other, by key where
+    // the roles tie.
+    for lead in 0..2 {
+        for by_role in [true, false] {
+            let reached = w.iter().any(|w| {
+                w.lead == lead && (w.roles[0] != w.roles[1]) == by_role && !w.led.contains(&0)
+            });
+            assert!(reached, "side {lead} leading, by role: {by_role}");
+        }
+    }
+    for w in w.iter().filter(|w| w.roles[0] != w.roles[1]) {
+        assert_eq!(w.roles[w.lead], RolePreference::Lead, "{w:?}");
+    }
+}
+
+/// The cross-check has teeth: a harness that takes the follower for the
+/// leader is told so by the first machine with a tunnel.
+#[test]
+fn a_wrong_leader_is_caught() {
+    let seed = 3;
+    let mut run = Run::new(&Scenario::from_seed(seed), seed);
+    run.run_for(Duration::from_secs(1));
+    assert_eq!(run.log.violations, [] as [String; 0]);
+    assert!(!run.led.contains(&0), "{:?}", run.led);
+    run.lead = 1 - run.lead;
+    run.step();
+    let v = std::mem::take(&mut run.log.violations);
+    crate::random::seed(None);
+    wiretap::journal(false);
+    assert!(
+        matches!(&v[..], [l] if l.starts_with("leadership: ") && l.contains("leads")),
+        "{v:?}"
+    );
+}
+
+#[test]
+fn tunnelless_keys() {
+    let w = check_scenarios(TUNNELLESS_KEYS.into_iter(), Scenario::with_lighthouse);
+    for (seed, w) in TUNNELLESS_KEYS.iter().zip(w) {
+        assert!(w.tunnelless_keys > 0, "seed {seed}: {w:?}");
+    }
+}
+
+#[test]
+fn reloaded_peer() {
+    let mut w = check_scenarios(RELOADED_PEER.into_iter(), Scenario::with_lighthouse);
+    w.extend(check_seeds(RELOADED_PEER_BASE.into_iter()));
+    for (seed, w) in RELOADED_PEER.iter().chain(&RELOADED_PEER_BASE).zip(w) {
+        // A death on a path that delivered throughout its challenge, and
+        // one the network itself explains: both judged, each on its facts.
+        let d = w.deaths;
+        assert!(d.unanswered > 0 && d.undelivered > 0, "seed {seed}: {w:?}");
+    }
 }
 
 #[test]

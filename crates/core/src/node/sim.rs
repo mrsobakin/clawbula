@@ -1174,6 +1174,9 @@ impl Sim {
         self.nodes[a].node.hostmap().by_vpn_addr(vpn).is_some()
     }
 
+    /// Whether `a` leads its tunnel to `b`, as its path machine has it.
+    /// Panics while `a` has no tunnel to `b` (before its first handshake,
+    /// and from a restart, reload, or death to the next).
     pub fn leads(&self, a: usize, b: usize) -> bool {
         let n = &self.nodes[a].node;
         let hi = n
@@ -1181,6 +1184,34 @@ impl Sim {
             .by_vpn_addr(self.nodes[b].vpn)
             .expect("a tunnel");
         n.env.with_path(&n.ctl, hi, |m| m.leads()).expect("a path")
+    }
+
+    /// The networks of node `i`'s interfaces as the simulator hands them to
+    /// it: the ground truth of its on-link classification, tunnel or none.
+    pub fn local_nets(&self, i: usize) -> Vec<IpNet> {
+        let ifs = self.nodes[i].interfaces();
+        ifs.into_iter().flat_map(|i| i.nets).collect()
+    }
+
+    /// The installed sessions `a` holds with `b` (primary first, as
+    /// [`super::hostmap::HostMap::host_list`]), each by the identifier both
+    /// ends observe it under.
+    pub fn sessions(&self, a: usize, b: usize) -> Vec<crate::wiretap::SessionId> {
+        let t = self.nodes[a].node.hostmap();
+        t.host_list(self.nodes[b].vpn)
+            .into_iter()
+            .filter(|id| t.contains(*id))
+            .filter_map(|id| t.get(id))
+            .map(|h| h.cs.keys().sent_on(h.remote_index))
+            .collect()
+    }
+
+    /// The primary session of `a`'s tunnel to `b`, as [`Sim::sessions`]
+    /// identifies it.
+    pub fn primary(&self, a: usize, b: usize) -> Option<crate::wiretap::SessionId> {
+        let h = self.nodes[a].node.hostmap();
+        let h = h.session_by_vpn(self.nodes[b].vpn)?;
+        Some(h.cs.keys().sent_on(h.remote_index))
     }
 
     pub fn ping_pong(&mut self, a: usize, b: usize, sport: u16, dport: u16) -> bool {
