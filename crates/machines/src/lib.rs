@@ -35,7 +35,9 @@ pub mod ratelimit;
 pub mod relay;
 pub mod replay;
 mod time;
-// Ghost code only: the top-level theorems, erased from ordinary builds.
+// Ghost code only: concurrency-seam model and top-level theorems, erased from ordinary builds.
+#[cfg(verus_keep_ghost)]
+mod seam;
 #[cfg(verus_keep_ghost)]
 mod theorems;
 pub mod tunnel;

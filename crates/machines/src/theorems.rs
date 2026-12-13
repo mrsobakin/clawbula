@@ -1795,4 +1795,347 @@ proof fn witness_session_ordinals(a: Ordinals)
     assert(seen[0] != seen[2]);
 }
 
+// ---------------------------------------------------------------------------
+// Concurrency seams: stale snapshots, per-peer cells, relays, released jobs
+// ---------------------------------------------------------------------------
+//
+// `seam.rs` models arbitrary interleavings of stale `KeyTable` snapshots,
+// `PeerCell` locks, `ControlLock` installs/removals/pruning/shutdown/reload,
+// data-to-control hints, two-cell relay handoffs, and released handshake jobs.
+
+use crate::seam::{
+    HintTok, Issued, OpenedTok, RelayTok, SeamOp, SeamState, TailTok, apply_hint, commit_on_cell,
+    commit_tail_ok, init_state, lemma_hint_sound, lemma_released_sound, lemma_stale_commit_sound,
+    lemma_trace_inv, lemma_two_cell_relay_sound, relay_egress, step, trace,
+};
+
+/// Over any reachable concurrency-seam trace (including reloads, pruning,
+/// and local-index reuse):
+/// - every issued ordinal maps permanently to one `(node, cell, keys)`;
+/// - every opened packet passing `commit_on_cell` commits to an unretired
+///   cell of an unretired node and the exact live session that opened it;
+/// - every hint passing `apply_hint` applies to an unretired node and its
+///   originating session;
+/// - `relay_egress` returns `Some((hid, ord))` only for an unretired
+///   destination cell with a live direct hop bound to that cell.
+proof fn seam_interleaving_sound<K>(states: Seq<SeamState<K>>, ops: Seq<SeamOp<K>>, at: int)
+    requires
+        trace(states, ops),
+        0 <= at < states.len(),
+    ensures
+        forall|i: int, j: int, o: nat|
+            #![trigger states[i].issued.contains_key(o), states[j]]
+            0 <= i <= j < states.len() && states[i].issued.contains_key(o) ==> {
+                &&& states[j].issued.contains_key(o)
+                &&& states[j].issued[o] == states[i].issued[o]
+            },
+        forall|tok: OpenedTok<K>|
+            #![trigger states[at].opened.contains(tok)]
+            states[at].opened.contains(tok) && commit_on_cell(states[at], tok) ==> {
+                let c = states[at].cells[tok.cell];
+                &&& !c.retired
+                &&& !states[at].nodes[c.owner].retired
+                &&& c.sessions[tok.idx].live
+                &&& c.sessions[tok.idx].ord == tok.ord
+                &&& c.sessions[tok.idx].keys == tok.keys
+                &&& states[at].issued[tok.ord] == Issued {
+                    node: c.owner,
+                    cell: tok.cell,
+                    keys: tok.keys,
+                }
+            },
+        forall|h: HintTok|
+            #![trigger states[at].hints.contains(h)]
+            states[at].hints.contains(h) && apply_hint(states[at], h) ==> {
+                &&& !states[at].nodes[h.node].retired
+                &&& states[at].nodes[h.node].hostmap[h.idx].ord == h.ord
+                &&& states[at].issued[h.ord].node == h.node
+            },
+        forall|r: RelayTok|
+            #![trigger states[at].relays.contains(r)]
+            states[at].relays.contains(r) ==> match relay_egress(states[at], r) {
+                Some((hid, ord)) => {
+                    let c = states[at].cells[r.dest_cell];
+                    &&& !c.retired
+                    &&& !states[at].nodes[c.owner].retired
+                    &&& c.hop == Some(hid)
+                    &&& c.sessions[hid].live
+                    &&& c.sessions[hid].ord == ord
+                    &&& states[at].issued[ord].cell == r.dest_cell
+                },
+                None => true,
+            },
+{
+    lemma_trace_inv(states, ops);
+    let s = states[at];
+    assert forall|tok: OpenedTok<K>|
+        #![trigger s.opened.contains(tok)]
+        s.opened.contains(tok) && commit_on_cell(s, tok) implies {
+        let c = s.cells[tok.cell];
+        &&& !c.retired
+        &&& !s.nodes[c.owner].retired
+        &&& c.sessions[tok.idx].live
+        &&& c.sessions[tok.idx].ord == tok.ord
+        &&& c.sessions[tok.idx].keys == tok.keys
+        &&& s.issued[tok.ord] == Issued { node: c.owner, cell: tok.cell, keys: tok.keys }
+    } by {
+        lemma_stale_commit_sound(s, tok);
+    }
+    assert forall|h: HintTok|
+        #![trigger s.hints.contains(h)]
+        s.hints.contains(h) && apply_hint(s, h) implies {
+        &&& !s.nodes[h.node].retired
+        &&& s.nodes[h.node].hostmap[h.idx].ord == h.ord
+        &&& s.issued[h.ord].node == h.node
+    } by {
+        lemma_hint_sound(s, h);
+    }
+    assert forall|r: RelayTok| #![trigger s.relays.contains(r)] s.relays.contains(r) implies match relay_egress(
+        s,
+        r,
+    ) {
+        Some((hid, ord)) => {
+            let c = s.cells[r.dest_cell];
+            &&& !c.retired
+            &&& !s.nodes[c.owner].retired
+            &&& c.hop == Some(hid)
+            &&& c.sessions[hid].live
+            &&& c.sessions[hid].ord == ord
+            &&& s.issued[ord].cell == r.dest_cell
+        },
+        None => true,
+    } by {
+        lemma_two_cell_relay_sound(s, r);
+    }
+}
+
+/// Concurrent duplicate `TailJob`s for the same waiting head: the first
+/// commit atomically consumes the head and releases its reserved index, so
+/// the second cannot commit.
+proof fn seam_tail_commit_once<K>(
+    states: Seq<SeamState<K>>,
+    ops: Seq<SeamOp<K>>,
+    at: int,
+    job1: TailTok,
+    job2: TailTok,
+)
+    requires
+        trace(states, ops),
+        0 <= at < ops.len(),
+        ops[at] == (SeamOp::<K>::CommitTail { tail: job1 }),
+        states[at].tail_jobs.contains(job2),
+        job1.node == job2.node,
+        job1.tail_id == job2.tail_id,
+        job1.head_tok == job2.head_tok,
+        commit_tail_ok(states[at], job1),
+    ensures
+        !states[at + 1].nodes[job1.node].reserved.contains(job1.local_idx),
+        !commit_tail_ok(states[at + 1], job2),
+{
+    lemma_trace_inv(states, ops);
+    lemma_released_sound(states[at], job1, job2, states[at + 1]);
+}
+
+/// Witness: index reuse and reload retirement across stale snapshots.
+/// 1. Install session 1 (index 7, key 100), publish, classify -> valid commit.
+/// 2. Remove index 7 and reinstall index 7 (key 200, ordinal 2) -> stale token
+///    from snapshot 1 is rejected (`!commit_on_cell`).
+/// 3. Reload -> old cell is retired, rejecting even a token for ordinal 2.
+proof fn witness_seam_index_reuse_and_reload() {
+    let s0 = init_state::<int>();
+    let op0 = SeamOp::Install { vpn: 1, idx: 7, keys: 100 };
+    let s1 = SeamState {
+        next_ord: 2,
+        next_cell: 1,
+        nodes: s0.nodes.insert(
+            0nat,
+            crate::seam::NodeState {
+                hostmap: s0.nodes[0nat].hostmap.insert(
+                    7u32,
+                    crate::seam::HostEntry { cell: 0nat, vpn: 1nat, ord: 1nat, keys: 100int },
+                ),
+                peer_cells: s0.nodes[0nat].peer_cells.insert(1nat, 0nat),
+                ..s0.nodes[0nat]
+            },
+        ),
+        cells: s0.cells.insert(
+            0nat,
+            crate::seam::CellState {
+                owner: 0nat,
+                retired: false,
+                sessions: Map::empty().insert(
+                    7u32,
+                    crate::seam::CellSession { ord: 1nat, keys: 100int, live: true },
+                ),
+                hop: None,
+            },
+        ),
+        issued: s0.issued.insert(1nat, Issued { node: 0nat, cell: 0nat, keys: 100int }),
+        ..s0
+    };
+    assert(step(s0, op0, s1));
+
+    let op1 = SeamOp::Publish;
+    let s2 = SeamState {
+        tables: s1.tables.push(crate::seam::snap_of(0nat, s1.nodes[0nat])),
+        ..s1
+    };
+    assert(step(s1, op1, s2));
+
+    let tok1 = OpenedTok { cell: 0nat, idx: 7u32, ord: 1nat, keys: 100int };
+    let op2 = SeamOp::Classify { tid: 1, idx: 7u32 };
+    let s3 = SeamState { opened: s2.opened.insert(tok1), ..s2 };
+    assert(step(s2, op2, s3));
+    assert(commit_on_cell(s3, tok1));
+
+    let op3 = SeamOp::Remove { idx: 7u32 };
+    let s4 = SeamState {
+        nodes: s3.nodes.insert(
+            0nat,
+            crate::seam::NodeState {
+                hostmap: s3.nodes[0nat].hostmap.remove(7u32),
+                ..s3.nodes[0nat]
+            },
+        ),
+        cells: s3.cells.insert(
+            0nat,
+            crate::seam::CellState {
+                sessions: s3.cells[0nat].sessions.insert(
+                    7u32,
+                    crate::seam::CellSession { live: false, ..s3.cells[0nat].sessions[7u32] },
+                ),
+                ..s3.cells[0nat]
+            },
+        ),
+        ..s3
+    };
+    assert(step(s3, op3, s4));
+
+    let op4 = SeamOp::Install { vpn: 1, idx: 7, keys: 200 };
+    let s5 = SeamState {
+        next_ord: 3,
+        nodes: s4.nodes.insert(
+            0nat,
+            crate::seam::NodeState {
+                hostmap: s4.nodes[0nat].hostmap.insert(
+                    7u32,
+                    crate::seam::HostEntry { cell: 0nat, vpn: 1nat, ord: 2nat, keys: 200int },
+                ),
+                peer_cells: s4.nodes[0nat].peer_cells.insert(1nat, 0nat),
+                ..s4.nodes[0nat]
+            },
+        ),
+        cells: s4.cells.insert(
+            0nat,
+            crate::seam::CellState {
+                sessions: s4.cells[0nat].sessions.insert(
+                    7u32,
+                    crate::seam::CellSession { ord: 2nat, keys: 200int, live: true },
+                ),
+                ..s4.cells[0nat]
+            },
+        ),
+        issued: s4.issued.insert(2nat, Issued { node: 0nat, cell: 0nat, keys: 200int }),
+        ..s4
+    };
+    assert(step(s4, op4, s5));
+    // Stale token from snapshot 1 is rejected after index 7 was reused.
+    assert(!commit_on_cell(s5, tok1));
+
+    let op5 = SeamOp::Reload;
+    let new_n = crate::seam::empty_node::<int>();
+    let s6 = SeamState {
+        next_node: 2,
+        active: 1,
+        nodes: s5.nodes.insert(
+            0nat,
+            crate::seam::NodeState { retired: true, ..s5.nodes[0nat] },
+        ).insert(1nat, new_n),
+        cells: crate::seam::retire_cells(s5.cells, 0nat),
+        tables: s5.tables.push(crate::seam::snap_of(1nat, new_n)),
+        ..s5
+    };
+    assert(step(s5, op5, s6));
+    let tok2 = OpenedTok { cell: 0nat, idx: 7u32, ord: 2nat, keys: 200int };
+    // After reload, the old cell is retired so even ordinal 2 cannot commit.
+    assert(!commit_on_cell(s6, tok2));
+
+    let states = seq![s0, s1, s2, s3, s4, s5, s6];
+    let ops = seq![op0, op1, op2, op3, op4, op5];
+    assert(trace(states, ops));
+    seam_interleaving_sound(states, ops, 3);
+    seam_interleaving_sound(states, ops, 6);
+}
+
+/// Witness: two concurrent `TailJob`s for the same head; the first commits
+/// and unreserves its index, leaving the second unable to commit.
+proof fn witness_seam_concurrent_tail() {
+    let s0 = init_state::<int>();
+    let op0 = SeamOp::RegisterHead { tail_id: 42u32 };
+    let s1 = SeamState {
+        next_tok: 2,
+        nodes: s0.nodes.insert(
+            0nat,
+            crate::seam::NodeState {
+                pending_heads: s0.nodes[0nat].pending_heads.insert(42u32, 1nat),
+                ..s0.nodes[0nat]
+            },
+        ),
+        ..s0
+    };
+    assert(step(s0, op0, s1));
+
+    let job1 = TailTok { node: 0nat, tail_id: 42u32, head_tok: 1nat, local_idx: 10u32 };
+    let op1 = SeamOp::PlanTail { tail_id: 42u32, local_idx: 10u32 };
+    let s2 = SeamState {
+        nodes: s1.nodes.insert(
+            0nat,
+            crate::seam::NodeState {
+                reserved: s1.nodes[0nat].reserved.insert(10u32),
+                ..s1.nodes[0nat]
+            },
+        ),
+        tail_jobs: s1.tail_jobs.insert(job1),
+        ..s1
+    };
+    assert(step(s1, op1, s2));
+
+    let job2 = TailTok { node: 0nat, tail_id: 42u32, head_tok: 1nat, local_idx: 11u32 };
+    let op2 = SeamOp::PlanTail { tail_id: 42u32, local_idx: 11u32 };
+    let s3 = SeamState {
+        nodes: s2.nodes.insert(
+            0nat,
+            crate::seam::NodeState {
+                reserved: s2.nodes[0nat].reserved.insert(11u32),
+                ..s2.nodes[0nat]
+            },
+        ),
+        tail_jobs: s2.tail_jobs.insert(job2),
+        ..s2
+    };
+    assert(step(s2, op2, s3));
+    assert(commit_tail_ok(s3, job1));
+    assert(commit_tail_ok(s3, job2));
+
+    let op3 = SeamOp::CommitTail { tail: job1 };
+    let s4 = SeamState {
+        nodes: s3.nodes.insert(
+            0nat,
+            crate::seam::NodeState {
+                reserved: s3.nodes[0nat].reserved.remove(10u32),
+                pending_heads: s3.nodes[0nat].pending_heads.remove(42u32),
+                ..s3.nodes[0nat]
+            },
+        ),
+        tail_jobs: s3.tail_jobs.remove(job1),
+        ..s3
+    };
+    assert(step(s3, op3, s4));
+
+    let states = seq![s0, s1, s2, s3, s4];
+    let ops = seq![op0, op1, op2, op3];
+    assert(trace(states, ops));
+    seam_tail_commit_once(states, ops, 3, job1, job2);
+}
+
 } // verus!
