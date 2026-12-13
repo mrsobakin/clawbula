@@ -816,3 +816,24 @@ fn shutdown_publishes_retired_table_and_blocks_close_tunnel() {
     );
     assert!(out.udp.is_empty() && out.tun.is_empty());
 }
+
+#[test]
+fn hostmap_remove_clears_published_primary_on_cell() {
+    let (mut sim, a, b) = pair();
+    let vpn = sim.nodes[b].vpn;
+    let now = sim.now.mono;
+    let n = sim.node_mut(a);
+    let cell = n.key_table().load().peer(vpn).unwrap().clone();
+    let id = n.hostmap().by_vpn_addr(vpn).unwrap();
+    assert_eq!(n.snap(vpn).unwrap().sending(now), Some(id));
+    assert!(n.hostmap_mut().remove(id));
+    n.release_cells();
+    let g = cell.lock();
+    let snap = g.shared.as_ref().unwrap().path.load();
+    assert_eq!(
+        snap.sending(now),
+        None,
+        "HostMap::remove clears published primary without waiting for caller republish"
+    );
+    assert_eq!(snap.hop(now), None);
+}

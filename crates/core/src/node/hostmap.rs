@@ -269,17 +269,29 @@ impl HostMap {
         };
         e.installed = false;
         let vpn = e.vpn;
-        let Some(hi) =
-            held_mut(&mut self.peers, &mut self.touched, vpn).and_then(|d| d.session_mut(id))
-        else {
+        let Some(d) = held_mut(&mut self.peers, &mut self.touched, vpn) else {
+            return true;
+        };
+        let Some(hi) = d.session_mut(id) else {
             return true;
         };
         // The cell first: a data step that already holds the cell sees the
         // session live, one after sees it gone (see the module docs).
         hi.live = false;
-        let hi = &*hi;
+        let vpn_addrs = hi.vpn_addrs.clone();
+        let peer_label = hi.peer().to_string();
+        if let Some(sh) = d.shared.as_mut() {
+            let snap = sh.path.load();
+            if snap.primary.is_some_and(|p| p.id == id)
+                || snap.top.is_some_and(|(tid, _)| tid == id)
+            {
+                let primary = snap.primary.filter(|p| p.id != id);
+                let top = snap.top.filter(|&(tid, _)| tid != id);
+                sh.path.publish(snap.next(snap.gates, primary, top));
+            }
+        }
         let mut last = true;
-        for addr in &hi.vpn_addrs {
+        for addr in &vpn_addrs {
             if let Some(l) = self.all.get_mut(addr) {
                 l.retain(|h| *h != id);
                 if l.is_empty() {
@@ -292,7 +304,7 @@ impl HostMap {
                 self.hosts.remove(addr);
             }
         }
-        tracing::trace!(peer = %hi.peer(), local_index = id, tunnels = self.hosts.len(), "session removed");
+        tracing::trace!(peer = %peer_label, local_index = id, tunnels = self.hosts.len(), "session removed");
         last
     }
 
