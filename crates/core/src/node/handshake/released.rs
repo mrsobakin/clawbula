@@ -26,7 +26,7 @@ use crate::handshake::{HandshakeError, Head, Initiator, Pad, Pad2, Part, cert_re
 use crate::time::Now;
 
 use crate::node::book_io::{PeerCert, verify_peer_cert};
-use crate::node::halves::{Fingerprint, HeadCrypto};
+use crate::node::halves::{Fingerprint, HeadCrypto, ReservedIndex};
 use crate::node::handshake::{Hello, PreparedSession};
 use crate::node::relay::OwnedVia;
 
@@ -91,7 +91,7 @@ impl Job {
                     &j.pki.credential,
                     &j.psk,
                     &j.rs,
-                    j.index,
+                    j.index.index(),
                     j.hello,
                     &j.cands,
                     Pad::Random,
@@ -123,7 +123,8 @@ impl Job {
                 let outcome = match j.crypto.head.read_tail(&j.buf) {
                     Err(e) => TailOutcome::ReadFailed(e),
                     Ok(msg1) => {
-                        match msg1.respond(&j.pki.credential, j.hello, &j.cands, Pad2::Random) {
+                        let hello = (j.hello.0.index(), j.hello.1, j.hello.2);
+                        match msg1.respond(&j.pki.credential, hello, &j.cands, Pad2::Random) {
                             Ok((p1, p2, c)) => {
                                 let session = PreparedSession::new(
                                     &j.pki,
@@ -198,7 +199,7 @@ pub(crate) struct TailJob {
     pub crypto: Arc<HeadCrypto>,
     pub pki: Arc<PkiSnapshot>,
     /// Our session's index (reserved until the commit), role and epoch.
-    pub hello: (u32, crate::node::path::RolePreference, u16),
+    pub hello: (ReservedIndex, crate::node::path::RolePreference, u16),
     pub cands: Vec<SocketAddr>,
     pub via: OwnedVia,
     pub buf: Vec<u8>,
@@ -229,7 +230,7 @@ pub(crate) struct Msg1Job {
     pub psk: Psk,
     pub rs: PublicKey,
     /// Reserved in the pending indexes until the commit.
-    pub index: u32,
+    pub index: ReservedIndex,
     pub hello: (u64, crate::node::path::RolePreference, u16),
     pub cands: Vec<SocketAddr>,
     pub ask: Option<(Box<cert_request::Pending>, Vec<u8>)>,
@@ -265,7 +266,7 @@ impl Env {
         r: Result<Built1, HandshakeError>,
         out: &mut dyn Transmit,
     ) {
-        ctl.hs.by_index.unreserve(j.index);
+        let index = ctl.hs.by_index.unreserve(j.index);
         let attempt = ctl
             .tunnels
             .pending(j.vpn)
@@ -292,7 +293,7 @@ impl Env {
             initiator: *j.pki.credential.keys.public(),
         };
         let built = Built {
-            index: j.index,
+            index,
             order: Some(order),
         };
         let round = crate::node::handshake::Round {

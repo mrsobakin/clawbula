@@ -715,6 +715,11 @@ impl Session {
         self.reject_at
     }
 
+    #[cfg(test)]
+    pub fn set_reject_at(&mut self, t: Option<Instant>) {
+        self.reject_at = t;
+    }
+
     #[inline]
     pub fn rekey_due(&self, now: Instant) -> bool {
         self.rekey_at.is_some_and(|t| now >= t)

@@ -269,12 +269,12 @@ impl Env {
             self.settings.am_lighthouse,
             vpn_addrs.iter().any(|a| ctl.lighthouse.is_static_host(*a)),
         );
+        let reserved = ctl.hs.by_index.reserve(local_index);
         let hello = (
-            local_index,
+            reserved,
             role,
             self.answer_epoch(ctl, vpn_addrs[0], crypto.head.payload().epoch),
         );
-        ctl.hs.by_index.reserve(local_index);
         let job = super::released::TailJob {
             id,
             crypto,
@@ -304,14 +304,14 @@ impl Env {
         let super::released::TailJob {
             id,
             crypto,
-            hello: (local_index, ..),
+            hello: (reserved, ..),
             via,
             buf,
             or_head,
             ..
         } = j;
         let from = via.as_via();
-        ctl.hs.by_index.unreserve(local_index);
+        let local_index = ctl.hs.by_index.unreserve(reserved);
         let answer = match outcome {
             super::released::TailOutcome::Answered(a) => Ok(*a),
             super::released::TailOutcome::RespondFailed(e) => Err(e),

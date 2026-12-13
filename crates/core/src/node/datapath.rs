@@ -30,7 +30,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::ops::DerefMut;
 use std::sync::Arc;
 
-use super::cells::{ControlGuard, ControlLock, PeerCell, PeerData};
+#[cfg(test)]
+use super::cells::StaleCell;
+use super::cells::{ControlGuard, ControlLock, LiveHop, LiveSending, PeerCell, PeerData};
 use super::inside::Payload;
 use super::keys::{Classified, KeyTable, Opened};
 use super::outside::receive::{self, Plan};
@@ -627,43 +629,13 @@ fn forward_on<'b>(
     out: &mut impl Transmit,
 ) -> Option<SealJob<'b>> {
     let env = &*table.env;
-    let PeerData {
-        shared,
-        sessions,
+    let LiveHop {
+        session: hi,
+        shared: sh,
+        snap,
+        dst,
         hints,
-        retired,
-        ..
-    } = d;
-    // The cell came from the batch's table: retired since, the node was
-    // replaced and the cell is not its to send from. Read here, under the
-    // cell: the path must still hop (a sending primary over a direct
-    // remote), and that session be live on the cell.
-    // A step that removes a session republishes the path under the same
-    // cell: a hop never names a session not live.
-    #[cfg(test)]
-    if let Some(id) = shared.as_ref().and_then(|sh| sh.path.load().hop(now.mono)) {
-        let live = sessions
-            .iter()
-            .find(|s| s.local_index == id)
-            .is_none_or(|s| s.live);
-        crate::wiretap::seam_commit(live, "a destination's hop names a session not live");
-    }
-    let hop = match (*retired, shared.as_mut()) {
-        (true, _) => Err("relay destination retired"),
-        (false, None) => Err("relay destination gone"),
-        (false, Some(sh)) => {
-            let snap = sh.path.load();
-            match snap.hop(now.mono) {
-                None => Err("relay destination does not hop"),
-                Some(id) => sessions
-                    .iter_mut()
-                    .find(|s| s.local_index == id && s.live)
-                    .map(|hi| (hi, sh, snap))
-                    .ok_or("relay destination session gone"),
-            }
-        }
-    };
-    let (hi, sh, snap) = match hop {
+    } = match d.live_hop(now.mono) {
         Ok(h) => h,
         Err(_why) => {
             lane.stats.relay_drops += 1;
@@ -677,9 +649,12 @@ fn forward_on<'b>(
             return None;
         }
     };
+    if r.buf.len() < HEADER_LEN + wire::RELAY_PREFIX + r.inner_len + TAG_LEN {
+        lane.stats.relay_drops += 1;
+        return None;
+    }
     #[cfg(test)]
     {
-        crate::wiretap::seam_commit(!*retired, "relayed from a retired cell");
         let hop = snap.hop(now.mono) == Some(hi.local_index);
         crate::wiretap::seam_commit(hop, "relayed off the destination's hop");
         crate::wiretap::seam_commit(hi.live, "relayed on a session not live");
@@ -692,8 +667,7 @@ fn forward_on<'b>(
             return None;
         }
     };
-    let dst = snap.direct()?;
-    let (c, fresh, rekey) = env.hop_frame(
+    let Some((c, fresh, rekey)) = env.hop_frame(
         hi,
         sh,
         &snap,
@@ -703,7 +677,10 @@ fn forward_on<'b>(
         Some(out.epoch()),
         now,
         &mut lane.stats,
-    )?;
+    ) else {
+        lane.stats.relay_drops += 1;
+        return None;
+    };
     if fresh {
         env.fresh_flow_junk(sh, dst, out);
     }
@@ -744,42 +721,25 @@ pub(crate) fn commit<'b>(
     out: &mut impl Transmit,
 ) -> Committed<'b> {
     let env = &*table.env;
-    #[cfg(test)]
-    let retired = d.retired;
-    if d.retired || env.is_overlay_source(o.from) {
-        // The node was retired or replaced since the table was loaded, or
-        // the packet came from an overlay address.
-        #[cfg(test)]
-        if d.retired {
-            crate::wiretap::seam_dropped("retired cell");
+    let (hi, sh, hints) = match d.for_opened(o.local_index, o.session) {
+        Ok(x) if !env.is_overlay_source(o.from) => x,
+        Ok(_) => {
+            lane.stats.rx_invalid += 1;
+            return Committed::Done;
         }
-        lane.stats.rx_junk += u64::from(d.retired);
-        lane.stats.rx_invalid += u64::from(!d.retired);
-        return Committed::Done;
-    }
-    let PeerData {
-        shared,
-        sessions,
-        hints,
-        ..
-    } = d;
-    let s = sessions.iter_mut().find(|s| s.local_index == o.local_index);
-    let (Some(hi), Some(sh)) = (
-        s.filter(|s| s.live && s.cs.keys().epoch() == o.session),
-        shared,
-    ) else {
-        // Removed (or replaced) since the table was published.
-        #[cfg(test)]
-        crate::wiretap::seam_dropped(match d_index_holder(sessions, o.local_index) {
-            Some(_) => "index reused on the cell",
-            None => "session gone from the cell",
-        });
-        lane.stats.rx_junk += 1;
-        return Committed::Done;
+        Err(_why) => {
+            #[cfg(test)]
+            crate::wiretap::seam_dropped(match _why {
+                StaleCell::Retired => "retired cell",
+                StaleCell::IndexReused => "index reused on the cell",
+                StaleCell::SessionGone => "session gone from the cell",
+            });
+            lane.stats.rx_junk += 1;
+            return Committed::Done;
+        }
     };
     #[cfg(test)]
     {
-        crate::wiretap::seam_commit(!retired, "committed on a retired cell");
         let same = hi.cs.keys().epoch() == o.session;
         crate::wiretap::seam_commit(same, "committed to another session");
     }
@@ -859,15 +819,6 @@ pub(crate) fn commit<'b>(
     Committed::Done
 }
 
-/// The live session holding `index` on a cell (a test witness).
-#[cfg(test)]
-fn d_index_holder(sessions: &[super::session::Session], index: u32) -> Option<u64> {
-    sessions
-        .iter()
-        .find(|s| s.local_index == index && s.live)
-        .map(|s| s.cs.keys().epoch())
-}
-
 /// Both packet forms take the same route, peer lock and firewall check.
 /// Only padding and counter reservation depend on segmentation.
 fn plan_tun<'a>(
@@ -900,27 +851,20 @@ fn plan_tun<'a>(
         return Job::Control(input);
     };
     let mut g = cell.lock();
-    if g.retired {
-        return Job::None;
-    }
     // Only a live direct path with no pending machine steps can commit
     // locally. Leave the input and peer untouched until this is known.
-    let PeerData {
-        shared,
-        sessions,
+    let LiveSending {
+        session: hi,
+        shared: sh,
+        snap,
+        dst,
         hints,
-        ..
-    } = &mut *g;
-    let Some(sh) = shared else {
-        return Job::Control(input);
+    } = match g.live_sending(now.mono) {
+        Ok(x) => x,
+        Err(true) => return Job::None,
+        Err(false) => return Job::Control(input),
     };
-    let snap = sh.path.load();
-    let (Some(hid), Some(dst)) = (snap.sending(now.mono), snap.direct()) else {
-        return Job::Control(input);
-    };
-    let Some(hi) = sessions.iter_mut().find(|s| s.local_index == hid && s.live) else {
-        return Job::Control(input);
-    };
+    let hid = hi.local_index;
     let Wants::Clear(clear) = env.send_wants(sh, &snap, now) else {
         return Job::Control(input);
     };

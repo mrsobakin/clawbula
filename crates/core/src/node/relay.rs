@@ -366,7 +366,13 @@ impl Env {
         if !am_relay {
             return Some((addr, HEADER_LEN + prefix, inner_len));
         }
-        let dest = ctl.hostmap.path_to(addr);
+        let dest = ctl.hostmap.path_to(addr).filter(|snap| {
+            buf.len() >= RELAY_HEAD + inner_len + TAG_LEN
+                && snap
+                    .hop(now.mono)
+                    .and_then(|id| ctl.hostmap.get(id))
+                    .is_some_and(|h| !h.expired(now.mono))
+        });
         let hi = ctl.hostmap.get_mut(hid)?;
         let decision = self.relay_decision(hi.relay_sender(), addr, dest.as_ref(), now);
         #[cfg(test)]
@@ -390,6 +396,8 @@ impl Env {
                     if let Some(hi) = ctl.hostmap.get_mut(hid) {
                         hi.relay_sender().counters.lock().saw(now.mono, addr);
                     }
+                } else {
+                    ctl.stats.relay_drops += 1;
                 }
             }
             Forward::Drop(why) => {

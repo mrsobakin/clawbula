@@ -391,7 +391,7 @@ impl HostMap {
     /// reaches this node's cells.
     pub(crate) fn retire(&mut self) {
         for d in self.hold_all() {
-            d.retired = true;
+            d.retire();
         }
     }
 

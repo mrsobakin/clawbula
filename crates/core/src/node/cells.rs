@@ -93,7 +93,33 @@ pub(crate) struct PeerData {
     pub hints: super::datapath::HintBudget,
     /// The node owning the cell was retired (shut down or replaced on
     /// reload): the data path drops everything.
-    pub retired: bool,
+    retired: bool,
+}
+
+/// Why a cell rejected a packet opened against a [`super::keys::KeyTable`]
+/// snapshot.
+pub(crate) enum StaleCell {
+    Retired,
+    IndexReused,
+    SessionGone,
+}
+
+/// A live, unexpired direct hop validated under its destination [`PeerCell`].
+pub(crate) struct LiveHop<'a> {
+    pub session: &'a mut Session,
+    pub shared: &'a mut PeerShared,
+    pub snap: super::path::Snapshot,
+    pub dst: std::net::SocketAddr,
+    pub hints: &'a mut super::datapath::HintBudget,
+}
+
+/// A live sending session validated under its [`PeerCell`].
+pub(crate) struct LiveSending<'a> {
+    pub session: &'a mut Session,
+    pub shared: &'a mut PeerShared,
+    pub snap: super::path::Snapshot,
+    pub dst: std::net::SocketAddr,
+    pub hints: &'a mut super::datapath::HintBudget,
 }
 
 impl PeerData {
@@ -104,6 +130,127 @@ impl PeerData {
             hints: Default::default(),
             retired: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn retire(&mut self) {
+        self.retired = true;
+    }
+
+    /// Validates cell retirement, liveness, and session ordinal for an opened
+    /// packet before the data path may touch any session or shared state.
+    #[inline]
+    pub(crate) fn for_opened(
+        &mut self,
+        local_index: u32,
+        ordinal: u64,
+    ) -> Result<
+        (
+            &mut Session,
+            &mut PeerShared,
+            &mut super::datapath::HintBudget,
+        ),
+        StaleCell,
+    > {
+        if self.retired {
+            return Err(StaleCell::Retired);
+        }
+        let PeerData {
+            shared,
+            sessions,
+            hints,
+            ..
+        } = self;
+        let Some(sh) = shared.as_mut() else {
+            return Err(StaleCell::SessionGone);
+        };
+        match sessions.iter_mut().find(|s| s.local_index == local_index) {
+            Some(hi) if hi.live && hi.cs.keys().epoch() == ordinal => Ok((hi, sh, hints)),
+            Some(hi) if hi.live => Err(StaleCell::IndexReused),
+            _ => Err(StaleCell::SessionGone),
+        }
+    }
+
+    /// Validates an unretired destination cell with a live, unexpired direct
+    /// hop before relay allowance is charged.
+    #[inline]
+    pub(crate) fn live_hop(
+        &mut self,
+        now: crate::time::Instant,
+    ) -> Result<LiveHop<'_>, &'static str> {
+        if self.retired {
+            return Err("relay destination retired");
+        }
+        let PeerData {
+            shared,
+            sessions,
+            hints,
+            ..
+        } = self;
+        #[cfg(test)]
+        if let Some(id) = shared.as_ref().and_then(|sh| sh.path.load().hop(now)) {
+            let live = sessions
+                .iter()
+                .find(|s| s.local_index == id)
+                .is_none_or(|s| s.live);
+            crate::wiretap::seam_commit(live, "a destination's hop names a session not live");
+        }
+        let Some(sh) = shared.as_mut() else {
+            return Err("relay destination gone");
+        };
+        let snap = sh.path.load();
+        let (Some(id), Some(dst)) = (snap.hop(now), snap.direct()) else {
+            return Err("relay destination does not hop");
+        };
+        let Some(hi) = sessions
+            .iter_mut()
+            .find(|s| s.local_index == id && s.live && !s.expired(now))
+        else {
+            return Err("relay destination session gone");
+        };
+        Ok(LiveHop {
+            session: hi,
+            shared: sh,
+            snap,
+            dst,
+            hints,
+        })
+    }
+
+    /// Validates an unretired cell with a live direct sending session for
+    /// local TUN planning. Returns `Err(true)` if retired, `Err(false)` if
+    /// control must handle the packet.
+    #[inline]
+    pub(crate) fn live_sending(
+        &mut self,
+        now: crate::time::Instant,
+    ) -> Result<LiveSending<'_>, bool> {
+        if self.retired {
+            return Err(true);
+        }
+        let PeerData {
+            shared,
+            sessions,
+            hints,
+            ..
+        } = self;
+        let Some(sh) = shared.as_mut() else {
+            return Err(false);
+        };
+        let snap = sh.path.load();
+        let (Some(hid), Some(dst)) = (snap.sending(now), snap.direct()) else {
+            return Err(false);
+        };
+        let Some(hi) = sessions.iter_mut().find(|s| s.local_index == hid && s.live) else {
+            return Err(false);
+        };
+        Ok(LiveSending {
+            session: hi,
+            shared: sh,
+            snap,
+            dst,
+            hints,
+        })
     }
 
     #[inline]
@@ -352,9 +499,11 @@ pub struct ControlGuard<'a> {
 }
 
 impl ControlGuard<'_> {
-    /// Ends the step: releases its cells and wakes the timer if needed.
+    /// Ends the step: refreshes the published key table, releases its cells,
+    /// and wakes the timer if needed.
     #[inline]
     fn end(&mut self) {
+        self.g.publish();
         self.g.release_cells();
         // Released work left queued (a command's) is finished by the timer.
         if self.g.take_timer_wake() || !self.g.ctl.released.is_empty() {

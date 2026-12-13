@@ -167,6 +167,19 @@ pub(crate) struct PendingIndexes {
     reserved: std::collections::HashSet<u32>,
 }
 
+/// A local index reserved in [`PendingIndexes`] for a released handshake job.
+/// Not `Copy`: the inner index can only be reclaimed via [`PendingIndexes::unreserve`],
+/// preventing leaked reservations on commit.
+#[derive(Debug)]
+pub(crate) struct ReservedIndex(u32);
+
+impl ReservedIndex {
+    #[inline]
+    pub(crate) fn index(&self) -> u32 {
+        self.0
+    }
+}
+
 impl PendingIndexes {
     pub fn new() -> PendingIndexes {
         Self {
@@ -179,8 +192,9 @@ impl PendingIndexes {
     }
 
     /// Takes `idx` for a round being built (the caller allocated it free).
-    pub fn reserve(&mut self, idx: u32) {
+    pub fn reserve(&mut self, idx: u32) -> ReservedIndex {
         self.reserved.insert(idx);
+        ReservedIndex(idx)
     }
 
     /// The indexes reserved now.
@@ -189,9 +203,10 @@ impl PendingIndexes {
         self.reserved.iter().copied().collect()
     }
 
-    /// Gives back a reserved index.
-    pub fn unreserve(&mut self, idx: u32) {
-        self.reserved.remove(&idx);
+    /// Gives back a reserved index and returns its value.
+    pub fn unreserve(&mut self, r: ReservedIndex) -> u32 {
+        self.reserved.remove(&r.0);
+        r.0
     }
 
     /// What `idx` stands for, if anything.

@@ -171,7 +171,7 @@ struct RoundBuilder<'a> {
     now: Now,
     vpn: IpAddr,
     pki: std::sync::Arc<PkiSnapshot>,
-    pending: &'a PendingIndexes,
+    pending: &'a mut PendingIndexes,
     hostmap: &'a HostMap,
     book: &'a Book,
     lighthouse: &'a crate::lighthouse::Lighthouse,
@@ -270,6 +270,7 @@ impl RoundBuilder<'_> {
         } else {
             None
         };
+        let index = self.pending.reserve(index);
         Planned::Later(crate::node::released::Msg1Job {
             vpn: self.vpn,
             tries,
@@ -415,7 +416,7 @@ impl Env {
                     now,
                     vpn: key,
                     pki: self.pki.clone(),
-                    pending: &ctl.hs.by_index,
+                    pending: &mut ctl.hs.by_index,
                     hostmap: &ctl.hostmap,
                     book: &ctl.book.table,
                     lighthouse: &ctl.lighthouse,
@@ -428,7 +429,6 @@ impl Env {
                 .plan(tries, build);
                 let built = match planned {
                     Planned::Later(job) => {
-                        ctl.hs.by_index.reserve(job.index);
                         ctl.released
                             .push(crate::node::released::Job::Msg1(Box::new(job)));
                         // `Built` comes with the commit.

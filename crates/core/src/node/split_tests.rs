@@ -798,3 +798,21 @@ fn status_includes_the_last_batch_of_idle_lanes() {
     assert!(out.tun.is_empty() && out.udp.is_empty());
     assert_eq!(junk(), before + 3);
 }
+
+#[test]
+fn shutdown_publishes_retired_table_and_blocks_close_tunnel() {
+    let (mut sim, a, b) = pair();
+    let vpn = sim.nodes[b].vpn;
+    let now = sim.now;
+    let mut node = sim.nodes.swap_remove(a).node;
+    let table = node.key_table();
+    assert!(!table.load().retired);
+    assert_eq!(node.shutdown(), 1);
+    assert!(table.load().retired, "shutdown publishes table.retired");
+    let mut out = super::sim::Sink::default();
+    assert!(
+        !node.close_tunnel(now, vpn, &mut out),
+        "close_tunnel is a no-op after shutdown"
+    );
+    assert!(out.udp.is_empty() && out.tun.is_empty());
+}

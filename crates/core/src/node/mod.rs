@@ -767,8 +767,9 @@ impl Node {
     }
 
     /// Republishes the key table if sessions, pending indexes or the book
-    /// changed. Every entry point calls it before returning.
-    fn publish(&mut self) {
+    /// changed. Every entry point (and [`cells::ControlGuard`] on drop) calls
+    /// it before returning.
+    pub(crate) fn publish(&mut self) {
         keys::Publisher::refresh(&self.env, &self.ctl);
         self.timer_check(false);
     }
@@ -1249,6 +1250,7 @@ impl Node {
         self.ctl.retired = true;
         self.ctl.book.store.wake_writer();
         self.ctl.hostmap.retire();
+        self.publish();
         self.ctl.hostmap.primaries().len()
     }
 
@@ -1636,6 +1638,9 @@ impl Node {
     }
 
     pub fn close_tunnel(&mut self, now: Now, vpn: IpAddr, out: &mut impl Transmit) -> bool {
+        if self.ctl.retired {
+            return false;
+        }
         let Node { env, ctl, .. } = self;
         env.note_now(ctl, now);
         let Some(h) = ctl.hostmap.session_by_vpn(vpn) else {

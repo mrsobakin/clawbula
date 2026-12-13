@@ -1275,3 +1275,45 @@ fn an_unreachable_hop_does_not_spend_the_senders_allowance() {
     );
     assert_eq!(sim.node(r).stats().relay_drops, before.relay_drops + 2);
 }
+
+#[test]
+fn an_expired_hop_does_not_spend_the_senders_allowance() {
+    let Net {
+        mut sim, r, a, b, ..
+    } = relay_net(Opts::default());
+    kick(&mut sim, a, b, 5);
+    assert_eq!(relayed_via(&sim, a, b), Some(vec![ip(R)]));
+    sim.now = sim.now.advance(ms(1001));
+    sim.node_mut(r).tweaks.set_relay_pps(1);
+    sim.node_mut(r).publish();
+    // Expire B's hop session on R without touching A's session or R's snapshot.
+    let now = sim.now.mono;
+    let old_reject = {
+        let n = sim.node_mut(r);
+        let h = n.session_mut(ip(B)).unwrap();
+        let prev = h.reject_at();
+        h.set_reject_at(Some(now));
+        n.release_cells();
+        prev
+    };
+    let before = sim.node(r).stats().clone();
+    let packet = |i| udp_packet(ip(A), ip(B), 9, i, b"relay");
+    sim.send_tun(a, &packet(20));
+    assert_eq!(sim.node(r).stats().relay_drops, before.relay_drops + 1);
+    assert_eq!(sim.node(r).stats().relay_forwarded, before.relay_forwarded);
+    // Restore B's hop expiry: the sender's single-packet allowance is still intact.
+    {
+        let n = sim.node_mut(r);
+        n.session_mut(ip(B)).unwrap().set_reject_at(old_reject);
+        n.release_cells();
+    }
+    sim.send_tun(a, &packet(21));
+    assert!(
+        sim.nodes[b].tun_rx.contains(&packet(21)),
+        "allowance preserved after expired-hop drop"
+    );
+    assert_eq!(
+        sim.node(r).stats().relay_forwarded,
+        before.relay_forwarded + 1
+    );
+}
