@@ -2,12 +2,12 @@
 //!
 //! # Ownership
 //!
-//! The [`Book`] lives in [`Control`] (`ctl.book`): every merge, reconcile
+//! The [`Book`] lives in [`Control`] (`ctl.book.table`): every merge, reconcile
 //! and the session work they trigger run under `control`, so a merge and
 //! the evictions it implies are one atomic step, and a handshake is checked
 //! against the book it installs under ([`Env::admit_handshake_cert`]).
 //! After every change the book is published as an immutable
-//! [`BookSnapshot`] (`ctl.book_snap`), which the persistence writer, the
+//! [`BookSnapshot`] (`ctl.book.snap`), which the persistence writer, the
 //! periodic session check and the published key table carry.
 //!
 //! Certificates are verified ([`crate::book::verify_for_book`], an Ed25519
@@ -35,10 +35,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::conn_state::Peer;
-use super::session::Session;
-use super::tunnel::{Event, Why};
-use super::{Control, Env, Node, PkiSnapshot, Transmit};
+use crate::node::conn_state::Peer;
+use crate::node::session::Session;
+use crate::node::tunnel::{Event, Why};
+use crate::node::{Control, Env, Node, PkiSnapshot, Transmit};
 use crate::book::store::{self, WriteThrottle};
 use crate::book::{
     Book, BookEntry, BookSnapshot, CaId, MergeOutcome, VerifiedBookCert, verify_for_book,
@@ -204,7 +204,7 @@ pub(crate) struct InheritedBook {
     book: Book,
     sync: BookSync,
     /// The old node's `no_news` (kept for the CAs still trusted).
-    no_news: super::sync::BoundedMap<(IpAddr, CaId), crate::codec::book::Digest>,
+    no_news: crate::node::sync::BoundedMap<(IpAddr, CaId), crate::codec::book::Digest>,
     /// The old node's trusted CAs.
     trusted: HashSet<CaId>,
     store: BookStore,
@@ -215,11 +215,11 @@ impl InheritedBook {
     pub fn of(old: &mut Node) -> InheritedBook {
         let c = &mut old.ctl;
         InheritedBook {
-            book: c.book.clone(),
-            sync: c.book_sync.clone(),
-            no_news: c.sync.no_news.clone(),
+            book: c.book.table.clone(),
+            sync: c.book.gate.clone(),
+            no_news: c.book.sync.no_news.clone(),
             trusted: ca_ids(old.env.pki.state.ca_pool()).collect(),
-            store: std::mem::take(&mut c.book_store),
+            store: std::mem::take(&mut c.book.store),
         }
     }
 }
@@ -244,17 +244,21 @@ impl BookStore {
     pub fn path(&self) -> Option<PathBuf> {
         self.path.clone()
     }
+
+    pub(super) fn mark_dirty(&mut self) {
+        self.throttle.mark_dirty();
+    }
 }
 
 impl Node {
     /// The latest published book: an immutable view.
     pub fn book_snapshot(&self) -> Arc<BookSnapshot> {
-        self.ctl.book_snap.clone()
+        self.ctl.book.snap.clone()
     }
 
     /// The file the book is written to (`None`: RAM only).
     pub fn book_path(&self) -> Option<PathBuf> {
-        self.ctl.book_store.path()
+        self.ctl.book.store.path()
     }
 
     /// Merges a book read at startup (the file and seed of
@@ -267,15 +271,15 @@ impl Node {
         let reference = if opened.path.is_some() {
             opened.on_disk
         } else {
-            ctl.book.clone()
+            ctl.book.table.clone()
         };
-        ctl.book.absorb(opened.book);
-        ctl.book.reconcile_pool(pki.state.ca_pool());
+        ctl.book.table.absorb(opened.book);
+        ctl.book.table.reconcile_pool(pki.state.ca_pool());
         env.admit_own(ctl, now);
         if let Some(path) = opened.path {
-            ctl.book_store.path = Some(path);
+            ctl.book.store.path = Some(path);
         }
-        if ctl.book.same_entries(&reference) {
+        if ctl.book.table.same_entries(&reference) {
             env.publish_clean(ctl);
         } else {
             env.publish_book(ctl);
@@ -307,26 +311,24 @@ impl Node {
     pub(crate) fn book_key(&self, vpn: IpAddr, now_secs: u64) -> Option<PublicKey> {
         self.ctl
             .book
+            .table
             .resolve_usable(self.env.pki.state.ca_pool(), vpn, now_secs)
             .and_then(|e| crate::crypto::dh::key_from_slice(e.public_key()))
     }
 }
 
 impl Env {
-    /// Publishes `ctl.book` after a change, and marks it for writing (an
+    /// Publishes `ctl.book.table` after a change, and marks it for writing (an
     /// idle node writes a merge one [`store::WRITE_INTERVAL`] later at most:
     /// `poll_timeout` includes the write deadline).
     pub(crate) fn publish_book(&self, ctl: &mut Control) {
-        ctl.book_snap = Arc::new(ctl.book.snapshot());
-        self.refresh_advert(ctl);
-        ctl.book_store.throttle.mark_dirty();
+        ctl.book.publish(self.pki.state.ca_pool(), true);
     }
 
-    /// Publishes `ctl.book` without marking it for writing (it matches what
+    /// Publishes `ctl.book.table` without marking it for writing (it matches what
     /// is on disk, or there is nothing new to write).
     fn publish_clean(&self, ctl: &mut Control) {
-        ctl.book_snap = Arc::new(ctl.book.snapshot());
-        self.refresh_advert(ctl);
+        ctl.book.publish(self.pki.state.ca_pool(), false);
     }
 
     /// Admits our own certificate (startup, reload), warning if it was
@@ -339,7 +341,7 @@ impl Env {
                 if e.signed_ahead(now.unix_secs()) {
                     tracing::warn!(fingerprint = %e.fingerprint(), not_before = e.meta().nb, now = now.unix_secs(), "our own certificate's notBefore is more than 300s in the future: it is admitted to the book and outranks our older certificates at once, but no peer accepts it until then; check this host's clock or the signing clock");
                 }
-                ctl.book.merge(v)
+                ctl.book.table.merge(v)
             }
             Err(e) => {
                 tracing::debug!(error = %e, "our own certificate is not admitted to the book");
@@ -366,7 +368,7 @@ impl Env {
         out: &mut dyn Transmit,
     ) -> MergeOutcome {
         let ip = v.addr();
-        let outcome = ctl.book.merge(v);
+        let outcome = ctl.book.table.merge(v);
         if outcome.changed() {
             self.publish_book(ctl);
         }
@@ -375,7 +377,7 @@ impl Env {
     }
 
     /// Merges a handshake peer's certificate (verified outside `control`)
-    /// and checks, against `ctl.book` under `control`, that it is the winner
+    /// and checks, against `ctl.book.table` under `control`, that it is the winner
     /// for its address: a certificate the book outranks (an older one, or
     /// one revoked) is refused. Sessions it supersedes are evicted first.
     pub(crate) fn admit_handshake_cert(
@@ -386,13 +388,14 @@ impl Env {
         out: &mut dyn Transmit,
     ) -> bool {
         let ip = v.addr();
-        let outcome = ctl.book.merge(v.clone());
+        let outcome = ctl.book.table.merge(v.clone());
         if outcome.changed() {
             self.publish_book(ctl);
         }
         let pki = &self.pki;
         let wins = ctl
             .book
+            .table
             .resolve(pki.state.ca_pool(), ip)
             .is_some_and(|w| w.meta() == v.entry().meta());
         if !wins {
@@ -408,7 +411,7 @@ impl Env {
     /// head alone, which changes nothing; the merge comes with the tail).
     pub(crate) fn book_outranks(&self, ctl: &Control, v: &VerifiedBookCert) -> bool {
         let pki = &self.pki;
-        ctl.book
+        ctl.book.table
             .resolve(pki.state.ca_pool(), v.addr())
             .is_some_and(|w| {
                 let m = *v.entry().meta();
@@ -445,7 +448,7 @@ impl Env {
             }
             MergeOutcome::Renewed => {
                 let pki = &self.pki;
-                let Some(w) = ctl.book.resolve(pki.state.ca_pool(), ip).cloned() else {
+                let Some(w) = ctl.book.table.resolve(pki.state.ca_pool(), ip).cloned() else {
                     return;
                 };
                 let key = self.tunnel_key(ctl, ip);
@@ -558,7 +561,7 @@ impl Env {
         {
             return false;
         }
-        ctl.book.resolve(pool, addr).is_none_or(|w| {
+        ctl.book.table.resolve(pool, addr).is_none_or(|w| {
             !w.is_revocation()
                 && w.public_key() == peer.certificate.public_key()
                 && !permissions_narrowed(&peer.certificate, w.cert())
@@ -583,8 +586,8 @@ impl Env {
         } = old;
         let pki = &self.pki;
         let pool = pki.state.ca_pool();
-        let own = std::mem::replace(&mut ctl.book, book);
-        let r = ctl.book.reconcile_pool(pool);
+        let own = std::mem::replace(&mut ctl.book.table, book);
+        let r = ctl.book.table.reconcile_pool(pool);
         if !r.dropped_cas.is_empty() {
             tracing::info!(
                 cas = r.dropped_cas.len(),
@@ -593,20 +596,20 @@ impl Env {
                 "dropped the book entries of CAs removed from the pool"
             );
         }
-        let before = ctl.book.clone();
-        ctl.book.absorb(own);
+        let before = ctl.book.table.clone();
+        ctl.book.table.absorb(own);
         self.admit_own(ctl, now);
-        let changed = !r.dropped_cas.is_empty() || !ctl.book.same_entries(&before);
+        let changed = !r.dropped_cas.is_empty() || !ctl.book.table.same_entries(&before);
         let trusted: HashSet<CaId> = ca_ids(pool).collect();
         if self.settings.relays.is_empty() {
-            ctl.book_sync.synced = trusted.clone();
+            ctl.book.gate.synced = trusted.clone();
         } else {
             let added = trusted.iter().any(|id| !old_trusted.contains(id));
-            ctl.book_sync.synced = sync.synced.intersection(&trusted).copied().collect();
-            ctl.book_sync.started = if added { now.mono } else { sync.started };
+            ctl.book.gate.synced = sync.synced.intersection(&trusted).copied().collect();
+            ctl.book.gate.started = if added { now.mono } else { sync.started };
         }
-        ctl.sync.inherit_no_news(no_news, &trusted);
-        ctl.book_store = store;
+        ctl.book.sync.inherit_no_news(no_news, &trusted);
+        ctl.book.store = store;
         if changed {
             self.publish_book(ctl);
         } else {
@@ -621,9 +624,9 @@ impl Env {
     pub(crate) fn book_tick(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
         let pki = self.pki.clone();
         let pool = pki.state.ca_pool();
-        if !ctl.book_sync.all_synced(pool) && now.mono >= ctl.book_sync.deadline() {
+        if !ctl.book.gate.all_synced(pool) && now.mono >= ctl.book.gate.deadline() {
             tracing::debug!("book sync grace period over: every trusted CA counts as synced");
-            ctl.book_sync.synced.extend(ca_ids(pool));
+            ctl.book.gate.synced.extend(ca_ids(pool));
             self.refresh_synced_flag(ctl);
             self.release_held(ctl, now, out);
         }
@@ -633,8 +636,8 @@ impl Env {
     pub(crate) fn book_deadline(&self, ctl: &Control) -> Option<Instant> {
         // The precomputed ids: hashing every CA certificate here would cost
         // a SHA-256 per CA on every `poll_timeout`.
-        let synced = self.ca_ids.iter().all(|id| ctl.book_sync.is_synced(*id));
-        (!synced).then(|| ctl.book_sync.deadline())
+        let synced = self.ca_ids.iter().all(|id| ctl.book.gate.is_synced(*id));
+        (!synced).then(|| ctl.book.gate.deadline())
     }
 
     /// [`Node::mark_ca_synced`].
@@ -646,12 +649,12 @@ impl Env {
         out: &mut dyn Transmit,
     ) {
         let pki = self.pki.clone();
-        if !ca_ids(pki.state.ca_pool()).any(|id| id == ca) || !ctl.book_sync.synced.insert(ca) {
+        if !ca_ids(pki.state.ca_pool()).any(|id| id == ca) || !ctl.book.gate.synced.insert(ca) {
             return;
         }
         tracing::debug!(ca_id = %hex::encode(ca), "the address book is synced for a CA");
         self.refresh_synced_flag(ctl);
-        if ctl.book_sync.all_synced(pki.state.ca_pool()) {
+        if ctl.book.gate.all_synced(pki.state.ca_pool()) {
             self.release_held(ctl, now, out);
         }
     }
@@ -659,7 +662,7 @@ impl Env {
     /// Restarts every running attempt once the book is synced, so attempts
     /// held by `book.require_sync` send at once.
     fn release_held(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        if !ctl.book_sync.require {
+        if !ctl.book.gate.require {
             return;
         }
         let keys: Vec<IpAddr> = ctl.tunnels.map.keys().copied().collect();
@@ -675,14 +678,14 @@ impl Env {
     /// configured lighthouses.
     /// A lighthouse's derived IPv6 alias counts as the lighthouse.
     pub(crate) fn sync_holds(&self, ctl: &Control, vpn: IpAddr) -> bool {
-        if !ctl.book_sync.require {
+        if !ctl.book.gate.require {
             return false;
         }
         let pki = &self.pki;
         let pool = pki.state.ca_pool();
         !ctl.lighthouse
             .is_lighthouse_addr(pool.aliases().canonical(vpn))
-            && !ctl.book_sync.all_synced(pool)
+            && !ctl.book.gate.all_synced(pool)
     }
 
     /// Writes the book if a write is due at `now` (or, with `force`, if any
@@ -698,15 +701,15 @@ impl Env {
         if ctl.retired && !force {
             return None;
         }
-        let store = &mut ctl.book_store;
+        let store = &mut ctl.book.store;
         let path = store.path.clone()?;
         let due = store.throttle.due(now) || (force && store.throttle.is_dirty());
         if !due {
             return None;
         }
         let token = store.throttle.begin();
-        let r = store::save(&path, &ctl.book_snap);
-        let store = &mut ctl.book_store;
+        let r = store::save(&path, &ctl.book.snap);
+        let store = &mut ctl.book.store;
         match &r {
             Ok(()) => store.throttle.wrote(token, now),
             Err(e) => {
@@ -732,7 +735,7 @@ impl Env {
     ) -> Option<&'static str> {
         let pki = &self.pki;
         let peer = &hi.cs.peer_cert;
-        let book = &ctl.book_snap;
+        let book = &ctl.book.snap;
         if let Some(why) = superseded(book.resolve(pki.state.ca_pool(), hi.vpn_addrs[0]), hi) {
             tracing::debug!(peer = %hi.peer(), fingerprint = %peer.fingerprint, reason = why, "the address book displaced the peer certificate");
             return Some(why);

@@ -927,7 +927,7 @@ fn raced_copies_never_keep_the_lighthouse() {
         let before = limited(t);
         t.sim.with_node(lhn, |n, now, out| {
             let hi = n.hostmap().by_vpn_addr(ip(A)).unwrap();
-            let ca_id = n.ctl.advert.cas[0].id;
+            let ca_id = n.ctl.book.advert.cas[0].id;
             let mut body = Vec::new();
             crate::codec::book::BookList {
                 req_id: 1,

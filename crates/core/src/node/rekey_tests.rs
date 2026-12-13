@@ -979,7 +979,7 @@ fn backward_clock_jump_recovers_without_wedging_hs_time() {
     // stepping past MAX_CLOCK_SKEW resets to `now`.
     let t1 = {
         let now = sim.now;
-        super::handshake_mgr::next_handshake_time(&mut sim.node_mut(a).ctl.hs_time, now)
+        super::handshake_mgr::next_handshake_time(&mut sim.node_mut(a).ctl.hs.time, now)
     };
     let skew_ns = MAX_CLOCK_SKEW.as_nanos() as u64;
     let at_skew = crate::time::Now {
@@ -988,7 +988,7 @@ fn backward_clock_jump_recovers_without_wedging_hs_time() {
     };
     let t2 = {
         let now = at_skew;
-        super::handshake_mgr::next_handshake_time(&mut sim.node_mut(a).ctl.hs_time, now)
+        super::handshake_mgr::next_handshake_time(&mut sim.node_mut(a).ctl.hs.time, now)
     };
     assert_eq!(t2, t1 + 1, "jump equal to MAX_CLOCK_SKEW stays monotonic");
     let past_skew = crate::time::Now {
@@ -997,7 +997,7 @@ fn backward_clock_jump_recovers_without_wedging_hs_time() {
     };
     let t3 = {
         let now = past_skew;
-        super::handshake_mgr::next_handshake_time(&mut sim.node_mut(a).ctl.hs_time, now)
+        super::handshake_mgr::next_handshake_time(&mut sim.node_mut(a).ctl.hs.time, now)
     };
     assert_eq!(t3, past_skew.unix_nanos, "jump past MAX_CLOCK_SKEW resets");
 
@@ -1552,6 +1552,7 @@ fn hold_orphan(sim: &mut Sim, i: usize, bytes: &[u8], via: super::halves::Orphan
     let now = sim.now.mono;
     sim.node_mut(i)
         .ctl
+        .hs
         .orphan_tails
         .hold(bytes, via, now)
         .unwrap();

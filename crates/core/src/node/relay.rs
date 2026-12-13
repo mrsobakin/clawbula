@@ -443,18 +443,13 @@ impl Env {
     /// Queues a rate-limited handshake to our relay `host` for the next
     /// timeout (a relay path without a hop).
     pub(crate) fn queue_relay_connect(&self, ctl: &mut Control, now: Now, host: IpAddr) {
-        let q = &mut ctl.relay_connect_queue;
-        if q.len() >= MAX_CONNECT_QUEUE || q.contains(&host) {
-            return;
-        }
-        q.push(host);
-        ctl.deadline_moved();
         let _ = now;
+        ctl.queue_relay_connect(host, MAX_CONNECT_QUEUE);
     }
 
     /// Starts queued relay handshakes at up to [`CONNECTS_PER_SEC`] per second.
     pub(crate) fn relay_connect_tick(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        let queued = std::mem::take(&mut ctl.relay_connect_queue);
+        let queued = ctl.work.take_relay_connects();
         let mut later = Vec::new();
         for host in queued {
             ctl.relay_connects
@@ -478,12 +473,7 @@ impl Env {
             self.start_handshake(ctl, now, host, out, |_, _| {});
         }
         if !later.is_empty() {
-            let q = &mut ctl.relay_connect_queue;
-            for h in later {
-                if !q.contains(&h) {
-                    q.push(h);
-                }
-            }
+            ctl.requeue_relay_connects(later);
         }
     }
 

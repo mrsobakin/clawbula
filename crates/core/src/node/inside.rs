@@ -4,7 +4,7 @@ use std::net::IpAddr;
 
 use clawbula_machines::node::App;
 
-use super::handshake_mgr::CachedPacket;
+use super::handshake::CachedPacket;
 use super::path::Snapshot;
 use super::routes::balance_packet;
 use super::send::Clear;

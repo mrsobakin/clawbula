@@ -1227,7 +1227,7 @@ fn a_superseded_lighthouse_cannot_mark_a_ca_synced() {
     let v = crate::book::verify_for_book(net.sim.node(a).pki.state.ca_pool(), newer).unwrap();
     net.sim.with_node(a, |n, _, _| {
         n.with_control(|e, ctl| {
-            assert!(ctl.book.merge(v).changed());
+            assert!(ctl.book.table.merge(v).changed());
             e.publish_book(ctl);
         })
     });
@@ -1238,7 +1238,7 @@ fn a_superseded_lighthouse_cannot_mark_a_ca_synced() {
             let hl = n.hostmap().by_vpn_addr(lh).expect("session");
             n.on_book_block(now, hl, &[(id, d)], out);
         });
-        net.sim.node(i).read(|ctl| ctl.book_sync.is_synced(id))
+        net.sim.node(i).read(|ctl| ctl.book.gate.is_synced(id))
     };
     assert!(!confirm(&mut net, a), "superseded: not its word");
     assert!(!net.sim.node(a).book_synced());

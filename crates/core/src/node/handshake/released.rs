@@ -4,7 +4,7 @@
 //! public-key work (building message 1, reading a head or a tail,
 //! building message 2, reading message 2, verifying a certificate), the
 //! step plans it as a [`Job`] holding everything the work reads, queues it
-//! on [`Control::released`](super::Control), and goes on. The driver takes
+//! on [`Control::released`](crate::node::Control), and goes on. The driver takes
 //! the queue at the end of its control hold, runs the jobs with no lock
 //! held ([`Job::run`]), and takes the control lock again to commit each
 //! result ([`Env::commit`]), which re-checks everything the work read that
@@ -22,18 +22,16 @@ use std::sync::Arc;
 use crate::cert::CertError;
 use crate::crypto::Psk;
 use crate::crypto::dh::PublicKey;
-use crate::handshake::{
-    HandshakeError, Head, Initiator, Msg1, Pad, Pad2, Part, cert_request, head_mac,
-};
+use crate::handshake::{HandshakeError, Head, Initiator, Pad, Pad2, Part, cert_request, head_mac};
 use crate::time::Now;
 
-use super::book_io::{PeerCert, verify_peer_cert};
-use super::halves::{Fingerprint, HeadCrypto};
-use super::handshake_mgr::{Hello, PreparedSession};
-use super::relay::OwnedVia;
+use crate::node::book_io::{PeerCert, verify_peer_cert};
+use crate::node::halves::{Fingerprint, HeadCrypto};
+use crate::node::handshake::{Hello, PreparedSession};
+use crate::node::relay::OwnedVia;
 
-use super::tunnel::{Built, Event, Order};
-use super::{Control, Env, PkiSnapshot, Transmit};
+use crate::node::tunnel::{Built, Event, Order};
+use crate::node::{Control, Env, PkiSnapshot, Transmit};
 
 /// Public-key work planned under the control lock, to run released.
 pub(crate) enum Job {
@@ -45,16 +43,23 @@ pub(crate) enum Job {
     Cert(Box<CertJob>),
     /// A head of message 1 (responder).
     Head(Box<HeadJob>),
-    /// The tail of message 1 for a waiting head (responder).
+    /// The tail of message 1 for a waiting head, opened and answered (responder).
     Tail(Box<TailJob>),
-    /// Message 2 answering a message 1 (responder).
-    Respond(Box<RespondJob>),
 }
 
 /// Message 1 built: the initiator, its head and its tail.
 type Built1 = (Initiator, Vec<u8>, Vec<u8>);
 /// Message 2 built: its two parts and the session read from message 1.
 pub(crate) type Answer = (Vec<u8>, Vec<u8>, PreparedSession);
+
+/// Outcome of opening a waiting head's tail and building message 2 for it.
+pub(crate) enum TailOutcome {
+    Answered(Box<Answer>),
+    /// The tail did not open (forged, wrong length, or invalid ML-KEM key).
+    ReadFailed(HandshakeError),
+    /// The tail opened, but building message 2 failed.
+    RespondFailed(HandshakeError),
+}
 
 /// Only a verified certificate can produce a session. Keep the raw
 /// certificate for logging on rejection, and no payload on success.
@@ -71,8 +76,7 @@ pub(crate) enum Done {
     Msg2(Box<Msg2Job>, Box<Msg2Result>),
     Cert(Box<CertJob>, Checked),
     Head(Box<HeadJob>, Box<Result<(Head, Checked), HandshakeError>>),
-    Tail(Box<TailJob>, Box<Result<Msg1, HandshakeError>>),
-    Respond(Box<RespondJob>, Box<Result<Answer, HandshakeError>>),
+    Tail(Box<TailJob>, TailOutcome),
 }
 
 /// A certificate verified ([`verify_peer_cert`]).
@@ -116,24 +120,25 @@ impl Job {
                 Done::Head(j, Box::new(read))
             }
             Job::Tail(j) => {
-                let r = j.crypto.head.read_tail(&j.buf);
-                Done::Tail(j, Box::new(r))
-            }
-            Job::Respond(mut j) => {
-                let msg1 = j.msg1.take().expect("a message 1 to answer");
-                let r = msg1
-                    .respond(&j.pki.credential, j.hello, &j.cands, Pad2::Random)
-                    .map(|(p1, p2, c)| {
-                        let session = PreparedSession::new(
-                            &j.pki,
-                            j.now_mono,
-                            c,
-                            j.crypto.peer.clone(),
-                            j.pki.cert.clone(),
-                        );
-                        (p1, p2, session)
-                    });
-                Done::Respond(j, Box::new(r))
+                let outcome = match j.crypto.head.read_tail(&j.buf) {
+                    Err(e) => TailOutcome::ReadFailed(e),
+                    Ok(msg1) => {
+                        match msg1.respond(&j.pki.credential, j.hello, &j.cands, Pad2::Random) {
+                            Ok((p1, p2, c)) => {
+                                let session = PreparedSession::new(
+                                    &j.pki,
+                                    j.now_mono,
+                                    c,
+                                    j.crypto.peer.clone(),
+                                    j.pki.cert.clone(),
+                                );
+                                TailOutcome::Answered(Box::new((p1, p2, session)))
+                            }
+                            Err(e) => TailOutcome::RespondFailed(e),
+                        }
+                    }
+                };
+                Done::Tail(j, outcome)
             }
         }
     }
@@ -186,36 +191,20 @@ pub(crate) struct HeadJob {
     pub now_secs: u64,
 }
 
-/// A tail for the head `crypto` waiting under tail id `id`, to open, as
-/// received along `via`.
+/// A tail for the head `crypto` waiting under tail id `id`, to open and
+/// answer with message 2 in one released step (`Env::answered` commits it).
 pub(crate) struct TailJob {
     pub id: u32,
     pub crypto: Arc<HeadCrypto>,
+    pub pki: Arc<PkiSnapshot>,
+    /// Our session's index (reserved until the commit), role and epoch.
+    pub hello: (u32, crate::node::path::RolePreference, u16),
+    pub cands: Vec<SocketAddr>,
     pub via: OwnedVia,
     pub buf: Vec<u8>,
     /// Tried as a head if it does not open: a datagram's (its message 1
     /// rate limit spent if so), not an orphan's.
     pub or_head: Option<bool>,
-}
-
-/// Message 2 to build for a message 1 whose head `crypto` waited under
-/// tail id `id`, with the values its commit ([`Env::answered`]) installs.
-pub(crate) struct RespondJob {
-    /// Taken when it runs.
-    pub msg1: Option<Msg1>,
-    pub pki: Arc<PkiSnapshot>,
-    /// Our session's index (reserved until the commit), role and epoch.
-    pub hello: (u32, super::path::RolePreference, u16),
-    pub cands: Vec<SocketAddr>,
-    pub id: u32,
-    pub crypto: Arc<HeadCrypto>,
-    /// The paths the head came by.
-    pub vias: Vec<OwnedVia>,
-    /// The tail's.
-    pub from: OwnedVia,
-    pub tail_fp: Fingerprint,
-    /// The initiator's handshake order (crossing re-checked by it).
-    pub order: Order,
     pub now_mono: crate::time::Instant,
 }
 
@@ -233,7 +222,7 @@ pub(crate) struct CertJob {
 pub(crate) struct Msg1Job {
     pub vpn: IpAddr,
     pub tries: u8,
-    /// The attempt's build number ([`super::handshake_mgr::Pending::build`]):
+    /// The attempt's build number ([`crate::node::handshake::Pending::build`]):
     /// its identity.
     pub build: u64,
     pub pki: Arc<PkiSnapshot>,
@@ -241,7 +230,7 @@ pub(crate) struct Msg1Job {
     pub rs: PublicKey,
     /// Reserved in the pending indexes until the commit.
     pub index: u32,
-    pub hello: (u64, super::path::RolePreference, u16),
+    pub hello: (u64, crate::node::path::RolePreference, u16),
     pub cands: Vec<SocketAddr>,
     pub ask: Option<(Box<cert_request::Pending>, Vec<u8>)>,
 }
@@ -258,8 +247,7 @@ impl Env {
             // `accept_head` checks it all under the lock: a copy of the head
             // committed meanwhile, the replay table, the book, the path.
             Done::Head(j, read) => self.read_head(ctl, now, j.via.as_via(), j.fp, *read, out),
-            Done::Tail(j, r) => self.read_tail(ctl, now, *j, *r, out),
-            Done::Respond(j, r) => self.answered(ctl, now, *j, *r, out),
+            Done::Tail(j, outcome) => self.answered(ctl, now, *j, outcome, out),
         }
     }
 
@@ -307,7 +295,7 @@ impl Env {
             index: j.index,
             order: Some(order),
         };
-        let round = super::handshake_mgr::Round {
+        let round = crate::node::handshake::Round {
             hello: Hello::Msg1 {
                 init: Arc::new(init),
                 my_cert: j.pki.cert.clone(),
@@ -320,7 +308,7 @@ impl Env {
         if let Some(p) = ctl.tunnels.pending(j.vpn) {
             p.msg1_rounds = p.msg1_rounds.saturating_add(1);
         }
-        let brought = super::peer_io::Brought {
+        let brought = crate::node::peer::io::Brought {
             session: None,
             round: Some(round),
         };
@@ -334,7 +322,7 @@ impl Env {
 
 /// Test witness that no handshake public-key work runs while the thread
 /// holds the control lock: every control hold counts itself in and out
-/// ([`super::cells::ControlGuard`], the simulator's), and each piece of
+/// ([`crate::node::cells::ControlGuard`], the simulator's), and each piece of
 /// such work asserts the count is zero and tallies itself.
 #[cfg(test)]
 pub(crate) mod witness {

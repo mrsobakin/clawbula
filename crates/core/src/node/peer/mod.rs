@@ -1,12 +1,17 @@
 //! Control owns one machine per primary VPN address. A dial to an alias
 //! has its own attempt until the certificate identifies the primary.
 
+pub(crate) mod io;
+pub mod path;
+pub(crate) mod path_io;
+pub(crate) mod tunnel_io;
+
 pub use clawbula_machines::peer::*;
 
 use super::cells::PeerData;
-use super::handshake_mgr::{Pending, Round};
-use super::path::{Gates, Primary, Remote, Snapshot};
+use super::handshake::{Pending, Round};
 use super::tunnel::{self, Timing};
+use path::{Gates, Primary, Remote, Snapshot};
 
 /// Control owns the machines and the payload of each handshake.
 /// The tunnel's slots are the sole list of session IDs for this peer.

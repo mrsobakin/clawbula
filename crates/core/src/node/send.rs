@@ -4,7 +4,7 @@ use super::inside::Payload;
 use clawbula_machines::node::{self, Dest};
 use std::net::{IpAddr, SocketAddr};
 
-use super::handshake_mgr::CachedPacket;
+use super::handshake::CachedPacket;
 use super::path::{Remote, Snapshot};
 use super::punch::IDLE_PUNCH_AFTER;
 use super::relay::RELAY_HEAD;
@@ -544,15 +544,11 @@ impl Env {
 
     /// Queues a rekey of `hid` for the next timeout (once).
     pub(crate) fn push_rekey(&self, ctl: &mut Control, hid: u32, why: super::tunnel::Why) {
-        if !ctl.rekeys.iter().any(|r| r.0 == hid) {
-            ctl.rekeys.push((hid, why));
-            ctl.deadline_moved();
-        }
+        ctl.queue_rekey(hid, why);
     }
 
     pub(crate) fn run_rekey_requests(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        let requests = std::mem::take(&mut ctl.rekeys);
-        for (idx, why) in requests {
+        for (idx, why) in ctl.work.take_rekeys() {
             if ctl.hostmap.by_index(idx).is_none() {
                 continue;
             }

@@ -10,13 +10,13 @@
 
 use std::net::IpAddr;
 
-use super::handshake_mgr::{Pending, Round};
-use super::path::Snapshot;
-use super::path_io::{NodeRandom, PathInputs};
-use super::peer::{Action, Event};
-use super::session::Session;
-use super::tunnel;
-use super::{Control, Env, Transmit};
+use crate::node::handshake::{Pending, Round};
+use crate::node::path::Snapshot;
+use crate::node::path_io::{NodeRandom, PathInputs};
+use crate::node::peer::{Action, Event};
+use crate::node::session::Session;
+use crate::node::tunnel;
+use crate::node::{Control, Env, Transmit};
 use crate::time::{Instant, Now};
 use clawbula_machines::peer::Snapshot as PeerFacts;
 

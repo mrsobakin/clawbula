@@ -561,17 +561,13 @@ impl Env {
             && (wire::HS_FLOOR..=wire::HS_MAX).contains(&buf.len())
             && let Some(id) = wire::index(buf)
         {
-            // A copy of a tail whose message 2 is being built.
-            if ctl.hs.hold_copy(id, via, buf) {
-                return;
-            }
-            ctl.orphan_tails.hold(buf, OrphanVia::of(via), now.mono);
+            ctl.hs.orphan_tails.hold(buf, OrphanVia::of(via), now.mono);
             ctl.deadline_moved();
             // A head for `id` stored since this datagram was classified takes
             // the orphans here.
             let stored = matches!(ctl.hs.by_index.kind(id), Some(PendingKind::Tail));
             if stored {
-                let orphans = ctl.orphan_tails.take(id, now.mono);
+                let orphans = ctl.hs.orphan_tails.take(id, now.mono);
                 self.feed_orphans(ctl, now, id, orphans, out);
                 return;
             }

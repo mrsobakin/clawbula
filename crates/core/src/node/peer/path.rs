@@ -71,7 +71,7 @@ impl Snapshot {
 
     /// Retarget generation of this snapshot ([`Gates::moves`]): every send
     /// routed by it allocates its counter under this generation
-    /// ([`Session::next_counter`](super::session::Session::next_counter)).
+    /// ([`Session::next_counter`](crate::node::session::Session::next_counter)).
     #[inline]
     pub fn generation(&self) -> u32 {
         self.gates.moves

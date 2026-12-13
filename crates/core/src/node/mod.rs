@@ -59,27 +59,22 @@
 //! fails its index's checks falls through to the head check. Everything else
 //! is silently dropped.
 
-mod book_io;
+mod book;
 pub(crate) mod cells;
 pub(crate) mod conn_state;
 mod datapath;
 mod events;
-mod halves;
-mod handshake_mgr;
+mod handshake;
 pub(crate) mod hostmap;
 mod inside;
 pub(crate) mod isolation;
 pub(crate) mod keys;
 mod lh_io;
 mod outside;
-pub mod path;
-mod path_io;
 pub(crate) mod peer;
-mod peer_io;
 pub mod punch;
 mod ratelimit;
 pub mod relay;
-pub(crate) mod released;
 pub(crate) mod replay;
 pub(crate) mod routes;
 mod send;
@@ -89,12 +84,18 @@ pub(crate) mod shards;
 #[cfg(test)]
 mod shards_tests;
 mod status;
-pub(crate) mod sync;
 pub(crate) mod timer_wheel;
 pub mod timers;
 pub use clawbula_machines::tunnel;
-mod tunnel_io;
 pub(crate) mod window;
+
+pub(crate) use book::io as book_io;
+pub(crate) use book::sync;
+pub(crate) use handshake::{halves, released};
+#[cfg(test)]
+use handshake as handshake_mgr;
+pub use peer::path;
+use peer::{io as peer_io, path_io, tunnel_io};
 
 #[cfg(test)]
 mod book_tests;
@@ -140,7 +141,6 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use ipnet::{IpNet, Ipv6Net};
 
-use crate::book::{Book, BookSnapshot};
 use crate::cert::Certificate;
 use crate::config::Config;
 #[cfg(test)]
@@ -158,7 +158,7 @@ pub(crate) use conn_state::MAX_CLOCK_SKEW;
 pub use conn_state::{OpenedHeader, SessionKeys};
 pub(crate) use datapath::Hint;
 pub use datapath::{Lane, Timer, TunIn};
-pub(crate) use handshake_mgr::Handshakes;
+pub(crate) use handshake::Handshakes;
 pub(crate) use hostmap::HostMap;
 pub(crate) use keys::KeyTable;
 pub(crate) use keys::{Opened, Raw};
@@ -167,7 +167,7 @@ pub use routes::{Gateway, Route, RouteError};
 pub(crate) use settings::{HandshakeConfig, RuntimeSettings};
 pub use settings::{ListenSettings, TunSettings};
 pub use status::{HandshakeStatus, NodeStatus, PeerStatus};
-pub use sync::{
+pub use book::{
     BookCaStatus, BookEntryStatus, BookStatus, BookWalkStatus, ImportReport, ImportedEntry,
 };
 #[cfg(test)]
@@ -175,7 +175,7 @@ pub(crate) use {
     conn_state::{
         ConnectionState, REJECT_AFTER, REJECT_AFTER_TIME, REKEY_AFTER_TIME, RX_REKEY_AFTER_TIME,
     },
-    handshake_mgr::CachedPacket,
+    handshake::CachedPacket,
     session::Session,
     settings::{HANDSHAKE_RETRIES, HANDSHAKE_TRY_INTERVAL},
     tunnel::{CHECK_INTERVAL, UNCONFIRMED_TIMEOUT},
@@ -445,36 +445,14 @@ pub(crate) struct Control {
     pub tunnels: tunnel_io::Tunnels,
     /// Peer VPN addresses with pending path-machine timers.
     pub probe_timer: timer_wheel::TimerWheel<IpAddr>,
-    /// The address book; published to `book_snap` after every change
-    /// ([`Env::publish_book`]).
-    pub book: Book,
-    /// The latest published `book` snapshot (what the persistence writer
-    /// and the key table carry).
-    pub book_snap: Arc<BookSnapshot>,
-    /// The trusted CAs and our digests of them, refreshed with every
-    /// publish of `book` ([`sync::Advert`]).
-    pub advert: Arc<sync::Advert>,
-    /// Every trusted CA counts as synced (mirrors `book_sync`).
-    pub synced_all: bool,
-    /// Where and when the book is written; handed to the node that
-    /// replaces this one on reload.
-    pub book_store: book_io::BookStore,
-    pub book_sync: book_io::BookSync,
-    /// The book sync requester ([`sync`]).
-    pub sync: sync::SyncState,
+    /// Address book, published snapshot, persistence, initial-sync gate, and sync requester.
+    pub book: book::BookState,
     /// Local interface subnets for on-link LAN path classification.
     pub local_nets: Vec<IpNet>,
     /// Peer cells and their data-path indexes.
     pub hostmap: HostMap,
-    /// Message 1 rate limiter.
-    /// Tails that overtook their head ([`halves::OrphanTails`]).
-    pub orphan_tails: halves::OrphanTails,
-    pub punch_queue: Vec<(IpAddr, PunchReason)>,
-    pub rekeys: Vec<(u32, tunnel::Why)>,
-    pub promotes: Vec<IpAddr>,
-    pub relay_connect_queue: Vec<IpAddr>,
-    /// The last message 1 timestamp we sent (Unix nanoseconds, monotonic).
-    pub hs_time: u64,
+    /// Deferred control work drained by [`Env::timeout`].
+    pub work: PendingWork,
     /// Latest `now.mono` observed, used by `poll_timeout` to signal immediate work.
     pub last_now: Option<Instant>,
     /// Set by [`Node::shutdown`]; once true, the node drops all packets and timers.
@@ -491,8 +469,6 @@ pub(crate) struct Control {
     excluded_ifs: Vec<String>,
     /// Timestamps of relay handshakes started in the last second (rate limit).
     pub relay_connects: Vec<Instant>,
-    /// Peers inherited from a previous node on reload, reconnected on the next timeout.
-    reconnect: Vec<(Vec<IpAddr>, Option<SocketAddr>)>,
     /// Creation sequence numbers of sessions.
     pub next_seq: u64,
     /// The published key table, once a driver asked for one.
@@ -503,8 +479,63 @@ pub(crate) struct Control {
     /// Public-key work planned by control steps, to run with the control
     /// lock released ([`released`]).
     pub released: Vec<released::Job>,
-    /// The last round build's number ([`handshake_mgr::Pending::build`]).
-    pub next_build: u64,
+}
+
+/// Deferred control work drained by [`Env::timeout`].
+/// Every enqueue goes through [`Control`] so `deadline_moved()` is never missed.
+#[derive(Default)]
+pub(crate) struct PendingWork {
+    punches: Vec<(IpAddr, PunchReason)>,
+    rekeys: Vec<(u32, tunnel::Why)>,
+    promotes: Vec<IpAddr>,
+    relay_connects: Vec<IpAddr>,
+    /// Peers inherited from a previous node on reload, reconnected on the next timeout.
+    reconnect: Vec<(Vec<IpAddr>, Option<SocketAddr>)>,
+}
+
+impl PendingWork {
+    pub(crate) fn any(&self) -> bool {
+        !self.reconnect.is_empty()
+            || !self.punches.is_empty()
+            || !self.rekeys.is_empty()
+            || !self.promotes.is_empty()
+            || !self.relay_connects.is_empty()
+    }
+
+    pub(crate) fn has_promotes(&self) -> bool {
+        !self.promotes.is_empty()
+    }
+
+    pub(crate) fn take_punches(&mut self) -> Vec<(IpAddr, PunchReason)> {
+        std::mem::take(&mut self.punches)
+    }
+
+    pub(crate) fn take_rekeys(&mut self) -> Vec<(u32, tunnel::Why)> {
+        std::mem::take(&mut self.rekeys)
+    }
+
+    pub(crate) fn drain_promotes(&mut self, max: usize) -> Vec<IpAddr> {
+        let n = self.promotes.len().min(max);
+        self.promotes.drain(..n).collect()
+    }
+
+    pub(crate) fn take_relay_connects(&mut self) -> Vec<IpAddr> {
+        std::mem::take(&mut self.relay_connects)
+    }
+
+    pub(crate) fn take_reconnect(&mut self) -> Vec<(Vec<IpAddr>, Option<SocketAddr>)> {
+        std::mem::take(&mut self.reconnect)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn promotes(&self) -> &[IpAddr] {
+        &self.promotes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rekeys(&self) -> &[(u32, tunnel::Why)] {
+        &self.rekeys
+    }
 }
 
 /// What a driver's timer was last armed at ([`Node::arm_timeout`]), and
@@ -544,6 +575,61 @@ impl Control {
     #[inline]
     pub(crate) fn deadline_moved(&mut self) {
         self.timer.moved = true;
+    }
+
+    /// Queues a punch request to `vpn` (deduplicated) and marks the deadline moved.
+    pub(crate) fn queue_punch(&mut self, vpn: IpAddr, reason: PunchReason) {
+        if !self.work.punches.iter().any(|(v, _)| *v == vpn) {
+            self.work.punches.push((vpn, reason));
+            self.deadline_moved();
+        }
+    }
+
+    /// Queues a rekey of `hid` (deduplicated) and marks the deadline moved.
+    pub(crate) fn queue_rekey(&mut self, hid: u32, why: tunnel::Why) {
+        if !self.work.rekeys.iter().any(|r| r.0 == hid) {
+            self.work.rekeys.push((hid, why));
+            self.deadline_moved();
+        }
+    }
+
+    /// Queues a path tick/promotion check for `vpn` (deduplicated) and marks the deadline moved.
+    pub(crate) fn queue_promote(&mut self, vpn: IpAddr) {
+        if !self.work.promotes.contains(&vpn) {
+            self.work.promotes.push(vpn);
+            self.deadline_moved();
+        }
+    }
+
+    /// Queues a rate-limited handshake to relay `host` (capped, deduplicated)
+    /// and marks the deadline moved.
+    pub(crate) fn queue_relay_connect(&mut self, host: IpAddr, max: usize) {
+        if self.work.relay_connects.len() < max && !self.work.relay_connects.contains(&host) {
+            self.work.relay_connects.push(host);
+            self.deadline_moved();
+        }
+    }
+
+    /// Re-queues relay connects deferred by the per-second rate limit.
+    pub(crate) fn requeue_relay_connects(&mut self, hosts: Vec<IpAddr>) {
+        let mut added = false;
+        for h in hosts {
+            if !self.work.relay_connects.contains(&h) {
+                self.work.relay_connects.push(h);
+                added = true;
+            }
+        }
+        if added {
+            self.deadline_moved();
+        }
+    }
+
+    /// Schedules inherited peers to reconnect on the next timeout.
+    pub(crate) fn set_reconnect(&mut self, peers: Vec<(Vec<IpAddr>, Option<SocketAddr>)>) {
+        if !peers.is_empty() {
+            self.work.reconnect = peers;
+            self.deadline_moved();
+        }
     }
 }
 
@@ -672,7 +758,7 @@ impl Node {
         let tunnels = tunnel_io::Tunnels::new(hs_cfg);
         let probe_timer = path_io::probe_timer();
         let routines = tun.routines;
-        let book_sync = book_io::BookSync::new(
+        let book = book::BookState::new(
             &cfg.book,
             pki.state.ca_pool(),
             !settings.relays.is_empty(),
@@ -716,21 +802,10 @@ impl Node {
             hs,
             tunnels,
             probe_timer,
-            book: Book::new(),
-            book_snap: Arc::new(BookSnapshot::default()),
-            advert: Arc::new(sync::Advert::default()),
-            synced_all: false,
-            book_store: book_io::BookStore::default(),
-            book_sync,
-            sync: sync::SyncState::default(),
+            book,
             local_nets: Vec::new(),
             hostmap: HostMap::new(),
-            orphan_tails: Default::default(),
-            punch_queue: Vec::new(),
-            rekeys: Vec::new(),
-            promotes: Vec::new(),
-            relay_connect_queue: Vec::new(),
-            hs_time: 0,
+            work: PendingWork::default(),
             last_now: Some(now.mono),
             retired: false,
             deaf: false,
@@ -740,13 +815,11 @@ impl Node {
             unreachable: Default::default(),
             excluded_ifs: Vec::new(),
             relay_connects: Vec::new(),
-            reconnect: Vec::new(),
             next_seq: 0,
             keys: None,
             timer: TimerArm::default(),
             stats: Stats::default(),
             released: Vec::new(),
-            next_build: 0,
         };
         let ws = WorkerState::new(conntrack_cache_timeout);
         let mut node = Node {
@@ -886,7 +959,7 @@ impl Node {
     /// holding the node may finish them at the end of its steps instead of
     /// waking its timer. Drops a pending timer wake that nothing else needs.
     pub fn handle_queued(&mut self, now: Now, out: &mut impl Transmit) {
-        if self.ctl.retired || self.ctl.promotes.is_empty() {
+        if self.ctl.retired || !self.ctl.work.has_promotes() {
             return;
         }
         let Node { env, ctl, .. } = self;
@@ -1159,25 +1232,20 @@ impl Node {
     fn deadlines(&self) -> [(&'static str, Option<Instant>); 10] {
         let (env, ctl) = (&self.env, &self.ctl);
         let asap = ctl.last_now;
-        let queued = !ctl.reconnect.is_empty()
-            || !ctl.punch_queue.is_empty()
-            || !ctl.rekeys.is_empty()
-            || !ctl.promotes.is_empty()
-            || !ctl.relay_connect_queue.is_empty();
         [
             ("tunnels", ctl.tunnels.timer.next_tick()),
             ("probes", ctl.probe_timer.next_tick()),
             ("lighthouse", ctl.lighthouse.poll_timeout()),
             ("fw_purge", ctl.next_fw_purge),
             ("pending", ctl.hs.by_index.next_expiry()),
-            ("orphans", ctl.orphan_tails.next_expiry()),
+            ("orphans", ctl.hs.orphan_tails.next_expiry()),
             ("book", env.book_deadline(ctl)),
             ("sync", env.sync_deadline(ctl)),
             (
                 "book_write",
-                asap.and_then(|now| ctl.book_store.next_write(now)),
+                asap.and_then(|now| ctl.book.store.next_write(now)),
             ),
-            ("queued", asap.filter(|_| queued)),
+            ("queued", asap.filter(|_| ctl.work.any())),
         ]
     }
 
@@ -1302,10 +1370,10 @@ impl Node {
     /// timeout so tunnels migrate immediately; the rest are dropped with the
     /// old node (and its connection tracking). `old` gives up its book file.
     pub fn inherit(&mut self, old: &mut Node, now: Now) {
-        let old_time = old.ctl.hs_time;
+        let old_time = old.ctl.hs.time;
         let Node { env, ctl, .. } = self;
         if old_time.saturating_sub(now.unix_nanos) <= MAX_CLOCK_SKEW.as_nanos() as u64 {
-            ctl.hs_time = ctl.hs_time.max(old_time);
+            ctl.hs.time = ctl.hs.time.max(old_time);
         }
         let book = book_io::InheritedBook::of(old);
         env.inherit_book(ctl, book, now);
@@ -1319,7 +1387,7 @@ impl Node {
             .filter(|h| env.carries_over(ctl, &h.cs.peer_cert, now))
             .map(|h| (h.vpn_addrs.clone(), old.ctl.hostmap.remote_of(h).addr()))
             .collect();
-        ctl.reconnect = reconnect;
+        ctl.set_reconnect(reconnect);
         if let Some(k) = old.ctl.keys.take() {
             ctl.keys = Some(k.handover(env, ctl));
         }
@@ -1364,13 +1432,13 @@ impl Env {
     fn timeout(&self, ctl: &mut Control, now: Now, out: &mut impl Transmit) {
         let mut out: &mut dyn Transmit = out;
         ctl.hs.by_index.expire(now.mono);
-        ctl.orphan_tails.purge(now.mono);
+        ctl.hs.orphan_tails.purge(now.mono);
 
         // The timer visits many peers: each peer's cell is released as soon
         // as its part is done (`release`; the borrow checker sees that
         // nothing it holds is still borrowed), so no data step on a peer
         // waits for the whole pass.
-        for (vpn_addrs, remote) in std::mem::take(&mut ctl.reconnect) {
+        for (vpn_addrs, remote) in ctl.work.take_reconnect() {
             let key = self.tunnel_key(ctl, vpn_addrs[0]);
             if let Some(r) = remote {
                 ctl.lighthouse.inherit_remote(&vpn_addrs, r);
@@ -1379,8 +1447,7 @@ impl Env {
             ctl.hostmap.release();
         }
 
-        let queued = std::mem::take(&mut ctl.punch_queue);
-        for (vpn, reason) in queued {
+        for (vpn, reason) in ctl.work.take_punches() {
             self.request_punch(ctl, now, vpn, reason, &mut out);
             ctl.hostmap.release();
         }
@@ -1496,7 +1563,7 @@ impl Node {
 
     /// Tails held in case their head comes next.
     pub(crate) fn orphan_tails(&self) -> &halves::OrphanTails {
-        &self.ctl.orphan_tails
+        &self.ctl.hs.orphan_tails
     }
 
     pub(crate) fn on_book_block(

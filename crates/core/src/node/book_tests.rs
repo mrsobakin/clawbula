@@ -326,7 +326,7 @@ fn a_reload_keeps_the_grace_period_without_a_new_ca() {
     let ya = node_cfg(&[lh], &[lh.0], "[book]\nsync_timeout = \"30s\"\n");
     let a = sim.add_node("a", &ya, ma.clone());
     let id = ca.ca.cert.ca_id();
-    let synced = |sim: &Sim| sim.node(a).read(|c| c.book_sync.is_synced(id));
+    let synced = |sim: &Sim| sim.node(a).read(|c| c.book.gate.is_synced(id));
     sim.advance(secs(20), secs(1));
     assert!(!synced(&sim));
     // A reload (`SIGHUP`) inside the grace period, with the same CAs.
@@ -379,7 +379,7 @@ fn a_tail_is_checked_against_the_book_under_control() {
     let newer = sign(&ca, "b", "10.0.0.2/24", cb.not_before() + 5, new_key());
     let pki = sim.node(a).pki.clone();
     let v = verify_for_book(pki.state.ca_pool(), newer).unwrap();
-    sim.node_mut(a).with_control(|_, c| c.book.merge(v));
+    sim.node_mut(a).with_control(|_, c| c.book.table.merge(v));
     let refused = stat(&sim, a, |s| &s.handshakes_superseded);
     release(&mut sim, &tails);
     assert!(sim.node(a).tunnel(vb).is_none());
@@ -407,7 +407,7 @@ fn message_2_is_checked_against_the_book_under_control() {
     );
     let pki = sim.node(a).pki.clone();
     let v = verify_for_book(pki.state.ca_pool(), rev).unwrap();
-    sim.node_mut(a).with_control(|_, c| c.book.merge(v));
+    sim.node_mut(a).with_control(|_, c| c.book.table.merge(v));
     let rejected = stat(&sim, a, |s| &s.handshakes_superseded);
     release(&mut sim, &answers);
     assert!(sim.node(a).tunnel(vb).is_none());
@@ -516,7 +516,7 @@ fn reload_marks_a_new_ca_unsynced() {
     let ya = node_cfg(&[lh], &[lh.0], "[book]\nsync_timeout = \"30s\"\n");
     let a = sim.add_node("a", &ya, ma.clone());
     let (id1, id2) = (ca1.ca.cert.ca_id(), ca2.ca.cert.ca_id());
-    let synced = |sim: &Sim, id| sim.node(a).read(|c| c.book_sync.is_synced(id));
+    let synced = |sim: &Sim, id| sim.node(a).read(|c| c.book.gate.is_synced(id));
     assert!(
         !synced(&sim, id1),
         "a node with lighthouses starts unsynced"
@@ -536,7 +536,7 @@ fn reload_marks_a_new_ca_unsynced() {
     // Without lighthouses, every CA is synced at once.
     let (mn, _) = ca1.host("n", &["10.0.0.9/24"], &[], &[]);
     let n = sim.add_node("n", &node_cfg(&[], &[], ""), mn);
-    assert!(sim.node(n).read(|c| c.book_sync.is_synced(id1)));
+    assert!(sim.node(n).read(|c| c.book.gate.is_synced(id1)));
 }
 
 /// No timer drops an expired CA's partition (the book is timeless); the
@@ -592,7 +592,7 @@ fn an_expiring_ca_keeps_its_partition_and_loses_its_sessions() {
     // The expired CA's partition stays (its revocations would still
     // shadow), and is still advertised.
     assert_eq!(sim.node(a).book_snapshot().ca_ids().count(), 2);
-    let block = sim.node(a).read(|c| c.advert.block());
+    let block = sim.node(a).read(|c| c.book.advert.block());
     assert_eq!(block[0], 2, "both CAs advertised");
     let id = ca.ca.cert.ca_id();
     assert!(
@@ -892,7 +892,7 @@ fn a_merge_wakes_the_timer_for_the_book_write() {
     assert_eq!(offer(&mut sim, a, &d), MergeOutcome::Added);
     let due = sim
         .node(a)
-        .read(|c| c.book_store.next_write(sim.now.mono))
+        .read(|c| c.book.store.next_write(sim.now.mono))
         .unwrap();
     assert!(due <= limit);
     assert_eq!(sim.node(a).poll_timeout(), Some(due));
@@ -928,14 +928,14 @@ fn an_unchanged_book_is_not_written_again() {
         sim.node_mut(a).attach_book(opened, now);
     }
     assert_eq!(
-        sim.node(a).read(|c| c.book_store.next_write(sim.now.mono)),
+        sim.node(a).read(|c| c.book.store.next_write(sim.now.mono)),
         None
     );
     // A reload with the same certificate and CAs changes nothing either.
     sim.rebuild(a, &ya, ma).unwrap();
     assert_eq!(sim.node(a).book_path().as_deref(), Some(path.as_path()));
     assert_eq!(
-        sim.node(a).read(|c| c.book_store.next_write(sim.now.mono)),
+        sim.node(a).read(|c| c.book.store.next_write(sim.now.mono)),
         None
     );
     assert!(sim.node_mut(a).flush_book().is_none());
@@ -1027,7 +1027,7 @@ fn a_node_without_a_book_file_never_writes() {
     sim.advance(secs(10), secs(1));
     assert!(
         sim.node(a)
-            .read(|c| c.book_store.next_write(sim.now.mono))
+            .read(|c| c.book.store.next_write(sim.now.mono))
             .is_none()
     );
 }

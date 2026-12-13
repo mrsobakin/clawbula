@@ -206,10 +206,9 @@ fn an_answer_for_a_certificate_outranked_meanwhile_is_dropped() {
     sim.with_node(a, |n, now, out| n.create_tunnel(now, vb, out));
     sim.run_stashed(a);
     let m1 = take_to(&mut sim, b);
-    for d in &m1 {
-        sim.receive(b, d.src, &mut d.data.clone());
-        sim.run_stashed(b);
-    }
+    sim.receive(b, m1[0].src, &mut m1[0].data.clone());
+    sim.run_stashed(b);
+    sim.receive(b, m1[1].src, &mut m1[1].data.clone());
     let respond = sim.take_stash(b);
     assert_eq!(respond.len(), 1, "message 2 to build");
     // A newer certificate for a's address, into b's book.
@@ -236,10 +235,9 @@ fn an_answer_crossed_by_our_own_round_meanwhile_is_dropped() {
     sim.with_node(a, |n, now, out| n.create_tunnel(now, vb, out));
     sim.run_stashed(a);
     let m1 = take_to(&mut sim, b);
-    for d in &m1 {
-        sim.receive(b, d.src, &mut d.data.clone());
-        sim.run_stashed(b);
-    }
+    sim.receive(b, m1[0].src, &mut m1[0].data.clone());
+    sim.run_stashed(b);
+    sim.receive(b, m1[1].src, &mut m1[1].data.clone());
     let respond = sim.take_stash(b);
     assert_eq!(respond.len(), 1, "message 2 to build");
     // b's own round toward a, later (a higher order: it wins).

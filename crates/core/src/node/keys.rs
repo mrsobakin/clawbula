@@ -126,8 +126,8 @@ impl KeyTable {
             primaries: ctl.hostmap.hosts.clone(),
             pending: ctl.hs.by_index.kinds.clone(),
             env: env.clone(),
-            book: ctl.book_snap.clone(),
-            synced: ctl.synced_all,
+            book: ctl.book.snap.clone(),
+            synced: ctl.book.synced_all,
             retired: ctl.retired,
         }
     }
@@ -137,8 +137,8 @@ impl KeyTable {
             && self.primaries.shares_root(&ctl.hostmap.hosts)
             && self.pending.shares_root(&ctl.hs.by_index.kinds)
             && Arc::ptr_eq(&self.env, env)
-            && Arc::ptr_eq(&self.book, &ctl.book_snap)
-            && self.synced == ctl.synced_all
+            && Arc::ptr_eq(&self.book, &ctl.book.snap)
+            && self.synced == ctl.book.synced_all
             && self.retired == ctl.retired
     }
 
@@ -315,8 +315,8 @@ pub(crate) fn differs_from_full(env: &Arc<Env>, ctl: &Control, table: &KeyTable)
         return Some("pending indexes".into());
     }
     (!Arc::ptr_eq(env, &table.env)
-        || !Arc::ptr_eq(&table.book, &ctl.book_snap)
-        || table.synced != ctl.synced_all
+        || !Arc::ptr_eq(&table.book, &ctl.book.snap)
+        || table.synced != ctl.book.synced_all
         || table.retired != ctl.retired)
         .then(|| "environment, book, sync or retirement".into())
 }

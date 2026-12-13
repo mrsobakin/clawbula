@@ -24,7 +24,8 @@ use crate::firewall::{ConntrackCache, DropReason};
 use crate::node::conn_state::OpenedHeader;
 use crate::node::path::{Remote, Snapshot, Token};
 use crate::node::relay::Via;
-use crate::node::session::{PeerShared, PeerTimers, RxMarks, Session};
+use crate::node::session::{PeerShared, RxMarks, Session};
+use crate::node::timers::Stamps;
 use crate::node::{Env, SortKey, Stats, Transmit};
 use crate::packet::ParsedPacket;
 use crate::time::Now;
@@ -63,7 +64,7 @@ pub(crate) struct Kept {
     pub plain: Range<usize>,
     /// The rules' run on copies of what they change.
     marks: RxMarks,
-    timers: PeerTimers,
+    stamps: Stamps,
 }
 
 /// What a plan asks of the node beyond its commit: everything a step on the
@@ -222,7 +223,7 @@ pub(crate) fn plan(
         snap,
         plain: plain.clone(),
         marks: hi.rx,
-        timers: sh.timers.clone(),
+        stamps: sh.timers.stamps(),
     };
     let mut body = plain.clone();
     // Relayed packets must come from a trusted relay naming this peer: one
@@ -275,7 +276,8 @@ pub(crate) fn plan(
     }
     let mut trial = Trial {
         marks: &mut kept.marks,
-        timers: &mut kept.timers,
+        stamps: &mut kept.stamps,
+        stamp: sh.timers.stamp(now.mono),
         hi,
         snap: &kept.snap,
         now,
@@ -349,7 +351,7 @@ fn commit(
         }
     }
     hi.rx = rx.marks;
-    sh.timers = rx.timers.clone();
+    sh.timers.set_stamps(rx.stamps);
     true
 }
 
@@ -412,7 +414,8 @@ pub(crate) fn deliver(
 /// plan's copies; the steps they ask for are recorded for the node.
 struct Trial<'a> {
     marks: &'a mut RxMarks,
-    timers: &'a mut PeerTimers,
+    stamps: &'a mut Stamps,
+    stamp: u64,
     hi: &'a Session,
     snap: &'a Snapshot,
     now: Now,
@@ -427,7 +430,7 @@ impl Receive for Trial<'_> {
     type Addr = Remote;
 
     fn peer_data(&mut self) {
-        self.timers.on_peer_data(self.now.mono);
+        self.stamps.peer_data(self.stamp);
     }
 
     fn roam_newest(&mut self) -> bool {
@@ -454,7 +457,7 @@ impl Receive for Trial<'_> {
     fn acked(&mut self, tag: RouteTag) -> bool {
         let ours = self.snap.tag().epoch;
         !crate::node::path::serial_gt(ours, tag.epoch)
-            && self.hi.acked(self.timers.armed_at(), self.ack)
+            && self.hi.acked(self.stamps.armed_at(), self.ack)
     }
 
     fn first_ack(&mut self) -> bool {
@@ -467,7 +470,7 @@ impl Receive for Trial<'_> {
 
     fn received(&mut self, data: bool, answer: bool) {
         self.marks.note_rx(self.now.mono);
-        self.timers.on_receive(self.now.mono, data, answer);
+        self.stamps.received(self.stamp, data, answer);
     }
 
     fn take_first_rx(&mut self) -> bool {

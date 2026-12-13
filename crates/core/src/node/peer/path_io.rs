@@ -1,19 +1,19 @@
-//! Node integration for the path state machine ([`super::path`]): feeds
+//! Node integration for the path state machine ([`crate::node::path`]): feeds
 //! events through peer steps, builds its snapshots, and executes actions.
 
 use std::net::IpAddr;
 use std::time::Duration;
 
-use super::path::{
+use crate::node::path::{
     Action, Addrs, Allow, Class, Event, Note, PeerPath, Random, Remote, Snapshot, Token, Why,
     class_of, epoch12, serial_gt,
 };
-use super::peer_io::{Brought, Decided};
-use super::send::Msg;
-use super::session::Session;
-use super::timer_wheel::TimerWheel;
-use super::tunnel::{CHECK_INTERVAL, DEAD_PEER_TIMEOUT};
-use super::{Control, Env, Transmit};
+use crate::node::peer::io::{Brought, Decided};
+use crate::node::send::Msg;
+use crate::node::session::Session;
+use crate::node::timer_wheel::TimerWheel;
+use crate::node::tunnel::{CHECK_INTERVAL, DEAD_PEER_TIMEOUT};
+use crate::node::{Control, Env, Transmit};
 use crate::logging::List;
 use crate::time::{Instant, Now};
 use crate::wire::{Inner, PROBE_TOKEN_LEN};
@@ -28,7 +28,7 @@ pub(crate) fn probe_timer() -> TimerWheel<IpAddr> {
     let max = CHECK_INTERVAL.mul_f64(1.2).max(DEAD_PEER_TIMEOUT) + Duration::from_secs(1);
     TimerWheel::new(
         PROBE_TICK,
-        max.max(super::path::QUIET_SUSPECT.max(super::path::SUSPECT.1) + super::path::DEATH.1),
+        max.max(crate::node::path::QUIET_SUSPECT.max(crate::node::path::SUSPECT.1) + crate::node::path::DEATH.1),
     )
 }
 
@@ -54,9 +54,9 @@ impl PathInputs {
         env: &'a Env,
         lighthouse: &crate::lighthouse::Lighthouse,
         hi: &Session,
-        timers: Option<&super::session::PeerTimers>,
+        timers: Option<&crate::node::session::PeerTimers>,
         now: Instant,
-    ) -> super::path::PathFacts<'a> {
+    ) -> crate::node::path::PathFacts<'a> {
         let s = &env.settings;
         let hub = s.am_lighthouse || env.no_rounds();
         let (cs, (mine, peer)) = (&hi.cs, hi.roles);
@@ -64,13 +64,13 @@ impl PathInputs {
         #[cfg(test)]
         let leads = env.tweaks.leads().unwrap_or(leads);
         // Below `Direct`, no direct candidates are allowed so the tunnel stays
-        // relayed ([`super::isolation`]).
+        // relayed ([`crate::node::isolation`]).
         let allow = if !clawbula_machines::isolation::shares_candidates(hi.level) {
             Allow::Nothing
         } else {
             env.remote_allow.rules().map_or(Allow::Any, Allow::Rules)
         };
-        super::path::PathFacts {
+        crate::node::path::PathFacts {
             hub,
             leads,
             relays: &self.relays,
@@ -163,11 +163,11 @@ impl Env {
             crate::wiretap::path(key, obs);
         }
         let mut step =
-            super::peer_io::Step::begin(self, ctl, now, key, Some(hid), Brought::default());
+            crate::node::peer::io::Step::begin(self, ctl, now, key, Some(hid), Brought::default());
         if defer {
             step.defer_punches();
         }
-        step.event(ctl, super::peer::Event::Path(ev));
+        step.event(ctl, crate::node::peer::Event::Path(ev));
         self.finish_step(ctl, step, out);
     }
 
@@ -181,7 +181,7 @@ impl Env {
         hid: u32,
         d: &Decided,
         a: Action,
-        punches: &mut Vec<super::punch::PunchReason>,
+        punches: &mut Vec<crate::node::punch::PunchReason>,
         buf: &mut Vec<u8>,
         out: &mut dyn Transmit,
     ) {
@@ -288,17 +288,13 @@ impl Env {
         let Some(vpn) = ctl.hostmap.get(hid).map(|h| h.vpn_addr()) else {
             return;
         };
-        if !ctl.promotes.contains(&vpn) {
-            ctl.promotes.push(vpn);
-            ctl.deadline_moved();
-        }
+        ctl.queue_promote(vpn);
     }
 
     pub(crate) fn promote_tick(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
         // Queued promotions first, as many as the hold takes.
-        let n = ctl.promotes.len().min(ctl.timer_left);
-        let queued: Vec<IpAddr> = ctl.promotes.drain(..n).collect();
-        ctl.timer_left -= n;
+        let queued = ctl.work.drain_promotes(ctl.timer_left);
+        ctl.timer_left -= queued.len();
         ctl.probe_timer.advance(now.mono);
         let mut seen: std::collections::HashSet<IpAddr> = queued.iter().copied().collect();
         let mut due: Vec<IpAddr> = queued;

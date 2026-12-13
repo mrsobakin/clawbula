@@ -29,14 +29,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::book_io::PeerCert;
-use super::conn_state::Peer;
-use super::relay::OwnedVia;
-use super::shards::Sharded;
 use crate::book::VerifiedBookCert;
 use crate::config::Level;
 use crate::crypto::dh::PublicKey;
 use crate::handshake::Head;
+use crate::node::book_io::PeerCert;
+use crate::node::conn_state::Peer;
+use crate::node::relay::OwnedVia;
+use crate::node::shards::Sharded;
 use crate::time::Instant;
 
 /// How long a head waits for its tail.
@@ -155,7 +155,7 @@ pub(crate) enum Unstored {
 pub(crate) struct PendingIndexes {
     /// The sole directory of assigned indexes. Reservations made before
     /// public-key work completes are deliberately invisible to workers.
-    pub(super) kinds: Sharded<u32, PendingKind>,
+    pub(in crate::node) kinds: Sharded<u32, PendingKind>,
     /// Bounded separately so expiry only visits waiting heads.
     heads: HashMap<u32, PendingHead>,
     /// Tail ids by the initiator's ephemeral key (heads and replies).
@@ -163,7 +163,7 @@ pub(crate) struct PendingIndexes {
     /// Head tail ids by the initiator's static key, with the head's stamp.
     by_static: HashMap<PublicKey, (u32, u64)>,
     /// Indexes of rounds being built with the control lock released
-    /// ([`super::released`]): taken, standing for nothing yet.
+    /// ([`crate::node::released`]): taken, standing for nothing yet.
     reserved: std::collections::HashSet<u32>,
 }
 
@@ -421,7 +421,7 @@ pub(crate) enum OrphanVia {
 }
 
 impl OrphanVia {
-    pub fn of(via: super::relay::Via) -> OrphanVia {
+    pub fn of(via: crate::node::relay::Via) -> OrphanVia {
         match via.relay {
             None => OrphanVia::Direct(via.addr),
             Some(r) => OrphanVia::Relayed {

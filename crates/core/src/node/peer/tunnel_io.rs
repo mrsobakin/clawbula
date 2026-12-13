@@ -1,4 +1,4 @@
-//! Node integration for the session state machine ([`super::tunnel`]):
+//! Node integration for the session state machine ([`crate::node::tunnel`]):
 //! feeds events under `control`, builds its snapshots, and executes actions.
 //!
 //! Each peer's machine is keyed by its primary VPN address, or by the dialed
@@ -12,18 +12,18 @@ use clawbula_machines::jitter_range;
 use clawbula_machines::node::{Direct, round_direct};
 
 #[cfg(test)]
-use super::HostSummary;
-use super::conn_state::REJECT_AFTER;
-use super::handshake_mgr::{Hello, Pending, PendingIndexes, Round};
-use super::hostmap::HostMap;
-use super::path::role_preference;
-use super::peer::PeerState;
-use super::peer_io::{Brought, Decided};
-use super::session::{PeerShared, PeerTimers, Session};
-use super::settings::HandshakeConfig;
-use super::timer_wheel::TimerWheel;
-use super::tunnel::{self, Action, Built, CHECK_INTERVAL, End, Event, Order, Scope, Timing};
-use super::{Control, Env, PkiSnapshot, Stats, Transmit, events};
+use crate::node::HostSummary;
+use crate::node::conn_state::REJECT_AFTER;
+use crate::node::handshake::{Hello, Pending, PendingIndexes, Round};
+use crate::node::hostmap::HostMap;
+use crate::node::path::role_preference;
+use crate::node::peer::PeerState;
+use crate::node::peer::io::{Brought, Decided};
+use crate::node::session::{PeerShared, PeerTimers, Session};
+use crate::node::settings::HandshakeConfig;
+use crate::node::timer_wheel::TimerWheel;
+use crate::node::tunnel::{self, Action, Built, CHECK_INTERVAL, End, Event, Order, Scope, Timing};
+use crate::node::{Control, Env, PkiSnapshot, Stats, Transmit, events};
 use crate::book::Book;
 use crate::config::Level;
 use crate::handshake::cert_request;
@@ -95,7 +95,7 @@ impl Control {
 
     /// The data-path snapshot of session `id`'s peer.
     #[inline]
-    pub(crate) fn snap_of(&self, id: u32) -> Option<super::path::Snapshot> {
+    pub(crate) fn snap_of(&self, id: u32) -> Option<crate::node::path::Snapshot> {
         Some(self.shared_of(id)?.path.load())
     }
 
@@ -119,7 +119,7 @@ impl Env {
         ctl: &Control,
         now: Now,
         st: &PeerState,
-        data: Option<&super::cells::PeerData>,
+        data: Option<&crate::node::cells::PeerData>,
         brought: Option<u32>,
     ) -> tunnel::Snapshot {
         // Certificate validity is only read by the periodic check, and is the
@@ -197,7 +197,7 @@ impl RoundBuilder<'_> {
             let len = crate::random::in_range(crate::wire::HS_FLOOR, crate::wire::MSG1_MAX);
             let (req, msg) = cert_request::request(psk, self.vpn, self.now.unix_secs(), len);
             if Some(req.id) != taken
-                && super::handshake_mgr::index_free(self.pending, self.hostmap, req.id)
+                && crate::node::handshake::index_free(self.pending, self.hostmap, req.id)
             {
                 #[cfg(test)]
                 crate::wiretap::record(crate::wiretap::Sent::CertRequest, &msg);
@@ -225,7 +225,7 @@ impl RoundBuilder<'_> {
 
     /// Plans the round for try `tries` of attempt `build`: a certificate
     /// request at once, or message 1 to build with the control lock
-    /// released ([`super::released::Msg1Job`], its index reserved by the
+    /// released ([`crate::node::released::Msg1Job`], its index reserved by the
     /// caller), or nothing.
     fn plan(&mut self, tries: u8, build: u64) -> Planned {
         let pki = self.pki.clone();
@@ -248,10 +248,10 @@ impl RoundBuilder<'_> {
         if level == Level::None {
             return Planned::Nothing;
         }
-        let Some(index) = super::handshake_mgr::allocate_index(self.pending, self.hostmap) else {
+        let Some(index) = crate::node::handshake::allocate_index(self.pending, self.hostmap) else {
             return Planned::Nothing;
         };
-        let time = super::handshake_mgr::next_handshake_time(self.hs_time, self.now);
+        let time = crate::node::handshake::next_handshake_time(self.hs_time, self.now);
         let cands = if clawbula_machines::isolation::shares_candidates(level) {
             self.lighthouse.own_candidates()
         } else {
@@ -270,7 +270,7 @@ impl RoundBuilder<'_> {
         } else {
             None
         };
-        Planned::Later(super::released::Msg1Job {
+        Planned::Later(crate::node::released::Msg1Job {
             vpn: self.vpn,
             tries,
             build,
@@ -291,7 +291,7 @@ enum Planned {
     /// Built at once (a certificate request).
     Now((Built, Round)),
     /// Message 1, to build with the control lock released.
-    Later(super::released::Msg1Job),
+    Later(crate::node::released::Msg1Job),
 }
 
 impl Env {
@@ -324,8 +324,8 @@ impl Env {
         brought: Brought,
         out: &mut dyn Transmit,
     ) -> Option<Pending> {
-        let mut step = super::peer_io::Step::begin(self, ctl, now, key, None, brought);
-        step.event(ctl, super::peer::Event::Tunnel(ev));
+        let mut step = crate::node::peer::io::Step::begin(self, ctl, now, key, None, brought);
+        step.event(ctl, crate::node::peer::Event::Tunnel(ev));
         self.finish_step(ctl, step, out)
     }
 
@@ -404,9 +404,8 @@ impl Env {
                 let held = self.sync_holds(ctl, key);
                 let epoch = self.path_epoch(ctl, key);
                 // This build's number: the attempt's identity for a build
-                // committed later ([`super::released`]).
-                ctl.next_build += 1;
-                let build = ctl.next_build;
+                // committed later ([`crate::node::released`]).
+                let build = ctl.hs.alloc_build();
                 let msg1_rounds = ctl.tunnels.pending(key).map_or(0, |p| {
                     p.build = build;
                     p.msg1_rounds
@@ -418,9 +417,9 @@ impl Env {
                     pki: self.pki.clone(),
                     pending: &ctl.hs.by_index,
                     hostmap: &ctl.hostmap,
-                    book: &ctl.book,
+                    book: &ctl.book.table,
                     lighthouse: &ctl.lighthouse,
-                    hs_time: &mut ctl.hs_time,
+                    hs_time: &mut ctl.hs.time,
                     stats: &mut ctl.stats,
                     epoch,
                     held,
@@ -430,7 +429,7 @@ impl Env {
                 let built = match planned {
                     Planned::Later(job) => {
                         ctl.hs.by_index.reserve(job.index);
-                        ctl.released.push(super::released::Job::Msg1(Box::new(job)));
+                        ctl.released.push(crate::node::released::Job::Msg1(Box::new(job)));
                         // `Built` comes with the commit.
                         return None;
                     }
@@ -498,7 +497,7 @@ impl Env {
                             tracing::trace!(peer = %key, count = payload.packet_store.len(), "dropping the queued packets");
                         }
                         let addrs = self
-                            .peer_entry(&ctl.book, key, now)
+                            .peer_entry(&ctl.book.table, key, now)
                             .map(|e| vec![e.addr()])
                             .unwrap_or_else(|| vec![key]);
                         let lighthouse = ctl.lighthouse.is_any_lighthouse_addr(&addrs);
@@ -657,7 +656,7 @@ impl Env {
         ctl: &mut Control,
         now: Now,
         vpn: IpAddr,
-        snap: Option<&super::path::Snapshot>,
+        snap: Option<&crate::node::path::Snapshot>,
         round: u32,
         tries: u8,
         scope: Scope,
@@ -676,7 +675,7 @@ impl Env {
         let Some(p) = st.pending() else { return };
         let remotes = p.remotes.get_or_insert_with(|| vec![vpn]).clone();
         let primary = snap.and_then(|s| s.primary);
-        let level = self.sending_level(&ctl.book, vpn, now);
+        let level = self.sending_level(&ctl.book.table, vpn, now);
         let remote = snap.and_then(|s| s.direct());
         let remote_addrs = match round_direct(level, scope, primary.is_some(), remote) {
             Direct::Nowhere => Vec::new(),
@@ -688,7 +687,7 @@ impl Env {
                         .with_path(ctl, hi.id, |m| m.remembered())
                         .unwrap_or_default();
                     a.extend(mine.into_iter().flatten());
-                    super::path::sort_addrs(&mut a);
+                    crate::node::path::sort_addrs(&mut a);
                 }
                 a
             }
@@ -696,7 +695,7 @@ impl Env {
         let n = tries;
         let hint = ctl.tunnels.pending(vpn).is_some_and(|p| {
             p.last_remotes = remote_addrs.clone();
-            let hint = n as i64 >= super::handshake_mgr::PSK_HINT_AFTER
+            let hint = n as i64 >= crate::node::handshake::PSK_HINT_AFTER
                 && !p.hinted
                 && !remote_addrs.is_empty();
             p.hinted |= hint;

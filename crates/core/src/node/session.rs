@@ -92,6 +92,16 @@ impl PeerTimers {
         timers::stamp(now.saturating_duration_since(self.base))
     }
 
+    #[inline]
+    pub(crate) fn stamps(&self) -> Stamps {
+        self.stamps
+    }
+
+    #[inline]
+    pub(crate) fn set_stamps(&mut self, stamps: Stamps) {
+        self.stamps = stamps;
+    }
+
     fn at(&self, stamp: Option<u64>) -> Option<Instant> {
         stamp.and_then(timers::elapsed).map(|d| self.base + d)
     }
@@ -142,7 +152,7 @@ impl PeerTimers {
         self.flows = self.flows.max(epoch);
     }
 
-    #[inline]
+    #[cfg(test)]
     pub fn on_receive(&mut self, now: Instant, data: bool, answer: bool) {
         let t = self.stamp(now);
         self.stamps.received(t, data, answer);
@@ -193,12 +203,6 @@ impl PeerTimers {
 
     pub fn last_rx(&self) -> Option<Instant> {
         self.at(self.stamps.last_rx())
-    }
-
-    #[inline]
-    pub fn on_peer_data(&mut self, now: Instant) {
-        let t = self.stamp(now);
-        self.stamps.peer_data(t);
     }
 
     pub fn last_peer_data(&self) -> Option<Instant> {
@@ -503,69 +507,29 @@ pub struct SessionInit {
 }
 
 /// First outbound packet counter sent after each dead-peer timer arming
-/// ([`PeerTimers::armed_at`]): the arming relative to the session
-/// ([`TxMark::rel`]) and the counter (exact: an ack covers it iff
-/// `ack > counter`).
-///
-/// Relative armings are exact and ordered as the raw stamps are: every
-/// arming before the session's creation (`armed_at` is per peer, so it may
-/// predate the session by hours) shares one value, later ones count
-/// milliseconds since creation, saturating only after about 2.3 h, far past
-/// a session's [`REJECT_AFTER_TIME`](super::conn_state::REJECT_AFTER_TIME)
-/// life. Only a newer arming replaces the mark, so each arming is recorded
-/// once, by its first packet.
-#[derive(Debug, Clone, Copy)]
-struct TxMark {
-    /// `(relative arming, counter)` once a counter is recorded.
-    mark: Option<(u64, u64)>,
-    /// The session's creation stamp ([`timers::stamp`], at least 1).
-    base: u64,
-}
+/// ([`PeerTimers::armed_at`]). Only a newer arming replaces the mark, so
+/// each arming is recorded once, by its first packet; an ack covers it iff
+/// `ack > counter`.
+#[derive(Debug, Default, Clone, Copy)]
+struct TxMark(Option<(u64, u64)>);
 
 impl TxMark {
-    #[cfg(test)]
-    const ARMED_BITS: u32 = 23;
-    const ARMED_MASK: u64 = (1 << 23) - 1;
-
-    /// Unset, for a session created at stamp `base`: before any arming, an
-    /// ack of the first packet counts.
-    fn new(base: u64) -> TxMark {
-        TxMark {
-            mark: None,
-            base: base.max(1),
-        }
-    }
-
-    /// Arming stamp `armed` (0: never armed) relative to the session: 0
-    /// stays 0, an arming before the session's creation is 1, a later one
-    /// 2 plus its milliseconds since creation (saturating at `ARMED_MASK`).
-    #[inline]
-    fn rel(&self, armed: u64) -> u64 {
-        match armed {
-            0 => 0,
-            a if a < self.base => 1,
-            a => (a - self.base + 2).min(Self::ARMED_MASK),
-        }
-    }
-
     /// Marks `counter` as the first packet sent under arming `armed`. Never
     /// armed (`armed == 0`) is never recorded: an unset mark already
     /// accepts any ack of the first packet.
     #[inline]
     fn record(&mut self, armed: u64, counter: u64) {
-        let armed = self.rel(armed);
         if armed == 0 {
             return;
         }
-        if self.mark.is_none_or(|(a, _)| armed > a) {
-            self.mark = Some((armed, counter));
+        if self.0.is_none_or(|(a, _)| armed > a) {
+            self.0 = Some((armed, counter));
         }
     }
 
     #[inline]
     fn acked(&self, armed: u64, ack: u64) -> bool {
-        let armed = self.rel(armed);
-        match self.mark {
+        match self.0 {
             None => armed == 0 && ack > 0,
             Some((a, c)) => a == armed && ack > c,
         }
@@ -575,7 +539,7 @@ impl TxMark {
 /// The session's move mark (`first_ack`): the first counter allocated under
 /// the path's current retarget generation (`Gates::moves`), raised past
 /// every counter allocated under that generation while routing by an older
-/// snapshot (a step's earlier [`Decided`](super::peer_io::Decided) one).
+/// snapshot (a step's earlier [`Decided`](super::peer::io::Decided) one).
 ///
 /// Invariant (with [`Session::next_counter`]): every packet of this
 /// session already sent by a snapshot older than the mark's generation has a
@@ -589,12 +553,9 @@ struct MoveMark {
 }
 
 impl MoveMark {
-    // Keep the existing 20-bit serial ordering, including wraparound.
-    const MASK: u32 = (1 << 20) - 1;
-
     fn new(generation: u32) -> MoveMark {
         MoveMark {
-            generation: generation & Self::MASK,
+            generation,
             counter: None,
         }
     }
@@ -604,23 +565,19 @@ impl MoveMark {
     /// must push it past that send, even if a newer route already sent.
     #[inline]
     fn sent(&mut self, generation: u32, counter: u64) {
-        let delta = generation.wrapping_sub(self.generation) & Self::MASK;
-        if delta == 0 {
-            return;
-        }
-        if delta <= Self::MASK / 2 {
-            self.generation = generation & Self::MASK;
+        let delta = generation.wrapping_sub(self.generation) as i32;
+        if delta > 0 {
+            self.generation = generation;
             self.counter = Some(counter);
-        } else if delta > Self::MASK / 2 + 1 {
+        } else if delta < 0 && delta != i32::MIN {
             self.counter = Some(counter + 1);
         }
-        // Exactly half the serial space is unordered in both directions.
     }
 
     /// Whether `ack` is past the mark of generation `generation`.
     #[inline]
     fn acked(&self, generation: u32, ack: u64) -> bool {
-        self.generation == generation & Self::MASK && self.counter.is_some_and(|c| ack > c)
+        self.generation == generation && self.counter.is_some_and(|c| ack > c)
     }
 }
 
@@ -696,7 +653,7 @@ impl Session {
             remote_index: init.remote_index,
             cs: init.cs,
             rx: RxMarks::default(),
-            tx_mark: TxMark::new(shared.timers.stamp(now)),
+            tx_mark: TxMark::default(),
             move_mark: MoveMark::new(generation),
             reply: init.reply,
             from: init.remote,
@@ -1083,7 +1040,7 @@ mod tests {
 
     #[test]
     fn tx_mark_monotonic_and_non_regressing() {
-        let mut m = TxMark::new(1);
+        let mut m = TxMark::default();
         // Before any arming (`armed == 0`), an unset mark accepts ack >= 1.
         assert!(m.acked(0, 1));
         assert!(!m.acked(0, 0));
@@ -1106,97 +1063,51 @@ mod tests {
         assert!(!m.acked(20, ack(199)));
         assert!(m.acked(20, ack(200)));
 
-        // Stale worker from an older arming cannot regress the tag or clobber the mark.
+        // Older arming cannot regress the tag or clobber the mark.
         m.record(10, 50);
         assert!(!m.acked(10, ack(50)));
         assert!(!m.acked(20, ack(50)));
         assert!(m.acked(20, ack(200)));
     }
 
-    /// An unset mark records any first arming, even one past half the
-    /// stamp field's range (which a serial compare against arming 0 would
-    /// refuse, leaving the session's acks unmatched).
     #[test]
-    fn tx_mark_records_any_first_arming() {
-        let mut m = TxMark::new(1);
-        assert!(!m.acked(1 << 22, ack(3)), "unset: nothing armed is acked");
-        m.record(1 << 22, 3);
-        assert!(m.acked(1 << 22, ack(3)));
-        assert!(!m.acked(1 << 22, ack(2)));
-        assert!(!m.acked(0, ack(3)), "never armed no longer matches");
-    }
-
-    /// Acks compare exactly across the whole 40-bit counter range.
-    #[test]
-    fn tx_mark_compares_exactly() {
-        let mut m = TxMark::new(1);
+    fn tx_mark_compares_exactly_across_full_u64_stamps_and_counters() {
+        let mut m = TxMark::default();
+        assert!(!m.acked(1 << 40, ack(3)), "unset: nothing armed is acked");
         for (armed, c) in [
             (1, (1 << 24) - 1),
-            (2, 1 << 24),
-            (3, (1 << 32) - 1),
-            (4, (5 << 32) + 12_345),
-            (5, crate::node::conn_state::REJECT_AFTER - 1),
+            (1 << 22, 1 << 24),
+            (1 << 32, (1 << 32) - 1),
+            ((1 << 40) + 12_345, (5 << 32) + 12_345),
+            ((1 << 40) + 99_999, crate::node::conn_state::REJECT_AFTER - 1),
         ] {
             m.record(armed, c);
             assert!(m.acked(armed, ack(c)), "{c:#x}");
             assert!(m.acked(armed, ack(c) + (1 << 30)), "{c:#x}");
             assert!(!m.acked(armed, ack(c - 1)), "{c:#x}");
             assert!(!m.acked(armed, 0), "{c:#x}");
+            assert!(!m.acked(armed + 1, ack(c)), "newer arming does not alias");
         }
-    }
-
-    /// Armings are relative to the session: one before its creation (hours
-    /// back, past the field's range) is older than every later one, and
-    /// raw stamps beyond the field's range never alias.
-    #[test]
-    fn tx_mark_armings_are_relative_to_the_session() {
-        let base = 10 * TxMark::ARMED_MASK;
-        let mut m = TxMark::new(base);
-        let hours_ago = base - 3 * 3_600_000;
-        m.record(hours_ago, 1);
-        assert!(m.acked(hours_ago, ack(1)));
-        assert!(
-            m.acked(base - 1, ack(1)),
-            "every arming before creation is one"
-        );
-        m.record(base, 2);
-        assert!(
-            m.acked(base, ack(2)),
-            "the first arming since creation is newer"
-        );
-        let half = base + (1 << (TxMark::ARMED_BITS - 1));
-        m.record(half, 3);
-        assert!(
-            m.acked(half, ack(3)),
-            "half the field's range later is newer"
-        );
-        m.record(base + 5, 4);
-        assert!(m.acked(half, ack(3)), "an older arming never regresses it");
-        assert!(!m.acked(half + TxMark::ARMED_MASK + 1, ack(3)), "no alias");
-        let top = base + TxMark::ARMED_MASK;
-        m.record(top, 5);
-        assert!(m.acked(top, ack(5)));
-        assert!(m.acked(top + 1, ack(5)), "saturated past about 2.3 h");
     }
 
     #[test]
     fn move_marks_follow_serial_order_and_pin_on_stale_sends() {
-        let mut m = MoveMark::new(MoveMark::MASK);
-        assert!(!m.acked(MoveMark::MASK, 3));
-        m.sent(MoveMark::MASK, 3);
-        assert!(!m.acked(MoveMark::MASK, 4));
+        let mut m = MoveMark::new(u32::MAX);
+        assert!(!m.acked(u32::MAX, 3));
+        m.sent(u32::MAX, 3);
+        assert!(!m.acked(u32::MAX, 4));
         m.sent(0, 4);
         assert!(m.acked(0, 5) && !m.acked(0, 4), "across the wrap");
-        m.sent(MoveMark::MASK, 5);
+        m.sent(u32::MAX, 5);
         assert!(!m.acked(0, 6), "old route cannot confirm the move");
         m.sent(0, 6);
         assert!(m.acked(0, 7));
         m.sent(0, 7);
         assert!(m.acked(0, 7), "keep the first qualifying counter");
-        m.sent(1 << 19, 8);
+        m.sent(1 << 31, 8);
         assert!(m.acked(0, 7), "half a range is unordered");
-        m.sent(MoveMark::MASK / 2, 9);
-        assert!(m.acked(MoveMark::MASK / 2, 10));
+        m.sent(i32::MAX as u32, 9);
+        assert!(m.acked(i32::MAX as u32, 10));
     }
 
     /// A send that routes by an older snapshot than its counter's
@@ -1233,7 +1144,7 @@ mod tests {
         }
         let lift = lift.unwrap();
         let mark = h.move_mark;
-        assert_eq!(mark.generation, g2 & MoveMark::MASK);
+        assert_eq!(mark.generation, g2);
         let first = mark.counter.expect("armed");
         assert!(
             stale.iter().any(|&c| c > lift),

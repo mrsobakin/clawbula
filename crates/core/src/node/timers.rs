@@ -40,7 +40,7 @@ fn some(t: u64) -> Option<u64> {
     (t != 0).then_some(t)
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Stamps {
     pub last_rx: u64,
     /// Timestamp of the last inbound packet that acknowledged outbound traffic

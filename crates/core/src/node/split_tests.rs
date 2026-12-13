@@ -520,10 +520,10 @@ fn queued_path_work_finished_in_the_step_needs_no_wake() {
     let hid = n.hostmap().by_vpn_addr(ip("10.0.0.2")).unwrap();
     n.with_control(|env, ctl| env.queue_path(ctl, now, hid));
     assert!(n.timer_wake_pending(), "queued work wakes the timer");
-    assert!(n.read(|ctl| !ctl.promotes.is_empty()));
+    assert!(n.read(|ctl| !ctl.work.promotes().is_empty()));
     let mut out = super::sim::Sink::default();
     n.handle_queued(now, &mut out);
-    assert!(n.read(|ctl| ctl.promotes.is_empty()), "the work ran");
+    assert!(n.read(|ctl| ctl.work.promotes().is_empty()), "the work ran");
     assert!(!n.take_timer_wake(), "and needs no wake");
     let _ = b;
 }
@@ -537,7 +537,7 @@ fn a_stale_hint_is_ignored() {
     let n = sim.node_mut(b);
     let hid = n.hostmap().by_vpn_addr(ip("10.0.0.1")).unwrap();
     let session = n.hostmap().get(hid).unwrap().cs.keys().epoch();
-    let rekeys = |n: &mut Node| n.read(|c| c.rekeys.clone());
+    let rekeys = |n: &mut Node| n.read(|c| c.work.rekeys().to_vec());
     for stale in [
         super::Hint::Rekey {
             hid,
@@ -554,13 +554,13 @@ fn a_stale_hint_is_ignored() {
     ] {
         n.apply_hints(now, &mut vec![stale]);
         assert!(rekeys(n).is_empty(), "{stale:?} ignored");
-        assert!(n.read(|c| c.promotes.is_empty()), "{stale:?} ignored");
+        assert!(n.read(|c| c.work.promotes().is_empty()), "{stale:?} ignored");
     }
     // Witness: the same hints with the live ordinal are taken.
     n.apply_hints(now, &mut vec![super::Hint::Rekey { hid, session }]);
     assert_eq!(rekeys(n), vec![(hid, super::tunnel::Why::Age)]);
     n.apply_hints(now, &mut vec![super::Hint::Path { hid, session }]);
-    assert!(n.read(|c| !c.promotes.is_empty()));
+    assert!(n.read(|c| !c.work.promotes().is_empty()));
 }
 
 /// What node `i`'s peer `vpn` wants of its machines now: a promotion check,

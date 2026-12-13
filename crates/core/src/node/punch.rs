@@ -32,11 +32,7 @@ impl Env {
         reason: PunchReason,
     ) {
         let _ = now;
-        let q = &mut ctl.punch_queue;
-        if !q.iter().any(|(v, _)| *v == vpn) {
-            q.push((vpn, reason));
-            ctl.deadline_moved();
-        }
+        ctl.queue_punch(vpn, reason);
     }
 
     /// Sends a punch request containing our local candidates to `vpn` over the
