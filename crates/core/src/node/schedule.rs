@@ -4,7 +4,8 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+
+use clawbula_machines::schedule::{Budget, RelaySlots};
 
 use super::punch::PunchReason;
 use super::relay::{CONNECTS_PER_SEC, MAX_CONNECT_QUEUE};
@@ -12,35 +13,42 @@ use super::timer_wheel::TimerWheel;
 use super::{Control, TIMER_CHUNK, tunnel};
 use crate::time::Instant;
 
-#[derive(Default)]
+/// One second in nanoseconds (matching [`Instant`]).
+const RELAY_SLOT_WINDOW_NS: u64 = 1_000_000_000;
+
 pub(super) struct PendingWork {
     punches: Vec<(IpAddr, PunchReason)>,
     // A session index may be reused between enqueue and the next timeout.
     rekeys: Vec<(u32, u64, tunnel::Why)>,
     promotes: VecDeque<IpAddr>,
     relays: VecDeque<IpAddr>,
-    /// Expiries of the relay handshake slots in use (one second per start).
-    slots: Vec<Instant>,
+    /// Verified sliding-window relay-connect slot tracker (1 s window).
+    slots: RelaySlots,
     /// Peers inherited on reload.
     reconnect: Vec<(Vec<IpAddr>, Option<SocketAddr>)>,
 }
 
+impl Default for PendingWork {
+    fn default() -> Self {
+        Self {
+            punches: Vec::new(),
+            rekeys: Vec::new(),
+            promotes: VecDeque::new(),
+            relays: VecDeque::new(),
+            slots: RelaySlots::new(CONNECTS_PER_SEC),
+            reconnect: Vec::new(),
+        }
+    }
+}
+
 impl PendingWork {
     pub(super) fn deadline(&self, now: Instant) -> Option<Instant> {
-        if !self.reconnect.is_empty()
+        let immediate = !self.reconnect.is_empty()
             || !self.punches.is_empty()
             || !self.rekeys.is_empty()
-            || !self.promotes.is_empty()
-        {
-            return Some(now);
-        }
-        if self.relays.is_empty() {
-            return None;
-        }
-        if self.slots.len() < CONNECTS_PER_SEC {
-            return Some(now);
-        }
-        self.slots.iter().copied().min()
+            || !self.promotes.is_empty();
+        self.slots
+            .next_eligible(now, immediate, !self.relays.is_empty())
     }
 
     pub(super) fn has_promotes(&self) -> bool {
@@ -106,8 +114,8 @@ impl Control {
     /// Take only requests that still need a tunnel. If the limit is reached,
     /// leave the remainder queued until the first slot expires.
     pub(super) fn next_relay_connect(&mut self, now: Instant) -> Option<IpAddr> {
-        self.work.slots.retain(|&until| now < until);
-        if self.work.slots.len() == CONNECTS_PER_SEC {
+        self.work.slots.prune(now);
+        if self.work.slots.next_eligible(now, false, true) != Some(now) {
             return None;
         }
         while let Some(host) = self.work.relays.pop_front() {
@@ -119,7 +127,10 @@ impl Control {
             {
                 continue;
             }
-            self.work.slots.push(now + Duration::from_secs(1));
+            if !self.work.slots.take(now, RELAY_SLOT_WINDOW_NS) {
+                self.work.relays.push_front(host);
+                return None;
+            }
             return Some(host);
         }
         None
@@ -133,24 +144,24 @@ impl Control {
     }
 }
 
-pub(super) struct TimerBudget(usize);
+pub(super) struct TimerBudget(Budget);
 
 impl TimerBudget {
     pub(super) fn chunk() -> Self {
-        Self(TIMER_CHUNK)
+        Self(Budget::new(TIMER_CHUNK))
     }
 
     pub(super) fn unlimited() -> Self {
-        Self(usize::MAX)
+        Self(Budget::new(usize::MAX))
     }
 
     pub(super) fn exhausted(&self) -> bool {
-        self.0 == 0
+        self.0.exhausted()
     }
 
     pub(super) fn paths(&mut self, ctl: &mut Control, now: Instant) -> Vec<IpAddr> {
         let queue = &mut ctl.work.promotes;
-        let queued = queue.drain(..self.0.min(queue.len())).collect();
+        let queued = queue.drain(..self.0.remaining().min(queue.len())).collect();
         self.due(&mut ctl.probe_timer, now, queued)
     }
 
@@ -167,15 +178,17 @@ impl TimerBudget {
         mut due: Vec<IpAddr>,
     ) -> Vec<IpAddr> {
         wheel.advance(now);
+        let limit = self.0.remaining();
         let mut seen: HashSet<_> = due.iter().copied().collect();
-        while due.len() < self.0
+        while due.len() < limit
             && let Some(vpn) = wheel.purge()
         {
             if seen.insert(vpn) {
                 due.push(vpn);
             }
         }
-        self.0 -= due.len();
+        let taken = self.0.take(due.len());
+        debug_assert_eq!(taken, due.len());
         due
     }
 }

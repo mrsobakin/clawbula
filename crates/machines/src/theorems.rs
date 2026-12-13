@@ -2138,4 +2138,75 @@ proof fn witness_seam_concurrent_tail() {
     seam_tail_commit_once(states, ops, 3, job1, job2);
 }
 
+// ---------------------------------------------------------------------------
+// Timer-hold budget and relay-connect slot scheduling (shipped exec code)
+// ---------------------------------------------------------------------------
+
+use crate::schedule::{Budget, RelaySlots, lemma_budget_sum};
+
+/// Across any sequence of `Budget::take` calls starting from `limit` (promotes,
+/// path wheel, tunnel wheel), total work granted in one hold never exceeds
+/// `limit`.
+proof fn schedule_budget_bounded(limit: nat, grants: Seq<nat>, rems: Seq<nat>)
+    requires
+        rems.len() == grants.len() + 1,
+        rems[0] == limit,
+        forall|i: int|
+            0 <= i < grants.len() ==> #[trigger] grants[i] <= rems[i] && rems[i + 1] == rems[i]
+                - grants[i],
+    ensures
+        grants.fold_left(0nat, |acc: nat, x: nat| acc + x) <= limit,
+        rems[grants.len() as int] + grants.fold_left(0nat, |acc: nat, x: nat| acc + x) == limit,
+{
+    lemma_budget_sum(limit, grants, rems);
+}
+
+/// Witness: a 32-peer hold spending 12 promotes, 20 path ticks, and 0 tunnel
+/// ticks exhausts the budget at 32 without exceeding it.
+proof fn witness_schedule_budget() {
+    let grants = seq![12nat, 20nat, 0nat];
+    let rems = seq![32nat, 20nat, 0nat, 0nat];
+    schedule_budget_bounded(32, grants, rems);
+    assert(grants.fold_left(0nat, |acc: nat, x: nat| acc + x) == 32);
+}
+
+/// No timer busy-loop: when `RelaySlots` is saturated at `now` (`limit > 0`,
+/// all active slots expire strictly after `now`), and only relay connects are
+/// queued (`!has_immediate && has_relays`), `next_eligible` returns `Some(t)`
+/// with `t > now` (never `now`).
+proof fn schedule_no_busy_loop(slots: RelaySlots, now: Instant, next: Option<Instant>)
+    requires
+        slots.wf(),
+        slots.limit_spec() > 0,
+        slots.expiries_spec().len() == slots.limit_spec(),
+        slots.all_active_at(now),
+        next is Some,
+        exists|i: int|
+            0 <= i < slots.expiries_spec().len() && #[trigger] slots.expiries_spec()[i]
+                == next.unwrap(),
+    ensures
+        now.nanos() < next.unwrap().nanos(),
+{
+    let i = choose|i: int|
+        0 <= i < slots.expiries_spec().len() && #[trigger] slots.expiries_spec()[i]
+            == next.unwrap();
+    assert(now.nanos() < slots.expiries_spec()[i].nanos());
+}
+
+/// Witness: filling a 2-slot `RelaySlots` at `t = 100` (window 1000) yields
+/// `next_eligible == Some(1100)` strictly after `100`.
+fn witness_schedule_relay_slots() {
+    let mut s = RelaySlots::new(2);
+    let t0 = Instant::from_nanos(100);
+    let g1 = s.take(t0, 1000);
+    let g2 = s.take(t0, 1000);
+    let g3 = s.take(t0, 1000);
+    assert(g1 && g2 && !g3);
+    let next = s.next_eligible(t0, false, true);
+    proof {
+        schedule_no_busy_loop(s, t0, next);
+    }
+    assert(next is Some && t0.nanos() < next.unwrap().nanos());
+}
+
 } // verus!

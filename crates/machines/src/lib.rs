@@ -10,6 +10,7 @@
 //! - [`prefix`]: CIDR prefix matching for the firewall and overlay
 //! - [`ratelimit`]: the integer token bucket
 //! - [`replay`]: anti-replay window math and a sequential window model
+//! - [`schedule`]: timer-hold budget and sliding-window relay-connect slots
 //! - [`book`]: the address book kernel (entry order, merging, admission)
 //!
 //! This crate is `no_std` so the state machines cannot access clocks, locks,
@@ -34,6 +35,7 @@ pub mod prefix;
 pub mod ratelimit;
 pub mod relay;
 pub mod replay;
+pub mod schedule;
 mod time;
 // Ghost code only: concurrency-seam model and top-level theorems, erased from ordinary builds.
 #[cfg(verus_keep_ghost)]
