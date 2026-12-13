@@ -1,7 +1,6 @@
 //! Simulator tests for NAT hole-punching, idle silence, and socket recovery.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::path::{MAX_PUNCHES, PUNCH_WINDOW};
@@ -22,8 +21,8 @@ const NAT_TIMEOUT: Duration = Duration::from_secs(30);
 const PUNCH_DELAY: Duration = Duration::from_secs(1);
 const LH: &str = "10.0.0.100";
 
-fn no_rounds(sim: &Sim, x: usize, off: bool) {
-    sim.node(x).tweaks.set_no_rounds(off);
+fn no_rounds(sim: &mut Sim, x: usize, off: bool) {
+    sim.node_mut(x).tweaks.set_no_rounds(off);
 }
 
 fn nat_net(extra: &str) -> (Sim, usize, usize, usize) {
@@ -60,8 +59,8 @@ fn resume_time(sim: &mut Sim, a: usize, b: usize, limit: Duration) -> Option<Dur
     None
 }
 
-fn stat(sim: &Sim, i: usize, f: fn(&Stats) -> &std::sync::atomic::AtomicU64) -> u64 {
-    f(&sim.node(i).stats).load(Ordering::Relaxed)
+fn stat(sim: &Sim, i: usize, f: fn(&Stats) -> &u64) -> u64 {
+    *f(sim.node(i).stats())
 }
 
 fn handshakes(sim: &Sim, i: usize) -> u64 {
@@ -266,8 +265,9 @@ fn repeated_network_changes_are_limited_by_the_peer() {
         sim.advance(ms(100), ms(100));
     }
     let vpn = sim.nodes[a].vpn;
-    let hb = sim.node(b).hostmap.by_vpn_addr(vpn).unwrap();
-    assert!(hb.with_path(|m| m.punches_taken(sim.now.mono)).unwrap() <= MAX_PUNCHES);
+    let hb = sim.node(b).hostmap().by_vpn_addr(vpn).unwrap();
+    let now = sim.now.mono;
+    assert!(sim.node(b).path_of(hb, |m| m.punches_taken(now)).unwrap() <= MAX_PUNCHES);
     sim.advance(PUNCH_WINDOW, ms(100));
     let t = resume_time(&mut sim, a, b, DEAD_PEER_TIMEOUT).expect("traffic resumes");
     assert!(t <= DEAD_PEER_TIMEOUT, "{t:?}");
@@ -313,8 +313,8 @@ fn a_network_change_reaches_every_peer() {
 #[test]
 fn unanswered_punch_probes_are_no_dead_peer() {
     let (mut sim, _l, a, b) = nat_net("");
-    no_rounds(&sim, a, true);
-    no_rounds(&sim, b, true);
+    no_rounds(&mut sim, a, true);
+    no_rounds(&mut sim, b, true);
     let (pa, pb) = (sim.public_addr(a), sim.public_addr(b));
     let from_b = std::rc::Rc::new(std::cell::Cell::new(0));
     let n = from_b.clone();
@@ -330,7 +330,8 @@ fn unanswered_punch_probes_are_no_dead_peer() {
     let vb = sim.nodes[b].vpn;
     from_b.set(0);
     sim.with_node(a, |n, now, _| {
-        n.queue_punch(now, vb, PunchReason::IdleResume)
+        let (e, c) = n.parts();
+        e.queue_punch(c, now, vb, PunchReason::IdleResume)
     });
     sim.advance(Duration::from_secs(60), ms(500));
     assert!(from_b.get() >= 1, "b probed");
@@ -343,8 +344,8 @@ fn unanswered_punch_probes_are_no_dead_peer() {
 #[test]
 fn promotion_to_external_asks_for_a_punch() {
     let (mut sim, r, a, b) = nat_net("");
-    no_rounds(&sim, a, true);
-    no_rounds(&sim, b, true);
+    no_rounds(&mut sim, a, true);
+    no_rounds(&mut sim, b, true);
     let (pa, pb) = (sim.public_addr(a), sim.public_addr(b));
     sim.drop_fn = Some(Box::new(move |d| {
         (d.src == pa && d.dst == pb) || (d.src == pb && d.dst == pa)
@@ -371,7 +372,7 @@ fn promotion_to_external_asks_for_a_punch() {
     let forwarded = stat(&sim, r, |s| &s.relay_forwarded);
     assert!(forwarded > 0);
 
-    no_rounds(&sim, a, false);
+    no_rounds(&mut sim, a, false);
     let start = sim.now.mono;
     while relayed(&sim) && sim.now.mono - start < Duration::from_secs(15) {
         sim.send_tun(a, &p);
@@ -405,7 +406,7 @@ fn promotion_to_external_asks_for_a_punch() {
 fn a_hub_that_relays_two_a_second() {
     // Two: message 1 is a head and a tail, sent back to back.
     let (mut sim, l, a, b) = nat_net("");
-    sim.node(l).tweaks.set_relay_pps(2);
+    sim.node_mut(l).tweaks.set_relay_pps(2);
     let got = resume_time(&mut sim, a, b, Duration::from_secs(300));
     assert!(got.is_some(), "a's data never reached b");
 }
@@ -479,14 +480,14 @@ fn a_deaf_socket_is_told_and_a_new_port_heals() {
     let (mut sim, l, a, _b) = nat_net("");
     connect(&mut sim, a, l);
     sim.advance(Duration::from_secs(30), ms(100));
-    assert!(!sim.node(a).take_deaf());
+    assert!(!sim.node_mut(a).take_deaf());
 
     let dead = sim.move_nat(a);
     sim.with_node(a, |n, now, out| n.rebind(now, out));
     sim.drop_fn = Some(Box::new(move |d| d.dst == dead));
     let up = udp_packet(sim.nodes[a].vpn, sim.nodes[l].vpn, 9, 9, b"up");
     let start = sim.now.mono;
-    while !sim.node(a).take_deaf() {
+    while !sim.node_mut(a).take_deaf() {
         assert!(sim.now.mono - start < Duration::from_secs(60));
         sim.send_tun(a, &up);
         sim.advance(ms(100), ms(100));
@@ -497,5 +498,5 @@ fn a_deaf_socket_is_told_and_a_new_port_heals() {
     let t = resume_time(&mut sim, a, l, DEAD_PEER_TIMEOUT).expect("traffic resumes");
     assert!(t <= Duration::from_secs(2), "{t:?}");
     assert!(sim.ping_pong(l, a, 4, 3));
-    assert!(!sim.node(a).take_deaf());
+    assert!(!sim.node_mut(a).take_deaf());
 }

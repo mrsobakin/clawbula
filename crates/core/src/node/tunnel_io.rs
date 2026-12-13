@@ -6,39 +6,35 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use clawbula_machines::jitter_range;
 use clawbula_machines::node::{Direct, round_direct};
-use parking_lot::RwLock;
 
 #[cfg(test)]
 use super::HostSummary;
 use super::conn_state::REJECT_AFTER;
 use super::handshake_mgr::{Hello, Pending, PendingIndexes, Round};
+use super::hostmap::HostMap;
 use super::path::role_preference;
-use super::peer::{PeerEntry, PeerState, Tracked};
+use super::peer::PeerState;
 use super::peer_io::{Brought, Decided};
-use super::session::{PeerTimers, Session};
+use super::session::{PeerShared, PeerTimers, Session};
 use super::settings::HandshakeConfig;
 use super::timer_wheel::TimerWheel;
 use super::tunnel::{self, Action, Built, CHECK_INTERVAL, End, Event, Order, Scope, Timing};
-use super::{Control, Node, PkiSnapshot, Transmit, events, inc};
+use super::{Control, Env, PkiSnapshot, Stats, Transmit, events};
 use crate::book::Book;
 use crate::config::Level;
-use crate::handshake::{Initiator, Pad, cert_request};
+use crate::handshake::cert_request;
 use crate::logging::List;
 use crate::time::Now;
 
 /// Per-peer machines keyed by primary VPN address (or dialed address while
-/// connecting; see [`Node::tunnel_key`]).
+/// connecting, see [`Env::tunnel_key`]). Box the large machines so
+/// growing the map only moves pointers.
 pub(crate) struct Tunnels {
-    /// Mutated only through [`Tunnels::entry`] and [`Tunnels::remove`].
-    pub map: HashMap<IpAddr, Arc<PeerEntry>>,
-    /// Mirror of `map` allowing the data path to join running attempts without
-    /// taking `control` ([`Node::join_attempt`]).
-    shared: Arc<RwLock<HashMap<IpAddr, Arc<PeerEntry>>>>,
+    pub map: HashMap<IpAddr, Box<PeerState>>,
     pub timer: TimerWheel<IpAddr>,
     timing: Timing,
 }
@@ -48,7 +44,6 @@ impl Tunnels {
         let timing = Timing::new(cfg.try_interval, cfg.retries);
         Tunnels {
             map: HashMap::new(),
-            shared: Default::default(),
             timer: TimerWheel::new(
                 Duration::from_millis(50),
                 cfg.timeout() + jitter_range(CHECK_INTERVAL, tunnel::CHECK_JITTER).1,
@@ -57,69 +52,80 @@ impl Tunnels {
         }
     }
 
-    pub(crate) fn shared(&self) -> Arc<RwLock<HashMap<IpAddr, Arc<PeerEntry>>>> {
-        self.shared.clone()
-    }
-
-    pub fn entry(&mut self, key: IpAddr) -> Arc<PeerEntry> {
-        let timing = self.timing;
-        let shared = &self.shared;
+    /// `key`'s peer, created if missing.
+    pub fn entry(&mut self, key: IpAddr) -> &mut PeerState {
         self.map
             .entry(key)
-            .or_insert_with(|| {
-                let e = PeerEntry::new(timing);
-                shared.write().insert(key, e.clone());
-                e
-            })
-            .clone()
+            .or_insert_with(|| Box::new(PeerState::new(self.timing)))
     }
 
-    pub fn remove(&mut self, key: IpAddr, entry: &Arc<PeerEntry>) {
-        if self.map.get(&key).is_some_and(|e| Arc::ptr_eq(e, entry)) {
-            self.map.remove(&key);
-            self.shared.write().remove(&key);
-        }
+    pub fn get(&self, key: IpAddr) -> Option<&PeerState> {
+        self.map.get(&key).map(Box::as_ref)
     }
 
-    pub(crate) fn with<T>(&self, vpn: IpAddr, f: impl FnOnce(&mut PeerState) -> T) -> Option<T> {
-        Some(self.map.get(&vpn)?.with(f))
+    pub fn get_mut(&mut self, key: IpAddr) -> Option<&mut PeerState> {
+        self.map.get_mut(&key).map(Box::as_mut)
     }
 
     pub fn attempting(&self, vpn: IpAddr) -> bool {
-        self.with(vpn, |st| st.peer.tunnel().attempting()) == Some(true)
+        self.get(vpn)
+            .is_some_and(|st| st.peer.tunnel().attempting())
     }
 
-    pub fn pending<T>(&self, vpn: IpAddr, f: impl FnOnce(&mut Pending) -> T) -> Option<T> {
-        self.with(vpn, |st| st.pending().map(f)).flatten()
+    pub fn pending(&mut self, vpn: IpAddr) -> Option<&mut Pending> {
+        self.get_mut(vpn)?.pending()
     }
 
     pub fn answers(&self, vpn: IpAddr, theirs: Order) -> bool {
-        self.with(vpn, |st| st.peer.tunnel().answers(theirs)) != Some(false)
+        self.get(vpn).map(|st| st.peer.tunnel().answers(theirs)) != Some(false)
     }
 
     /// Returns the unconfirmed responder session waiting for its first packet, if any.
-    pub fn answered(&self, vpn: IpAddr) -> Option<Arc<Session>> {
-        self.with(vpn, |st| {
-            let id = st.peer.tunnel().answered()?;
-            st.session(id).cloned()
-        })
-        .flatten()
+    pub fn answered(&self, vpn: IpAddr) -> Option<u32> {
+        self.get(vpn)?.peer.tunnel().answered()
     }
 }
 
-impl Node {
+impl Control {
+    /// Session `id` and its peer's shared state, borrowed together.
+    #[inline]
+    pub(crate) fn sp(&mut self, id: u32) -> Option<(&mut Session, &mut PeerShared)> {
+        self.hostmap.sp(id)
+    }
+
+    /// The data-path snapshot of session `id`'s peer.
+    #[inline]
+    pub(crate) fn snap_of(&self, id: u32) -> Option<super::path::Snapshot> {
+        Some(self.shared_of(id)?.path.load())
+    }
+
+    #[inline]
+    pub(crate) fn shared_of(&self, id: u32) -> Option<&PeerShared> {
+        self.hostmap.shared(self.hostmap.entry(id)?.vpn)
+    }
+
+    #[inline]
+    pub(crate) fn shared_of_mut(&mut self, id: u32) -> Option<&mut PeerShared> {
+        let vpn = self.hostmap.entry(id)?.vpn;
+        self.hostmap.shared_mut(vpn)
+    }
+}
+
+impl Env {
     /// The session machine's view of a peer at `now`: the facts of its
     /// sessions (and of a `brought` one), and its timers.
     pub(crate) fn tunnel_snapshot(
         &self,
+        ctl: &Control,
         now: Now,
         st: &PeerState,
-        timers: Option<&PeerTimers>,
-        brought: Option<&Arc<Session>>,
+        data: Option<&super::cells::PeerData>,
+        brought: Option<u32>,
     ) -> tunnel::Snapshot {
         // Certificate validity is only read by the periodic check, and is the
         // one costly fact; a check never becomes due during a step.
         let check = st.peer.tunnel().check_due(now.mono);
+        let timers = data.and_then(|d| d.shared.as_ref()).map(|sh| &sh.timers);
         let facts = |s: &Session| tunnel::Facts {
             id: s.local_index,
             initiator: s.cs.initiator,
@@ -130,20 +136,22 @@ impl Node {
             last_rx: s.last_rx(),
             expires: s.reject_at(),
             spent: s.cs.message_counter() >= REJECT_AFTER,
-            invalid: check.then(|| self.is_invalid_certificate(now, s)).flatten(),
+            invalid: check
+                .then(|| self.is_invalid_certificate(ctl, now, s))
+                .flatten(),
         };
         tunnel::Snapshot {
             sessions: st
                 .sessions()
-                .iter()
                 .chain(brought)
-                .map(|s| facts(s))
+                .filter_map(|id| data?.session(id))
+                .map(facts)
                 .collect(),
             dead_since: timers.and_then(PeerTimers::dead_since),
             keepalive_since: timers.and_then(PeerTimers::keepalive_since),
-            // Workers stamp these concurrently, possibly after `now` was
-            // taken: clamp them so the snapshot is well-formed (`wf`: no
-            // traffic from the future), which the calmness proofs assume.
+            // Clamp the traffic stamps so the snapshot is well-formed
+            // (`wf`: no traffic from the future), which the calmness proofs
+            // assume.
             last_tx: timers
                 .and_then(PeerTimers::last_tx)
                 .map(|t| t.min(now.mono)),
@@ -159,13 +167,18 @@ impl Node {
 /// both from an attempt's second message 1 on ([`Round::ask`]). Nothing while
 /// the initial book sync holds the peer back ([`Node::sync_holds`]).
 struct RoundBuilder<'a> {
-    node: &'a Node,
+    node: &'a Env,
     now: Now,
     vpn: IpAddr,
-    pki: Arc<PkiSnapshot>,
+    pki: std::sync::Arc<PkiSnapshot>,
     pending: &'a PendingIndexes,
+    hostmap: &'a HostMap,
     book: &'a Book,
     lighthouse: &'a crate::lighthouse::Lighthouse,
+    hs_time: &'a mut u64,
+    stats: &'a mut Stats,
+    /// Our path decision epoch toward the peer ([`Env::path_epoch`]).
+    epoch: u16,
     /// Held back by the initial book sync.
     held: bool,
     /// Message 1 rounds this attempt already built ([`Pending::msg1_rounds`]).
@@ -183,7 +196,9 @@ impl RoundBuilder<'_> {
             // The same range as heads and tails, and always room for the reply.
             let len = crate::random::in_range(crate::wire::HS_FLOOR, crate::wire::MSG1_MAX);
             let (req, msg) = cert_request::request(psk, self.vpn, self.now.unix_secs(), len);
-            if Some(req.id) != taken && self.node.index_free(self.pending, req.id) {
+            if Some(req.id) != taken
+                && super::handshake_mgr::index_free(self.pending, self.hostmap, req.id)
+            {
                 #[cfg(test)]
                 crate::wiretap::record(crate::wiretap::Sent::CertRequest, &msg);
                 return Some((Box::new(req), msg));
@@ -208,12 +223,16 @@ impl RoundBuilder<'_> {
         Some((built, round))
     }
 
-    fn build(&mut self, tries: u8) -> Option<(Built, Round)> {
+    /// Plans the round for try `tries` of attempt `build`: a certificate
+    /// request at once, or message 1 to build with the control lock
+    /// released ([`super::released::Msg1Job`], its index reserved by the
+    /// caller), or nothing.
+    fn plan(&mut self, tries: u8, build: u64) -> Planned {
         let pki = self.pki.clone();
         if self.held {
-            inc(&self.node.stats.handshakes_held);
+            self.stats.handshakes_held += 1;
             tracing::trace!(peer = %self.vpn, "handshake held: waiting for the initial address book sync");
-            return None;
+            return Planned::Nothing;
         }
         let psk = pki.credential.psks.for_attempt(u32::from(tries).max(1));
         let Some(rs) = self
@@ -221,47 +240,27 @@ impl RoundBuilder<'_> {
             .peer_entry(self.book, self.vpn, self.now)
             .and_then(|e| crate::crypto::dh::key_from_slice(e.public_key()))
         else {
-            return self.cert_request(psk);
+            return self
+                .cert_request(psk)
+                .map_or(Planned::Nothing, Planned::Now);
         };
         let level = self.node.peer_level(self.book, self.vpn, self.now);
         if level == Level::None {
-            return None;
+            return Planned::Nothing;
         }
-        let index = self.node.allocate_index(self.pending)?;
-        let time = self.node.next_handshake_time(self.now);
-        let cred = &pki.credential;
+        let Some(index) = super::handshake_mgr::allocate_index(self.pending, self.hostmap) else {
+            return Planned::Nothing;
+        };
+        let time = super::handshake_mgr::next_handshake_time(self.hs_time, self.now);
         let cands = if clawbula_machines::isolation::shares_candidates(level) {
             self.lighthouse.own_candidates()
         } else {
             Vec::new()
         };
-        let (init, head, tail) = match Initiator::new(
-            cred,
-            psk,
-            &rs,
-            index,
-            (
-                time,
-                role_preference(
-                    self.node.settings.am_lighthouse,
-                    self.lighthouse.is_static_host(self.vpn),
-                ),
-                self.node.path_epoch(self.vpn),
-            ),
-            &cands,
-            Pad::Random,
-        ) {
-            Ok(x) => x,
-            Err(e) => {
-                tracing::error!(peer = %self.vpn, error = %e, "failed to build handshake message 1");
-                return None;
-            }
-        };
-        #[cfg(test)]
-        {
-            crate::wiretap::record(crate::wiretap::Sent::Msg1, &head);
-            crate::wiretap::record(crate::wiretap::Sent::Msg1Tail, &tail);
-        }
+        let role = role_preference(
+            self.node.settings.am_lighthouse,
+            self.lighthouse.is_static_host(self.vpn),
+        );
         // From the second message 1 on (the first went unanswered), attach a
         // parallel cert request so a peer that took a new key (and a newer
         // certificate) while we were away replies with it, even without a
@@ -271,42 +270,37 @@ impl RoundBuilder<'_> {
         } else {
             None
         };
-        let order = Order {
-            time,
-            initiator: *cred.keys.public(),
-        };
-        let built = Built {
+        Planned::Later(super::released::Msg1Job {
+            vpn: self.vpn,
+            tries,
+            build,
+            psk: psk.clone(),
+            pki,
+            rs,
             index,
-            order: Some(order),
-        };
-        let round = Round {
-            hello: Hello::Msg1 {
-                init: Box::new(init),
-                my_cert: pki.cert.clone(),
-            },
-            first: head,
-            second: Some(tail),
+            hello: (time, role, self.epoch),
+            cands,
             ask,
-            half: None,
-        };
-        Some((built, round))
+        })
     }
 }
 
-fn unlist(by_index: &mut PendingIndexes, index: u32, key: IpAddr) {
-    if by_index.get(&index) == Some(&key) {
-        by_index.remove(&index);
-    }
+/// What [`RoundBuilder::plan`] made of a round.
+enum Planned {
+    Nothing,
+    /// Built at once (a certificate request).
+    Now((Built, Round)),
+    /// Message 1, to build with the control lock released.
+    Later(super::released::Msg1Job),
 }
 
-impl Node {
+impl Env {
     /// Resolves `vpn` to its peer's primary VPN address if any session holds it.
-    pub(crate) fn tunnel_key(&self, vpn: IpAddr) -> IpAddr {
-        self.hostmap
-            .read()
-            .host_list(vpn)
-            .first()
-            .map_or(vpn, |h| h.vpn_addrs[0])
+    pub(crate) fn tunnel_key(&self, ctl: &Control, vpn: IpAddr) -> IpAddr {
+        ctl.hostmap
+            .first_session(vpn)
+            .and_then(|id| ctl.hostmap.entry(id))
+            .map_or(vpn, |e| e.vpn)
     }
 
     pub(crate) fn tunnel_event(
@@ -330,23 +324,24 @@ impl Node {
         brought: Brought,
         out: &mut dyn Transmit,
     ) -> Option<Pending> {
-        let entry = ctl.tunnels.entry(key);
-        let ev = super::peer::Event::Tunnel(ev);
-        self.peer_event(Some(ctl), now, key, &entry, None, ev, brought, out)
+        let mut step = super::peer_io::Step::begin(self, ctl, now, key, None, brought);
+        step.event(ctl, super::peer::Event::Tunnel(ev));
+        self.finish_step(ctl, step, out)
     }
 
-    /// Feeds `ev` handing over session `hi` (`Answered`, `Install`, `Completed`).
+    /// Feeds `ev` handing over session `hi` (`Answered`, `Install`,
+    /// `Completed`), already in the peer's cell.
     pub(crate) fn tunnel_event_on(
         &self,
         ctl: &mut Control,
         now: Now,
         key: IpAddr,
         ev: Event,
-        hi: &Arc<Session>,
+        hi: u32,
         out: &mut dyn Transmit,
     ) -> Option<Pending> {
         let brought = Brought {
-            session: Some(hi.clone()),
+            session: Some(hi),
             round: None,
         };
         self.tunnel_event_with(ctl, now, key, ev, brought, out)
@@ -360,24 +355,24 @@ impl Node {
         ctl: &mut Control,
         now: Now,
         key: IpAddr,
-        d: &Decided,
+        d: &mut Decided,
         a: Action,
-        t: Tracked,
-        gone: &mut Option<Arc<Session>>,
+        gone: &mut Option<u32>,
         out: &mut dyn Transmit,
     ) -> Option<Pending> {
-        let named = t.session;
+        let named = d.session(&a);
         #[cfg(test)]
         {
             use crate::wiretap::{SessionObs, session};
             let id = |hi: &Session| {
+                let fingerprint = hi.cs.keys().observation.2;
                 if hi.cs.initiator {
-                    (hi.local_index, hi.remote_index)
+                    (hi.local_index, hi.remote_index, fingerprint)
                 } else {
-                    (hi.remote_index, hi.local_index)
+                    (hi.remote_index, hi.local_index, fingerprint)
                 }
             };
-            match (&a, named.as_deref()) {
+            match (&a, named.and_then(|n| ctl.hostmap.get(n))) {
                 (Action::Installed(_), Some(hi)) => {
                     let expires = hi
                         .reject_at()
@@ -406,24 +401,42 @@ impl Node {
         }
         match a {
             Action::Build { tries } => {
-                let built = RoundBuilder {
+                let held = self.sync_holds(ctl, key);
+                let epoch = self.path_epoch(ctl, key);
+                // This build's number: the attempt's identity for a build
+                // committed later ([`super::released`]).
+                ctl.next_build += 1;
+                let build = ctl.next_build;
+                let msg1_rounds = ctl.tunnels.pending(key).map_or(0, |p| {
+                    p.build = build;
+                    p.msg1_rounds
+                });
+                let planned = RoundBuilder {
                     node: self,
                     now,
                     vpn: key,
                     pki: self.pki.clone(),
                     pending: &ctl.hs.by_index,
+                    hostmap: &ctl.hostmap,
                     book: &ctl.book,
                     lighthouse: &ctl.lighthouse,
-                    held: self.sync_holds(ctl, key),
-                    msg1_rounds: ctl.tunnels.pending(key, |p| p.msg1_rounds).unwrap_or(0),
+                    hs_time: &mut ctl.hs_time,
+                    stats: &mut ctl.stats,
+                    epoch,
+                    held,
+                    msg1_rounds,
                 }
-                .build(tries);
-                if let Some((_, r)) = &built
-                    && matches!(r.hello, Hello::Msg1 { .. })
-                {
-                    ctl.tunnels
-                        .pending(key, |p| p.msg1_rounds = p.msg1_rounds.saturating_add(1));
-                }
+                .plan(tries, build);
+                let built = match planned {
+                    Planned::Later(job) => {
+                        ctl.hs.by_index.reserve(job.index);
+                        ctl.released.push(super::released::Job::Msg1(Box::new(job)));
+                        // `Built` comes with the commit.
+                        return None;
+                    }
+                    Planned::Now(b) => Some(b),
+                    Planned::Nothing => None,
+                };
                 let (round, payload) = built.unzip();
                 let brought = Brought {
                     session: None,
@@ -437,38 +450,28 @@ impl Node {
                 tries,
                 scope,
             } => {
-                let snap = d.snapshot().map(|s| &**s);
-                self.send_round(ctl, now, key, snap, round, tries, scope, out);
+                self.send_round(ctl, now, key, d.snapshot(), round, tries, scope, out);
             }
             Action::Opened(index) => {
-                let cert = ctl
-                    .tunnels
-                    .with(key, |st| {
-                        st.round(index)
-                            .map(|r| matches!(r.hello, Hello::CertRequest(_)))
-                    })
-                    .flatten()
-                    .unwrap_or(false);
+                let st = ctl.tunnels.get_mut(key)?;
+                let round = st.round(index)?;
+                let cert = matches!(round.hello, Hello::CertRequest(_));
+                let ask = round.ask.as_ref().map(|(req, _)| req.id);
                 ctl.hs.by_index.insert(index, key, cert);
-                // Replace any previous companion cert-request index in `by_index`.
-                let swap = ctl.tunnels.with(key, |st| {
-                    let id = st.round(index)?.ask.as_ref().map(|(req, _)| req.id);
-                    let old = std::mem::replace(&mut st.pending()?.asked, id);
-                    Some((old, id))
-                });
-                if let Some(Some((old, id))) = swap {
-                    if let Some(old) = old {
-                        unlist(&mut ctl.hs.by_index, old, key);
+                if let Some(p) = st.pending() {
+                    if let Some(old) = std::mem::replace(&mut p.asked, ask) {
+                        ctl.hs.by_index.unlist(old, key);
                     }
-                    if let Some(id) = id {
+                    if let Some(id) = ask {
                         ctl.hs.by_index.insert(id, key, true);
                     }
                 }
+                ctl.deadline_moved();
             }
-            Action::Shut(index) => unlist(&mut ctl.hs.by_index, index, key),
+            Action::Shut(index) => ctl.hs.by_index.unlist(index, key),
             Action::Rekeying { why } => {
-                inc(&self.stats.rekeys_started);
-                match self.hostmap.by_vpn_addr(key) {
+                ctl.stats.rekeys_started += 1;
+                match ctl.hostmap.session_by_vpn(key) {
                     Some(hi) => tracing::debug!(
                         peer = %hi.peer(),
                         age = %crate::logging::Dur(now.mono.saturating_duration_since(hi.created)),
@@ -479,10 +482,10 @@ impl Node {
                 }
             }
             Action::Done { end, .. } => {
-                let payload = t.payload.unwrap_or_default();
+                let payload = d.done.take().unwrap_or_default();
                 let on = named;
                 if let Some(id) = payload.asked {
-                    unlist(&mut ctl.hs.by_index, id, key);
+                    ctl.hs.by_index.unlist(id, key);
                 }
                 match end {
                     End::GaveUp {
@@ -490,7 +493,7 @@ impl Node {
                         started,
                         rekey,
                     } => {
-                        inc(&self.stats.handshakes_timed_out);
+                        ctl.stats.handshakes_timed_out += 1;
                         if !payload.packet_store.is_empty() {
                             tracing::trace!(peer = %key, count = payload.packet_store.len(), "dropping the queued packets");
                         }
@@ -499,8 +502,8 @@ impl Node {
                             .map(|e| vec![e.addr()])
                             .unwrap_or_else(|| vec![key]);
                         let lighthouse = ctl.lighthouse.is_any_lighthouse_addr(&addrs);
-                        if lighthouse && self.heard_nothing_since(started) {
-                            self.deaf.store(true, std::sync::atomic::Ordering::Relaxed);
+                        if lighthouse && self.heard_nothing_since(ctl, started) {
+                            ctl.deaf = true;
                         }
                         events::log_unreachable(
                             &mut ctl.unreachable,
@@ -517,95 +520,95 @@ impl Node {
                     }
                     End::Elsewhere => return Some(payload),
                     End::Completed | End::Superseded => {
-                        if let Some(hi) = on
+                        if let Some(hid) = on
                             && !payload.packet_store.is_empty()
                         {
-                            tracing::trace!(peer = %hi.peer(), count = payload.packet_store.len(), "sending the queued packets");
-                            let snap = d.snap(&hi);
-                            self.flush_cached_packets(now, &hi, &snap, payload.packet_store, out);
+                            if let Some(hi) = ctl.hostmap.get(hid) {
+                                tracing::trace!(peer = %hi.peer(), count = payload.packet_store.len(), "sending the queued packets");
+                            }
+                            let snap = d.snap(ctl, hid);
+                            self.flush_cached_packets(
+                                ctl,
+                                now,
+                                hid,
+                                &snap,
+                                payload.packet_store,
+                                out,
+                            );
                         }
                     }
                 }
             }
             Action::Installed(_) => {
                 if let Some(hi) = named {
-                    self.hostmap.write().install(hi);
+                    ctl.hostmap.install(hi);
                 }
             }
             Action::Removed { why, .. } => {
-                let s = named?;
-                inc(&self.stats.tunnels_closed);
-                let primary = self
-                    .hostmap
-                    .by_vpn_addr(s.vpn_addrs[0])
-                    .is_some_and(|p| Arc::ptr_eq(&p, &s));
+                let sid = named?;
+                ctl.stats.tunnels_closed += 1;
+                let s = ctl.hostmap.get(sid)?;
+                let vpn = s.vpn_addrs[0];
+                let primary = ctl.hostmap.by_vpn_addr(vpn) == Some(sid);
                 if why == tunnel::Why::Expired {
-                    inc(&self.stats.sessions_expired);
                     tracing::debug!(peer = %s.peer(), local_index = s.local_index, primary, "session expired");
                 } else if let tunnel::Why::Invalid(_) = why {
                     tracing::info!(peer = %s.peer(), local_index = s.local_index, fingerprint = %s.cs.peer_cert.fingerprint, reason = %why, "session removed");
                 } else {
                     tracing::debug!(peer = %s.peer(), local_index = s.local_index, primary, reason = %why, "session removed");
                 }
-                self.hostmap.write().remove(&s);
+                let peer_id = s.cs.peer_id;
+                if why == tunnel::Why::Expired {
+                    ctl.stats.sessions_expired += 1;
+                }
+                ctl.hostmap.remove(sid);
                 if matches!(why, tunnel::Why::Invalid(_)) {
-                    self.firewall.flush_peer(s.cs.peer_id);
+                    self.firewall.flush_peer(peer_id);
                 }
-                if self.hostmap.by_vpn_addr(s.vpn_addrs[0]).is_none() {
-                    self.sync_peer_gone(ctl, now, s.vpn_addrs[0]);
+                if ctl.hostmap.by_vpn_addr(vpn).is_none() {
+                    self.sync_peer_gone(ctl, vpn);
                 }
-                self.settle_reply(ctl, &s);
-                *gone = Some(s);
+                self.settle_reply(ctl, sid);
+                if let Some(old) = gone.replace(sid) {
+                    ctl.hostmap.discard(old);
+                }
             }
             // The data path sends via the peer's `Snapshot`; hostmap maps VPN
-            // addresses to the peer and stays in sync under `control`.
+            // addresses to the peer and stays in sync.
             Action::Primary(_) => match named {
                 Some(hi) => {
-                    self.hostmap.write().set_primary(&hi);
-                    tracing::debug!(peer = %hi.peer(), local_index = hi.local_index, "sending on this session");
-                }
-                None => {
-                    let ours: Vec<Arc<Session>> = ctl
-                        .tunnels
-                        .with(key, |st| st.sessions().to_vec())
-                        .unwrap_or_default();
-                    let mut addrs = vec![key];
-                    if let Some(g) = gone.as_ref() {
-                        addrs.extend(g.vpn_addrs.iter().copied());
+                    ctl.hostmap.set_primary(hi);
+                    if let Some(h) = ctl.hostmap.get(hi) {
+                        tracing::debug!(peer = %h.peer(), local_index = h.local_index, "sending on this session");
                     }
-                    for s in &ours {
-                        addrs.extend(s.vpn_addrs.iter().copied());
-                    }
-                    self.hostmap.write().clear_primary(&addrs, |h| {
-                        h.vpn_addrs[0] == key || ours.iter().any(|s| std::ptr::eq(&**s, h))
-                    });
                 }
+                None => ctl.hostmap.clear_primary(key),
             },
             // Carried by the peer's `Snapshot` (`PeerState`).
             Action::Top(_) => {}
             Action::Test(_) => {
                 let hi = named?;
                 let mut buf = vec![0u8; 128];
-                self.send_test_request(now, &hi, &d.snap(&hi), &mut buf, out);
+                let snap = d.snap(ctl, hi);
+                self.send_test_request(ctl, now, hi, &snap, &mut buf, out);
             }
             Action::Keepalive(_) => {
                 let hi = named?;
-                tracing::trace!(peer = %hi.peer(), "sending a keepalive");
+                if let Some(h) = ctl.hostmap.get(hi) {
+                    tracing::trace!(peer = %h.peer(), "sending a keepalive");
+                }
                 let mut buf = vec![0u8; 128];
-                self.send_keepalive(now, &hi, &d.snap(&hi), &mut buf, out);
+                let snap = d.snap(ctl, hi);
+                self.send_keepalive(ctl, now, hi, &snap, &mut buf, out);
             }
             Action::Dead { disarm } => {
-                let timers = ctl
-                    .tunnels
-                    .map
-                    .get(&key)
-                    .and_then(|e| e.with(|st| st.shared.as_ref().map(|s| s.timers.clone())));
-                if let Some(t) = timers {
+                let t = ctl.hostmap.shared_mut(key).map(|s| &mut s.timers);
+                if let Some(t) = t {
                     if disarm {
-                        // Only disarm the exact arming this step judged, preserving
-                        // any newer arming from concurrent traffic.
-                        debug_assert!(d.dead.is_some(), "the timer fired unread");
-                        if let Some(armed) = d.dead {
+                        // Only disarm the exact arming this step judged,
+                        // preserving any newer arming.
+                        debug_assert!(d.facts.dead_since.is_some(), "the timer fired unread");
+                        if let Some(armed) = d.facts.dead_since {
                             t.disarm(armed);
                         }
                         match t.last_rx() {
@@ -623,16 +626,24 @@ impl Node {
                 // starts clean. `Down` fires iff no session remains
                 // (`slot_safety`), and clearing traffic timestamps after `Down`
                 // is permitted by the calmness environment (`calm_env`).
-                if let Some(e) = ctl.tunnels.map.get(&key) {
-                    e.with(|st| st.shared = None);
-                }
-                let hi = gone.take()?;
-                hi.timers.reset_dead();
-                let last = self.hostmap.read().host_list(hi.vpn_addrs[0]).is_empty();
+                let up_since = ctl
+                    .hostmap
+                    .held_mut(key)
+                    .and_then(|d| d.shared.take())
+                    .and_then(|sh| sh.up_since());
+                ctl.hostmap.prune(key);
+                let hid = gone.take()?;
+                let addrs = ctl.hostmap.get(hid).map(|h| h.vpn_addrs.clone());
+                let last = addrs
+                    .as_ref()
+                    .is_some_and(|a| ctl.hostmap.first_session(a[0]).is_none());
                 if last {
-                    self.log_tunnel_down(ctl, now, &hi, why);
-                    ctl.lighthouse.delete_vpn_addrs(&hi.vpn_addrs);
+                    self.log_tunnel_down(ctl, now, hid, up_since, why);
+                    if let Some(a) = &addrs {
+                        ctl.lighthouse.delete_vpn_addrs(a);
+                    }
                 }
+                ctl.hostmap.discard(hid);
             }
         }
         None
@@ -652,34 +663,30 @@ impl Node {
         scope: Scope,
         out: &mut dyn Transmit,
     ) {
-        let lighthouse = &mut ctl.lighthouse;
         // Every destination gets its first datagrams (head, certificate
         // requests) before any gets a tail, so a tail never overtakes its
         // head on the same path and heads reach every path promptly.
-        let Some(Some(((firsts, second), remotes))) = ctl.tunnels.with(vpn, |st| {
-            let r = st.round(round)?;
-            let mut firsts = vec![r.first.clone()];
-            firsts.extend(r.ask.as_ref().map(|(_, msg)| msg.clone()));
-            let second = r.second.clone();
-            let p = st.pending()?;
-            let remotes = p
-                .remotes
-                .get_or_insert_with(|| lighthouse.query_cache(&[vpn]))
-                .clone();
-            Some(((firsts, second), remotes))
-        }) else {
+        let Some(st) = ctl.tunnels.get_mut(vpn) else {
             return;
         };
-        let primary = snap.and_then(|s| s.primary.as_ref());
+        let Some(r) = st.round(round) else { return };
+        let mut firsts = vec![r.first.clone()];
+        firsts.extend(r.ask.as_ref().map(|(_, msg)| msg.clone()));
+        let second = r.second.clone();
+        let Some(p) = st.pending() else { return };
+        let remotes = p.remotes.get_or_insert_with(|| vec![vpn]).clone();
+        let primary = snap.and_then(|s| s.primary);
         let level = self.sending_level(&ctl.book, vpn, now);
         let remote = snap.and_then(|s| s.direct());
         let remote_addrs = match round_direct(level, scope, primary.is_some(), remote) {
             Direct::Nowhere => Vec::new(),
             Direct::To(r) => vec![r],
             Direct::Known { remembered } => {
-                let mut a = remotes.copy_addrs();
+                let mut a = ctl.lighthouse.remote_addrs(&remotes);
                 if let (true, Some(hi)) = (remembered, primary) {
-                    let mine = hi.with_path(|m| m.remembered()).unwrap_or_default();
+                    let mine = self
+                        .with_path(ctl, hi.id, |m| m.remembered())
+                        .unwrap_or_default();
                     a.extend(mine.into_iter().flatten());
                     super::path::sort_addrs(&mut a);
                 }
@@ -687,7 +694,7 @@ impl Node {
             }
         };
         let n = tries;
-        let hint = ctl.tunnels.pending(vpn, |p| {
+        let hint = ctl.tunnels.pending(vpn).is_some_and(|p| {
             p.last_remotes = remote_addrs.clone();
             let hint = n as i64 >= super::handshake_mgr::PSK_HINT_AFTER
                 && !p.hinted
@@ -695,7 +702,7 @@ impl Node {
             p.hinted |= hint;
             hint
         });
-        if hint == Some(true) {
+        if hint {
             crate::rate_limited!(
                 INFO,
                 now.mono,
@@ -703,7 +710,7 @@ impl Node {
                 "no answer to handshakes yet; if the peer is up, check that it uses the same pre-shared keys (compare the network ids), that it speaks our protocol version, that its overlay address is the one we have for it, and that both clocks are right (a peer drops a handshake stamped more than 5 minutes from its own clock)",
                 peer = %vpn,
                 attempts = n,
-                network_id = %self.network_id()
+                network_id = %self.pki.credential.psks.network_id()
             );
         }
         let settings = &self.settings;
@@ -714,13 +721,12 @@ impl Node {
             }
         }
         tracing::debug!(peer = %vpn, attempt = n, to = %List(&remote_addrs), rekey = scope == Scope::Remote, "handshake sent");
-        let relays = self.relays_for(&remotes.vpn_addrs());
+        let relays = self.relays_for(&ctl.lighthouse.remote_vpn_addrs(&remotes));
         let mut hops = Vec::new();
         let prior = ctl
             .tunnels
-            .pending(vpn, |p| {
-                std::mem::replace(&mut p.last_relays, relays.clone())
-            })
+            .pending(vpn)
+            .map(|p| std::mem::replace(&mut p.last_relays, relays.clone()))
             .unwrap_or_default();
         if !relays.is_empty() {
             if relays != prior {
@@ -730,15 +736,14 @@ impl Node {
                 if relay == vpn || self.pki.state.is_vpn_addr(relay) {
                     continue;
                 }
-                match self.relay_hop(relay, now.mono) {
+                match self.relay_hop(ctl, relay, now.mono) {
                     Some(via) => {
-                        let via_hi = via.hop(now.mono).expect("a hop");
                         for msg in &firsts {
-                            self.send_via(now, &via, via_hi, vpn, msg, out);
+                            self.send_via(ctl, now, &via, vpn, msg, out);
                         }
                         hops.push(via);
                     }
-                    None => self.queue_relay_connect(now, relay),
+                    None => self.queue_relay_connect(ctl, now, relay),
                 }
             }
         }
@@ -747,8 +752,7 @@ impl Node {
                 out.send_udp(*addr, tail);
             }
             for via in &hops {
-                let via_hi = via.hop(now.mono).expect("a hop");
-                self.send_via(now, via, via_hi, vpn, tail, out);
+                self.send_via(ctl, now, via, vpn, tail, out);
             }
         }
     }
@@ -756,20 +760,26 @@ impl Node {
     pub(crate) fn tunnels_tick(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
         ctl.tunnels.timer.advance(now.mono);
         let mut due = Vec::new();
-        while let Some(k) = ctl.tunnels.timer.purge() {
-            if !due.contains(&k) {
+        let mut seen = std::collections::HashSet::new();
+        while ctl.timer_left > 0
+            && let Some(k) = ctl.tunnels.timer.purge()
+        {
+            if seen.insert(k) {
                 due.push(k);
+                ctl.timer_left -= 1;
             }
         }
         for k in due {
             if ctl
                 .tunnels
-                .with(k, |st| st.peer.tunnel().next_wake())
-                .flatten()
+                .get(k)
+                .and_then(|st| st.peer.tunnel().next_wake())
                 .is_some_and(|w| w <= now.mono)
             {
                 self.tunnel_event(ctl, now, k, Event::Tick, out);
             }
+            // Peer by peer (see `Env::timeout`).
+            ctl.hostmap.release();
         }
     }
 
@@ -783,15 +793,16 @@ impl Node {
             .map
             .iter()
             .filter(|(k, _)| only.is_none_or(|o| o == **k))
-            .filter_map(|(k, e)| {
-                e.with(|st| {
-                    let m = st.peer.tunnel();
-                    m.attempting().then(|| {
-                        let remotes = st.payload().and_then(|p| p.remotes.as_ref());
-                        (m.open_round(), remotes.map(|r| r.copy_addrs()))
-                    })
+            .filter_map(|(k, st)| {
+                let m = st.peer.tunnel();
+                m.attempting().then(|| {
+                    let remotes = st.payload().and_then(|p| p.remotes.as_ref());
+                    (
+                        *k,
+                        m.open_round(),
+                        remotes.map(|r| ctl.lighthouse.remote_addrs(r)),
+                    )
                 })
-                .map(|(round, addrs)| (*k, round, addrs))
             })
             .map(|(k, round, addrs)| HostSummary {
                 vpn_addrs: vec![k],

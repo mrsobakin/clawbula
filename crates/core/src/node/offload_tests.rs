@@ -1,7 +1,7 @@
-//! `Worker::handle_tun_segments`: TSO/USO superpackets from the TUN.
+//! TUN segmentation: TSO/USO
+//! superpackets from the TUN.
 
 use std::net::IpAddr;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::sim::{Ca, Sim, node_cfg};
@@ -94,9 +94,13 @@ fn establish(sim: &mut Sim, a: usize, b: usize) {
     sim.nodes[b].take_tun();
 }
 
+/// Whether the sink lends its buffers: segments sealed into them, or
+/// through the lane's scratch.
+const MODES: [bool; 2] = [false, true];
+
 #[test]
 fn superpacket_segments_arrive_in_order() {
-    for lend in [false, true] {
+    for lend in MODES {
         for (proto, pay, size) in [
             (GsoProto::Tcp, 20_000, 1260),
             (GsoProto::Udp, 5000, 1200),
@@ -121,7 +125,7 @@ fn superpacket_segments_arrive_in_order() {
 
 #[test]
 fn padded_segments_stay_of_one_size() {
-    for lend in [false, true] {
+    for lend in MODES {
         let (mut sim, a, b) = pair_of("[obfuscation]\npad_data = [50, 400]\n", "");
         establish(&mut sim, a, b);
         if lend {
@@ -164,8 +168,9 @@ fn decrypted_packets_carry_sort_keys() {
     );
     let old = keys[0].epoch;
     sim.restart(b);
-    sim.node(a)
-        .close_tunnel(sim.now, ip("10.0.0.2"), &mut super::sim::Sink::default());
+    let now = sim.now;
+    sim.node_mut(a)
+        .close_tunnel(now, ip("10.0.0.2"), &mut super::sim::Sink::default());
     assert!(sim.ping_pong(a, b, 1, 2));
     assert!(sim.nodes[b].out.keys.iter().all(|k| k.epoch > old));
 }
@@ -192,13 +197,7 @@ fn superpacket_before_handshake_caches_every_segment() {
     sim.advance(Duration::from_millis(300), Duration::from_millis(100));
     assert!(sim.tunnel(a, b));
     assert_eq!(sim.nodes[b].take_tun(), expected(&p, sp));
-    assert_eq!(
-        sim.node(a)
-            .stats
-            .cached_packets_sent
-            .load(Ordering::Relaxed),
-        4
-    );
+    assert_eq!(sim.node(a).stats().cached_packets_sent, 4);
 }
 
 #[test]
@@ -209,7 +208,7 @@ fn superpacket_firewall_runs_once() {
     let (p, sp) = superpacket(GsoProto::Tcp, 5000, 1000, 81);
     sim.send_tun_segments(a, &p, sp);
     assert!(sim.nodes[b].take_tun().is_empty());
-    assert_eq!(sim.node(b).stats.fw_drops_in.load(Ordering::Relaxed), 5);
+    assert_eq!(sim.node(b).stats().fw_drops_in, 5);
 
     let fw_a = "[firewall]\noutbound = [{ port = 80, proto = \"tcp\", host = \"any\" }, { port = \"any\", proto = \"udp\", host = \"any\" }]\ninbound = [{ port = \"any\", proto = \"any\", host = \"any\" }]\n";
     let (mut sim, a, b) = pair("");
@@ -219,5 +218,27 @@ fn superpacket_firewall_runs_once() {
     establish(&mut sim, a, b);
     sim.send_tun_segments(a, &p, sp);
     assert!(sim.nodes[b].take_tun().is_empty());
-    assert_eq!(sim.node(a).stats.fw_drops_out.load(Ordering::Relaxed), 1);
+    assert_eq!(sim.node(a).stats().fw_drops_out, 1);
+}
+
+/// A superpacket planned while the session's counter runs out reserves (and
+/// seals) only the segments that still have one.
+#[test]
+fn a_superpacket_reserves_only_the_counters_left() {
+    let (mut sim, a, b) = pair("");
+    establish(&mut sim, a, b);
+    let limit = super::conn_state::REJECT_AFTER;
+    let hid = sim.node(a).tunnel(ip("10.0.0.2")).unwrap().local_index;
+    sim.node_mut(a)
+        .hostmap_mut()
+        .get_mut(hid)
+        .unwrap()
+        .cs
+        .set_message_counter(limit - 3);
+    let (p, sp) = superpacket(GsoProto::Tcp, 5000, 1000, 80);
+    sim.send_tun_segments(a, &p, sp);
+    let want = expected(&p, sp);
+    assert_eq!(want.len(), 5);
+    assert_eq!(sim.nodes[b].take_tun(), want[..2].to_vec());
+    assert_eq!(sim.node(a).stats().tx_exhausted, 1);
 }

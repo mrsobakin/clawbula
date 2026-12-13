@@ -59,9 +59,8 @@ fn hosts(ca: &Ca, n: usize, nb: u64) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn stat(sim: &Sim, i: usize, f: fn(&super::Stats) -> &std::sync::atomic::AtomicU64) -> u64 {
-    let s = &sim.node(i).stats;
-    s.get(f(s))
+fn stat(sim: &Sim, i: usize, f: fn(&super::Stats) -> &u64) -> u64 {
+    *f(sim.node(i).stats())
 }
 
 fn bundle(cas: &[&Ca]) -> Vec<u8> {
@@ -76,11 +75,11 @@ fn bundle(cas: &[&Ca]) -> Vec<u8> {
 fn ask_digests(sim: &mut Sim, i: usize, peer: IpAddr) {
     sim.with_node(i, |n, now, out| {
         let hi = n
-            .hostmap
+            .hostmap()
             .by_vpn_addr(peer)
             .expect("a session with the peer");
         let mut buf = vec![0u8; 9000];
-        n.send_test_request(now, &hi, &hi.path.load(), &mut buf, out);
+        n.send_test_request(now, hi, &mut buf, out);
     });
 }
 
@@ -172,7 +171,7 @@ impl Net {
         let pki = self.sim.node(i).pki.clone();
         let v = crate::book::verify_for_book(pki.state.ca_pool(), cert.clone()).unwrap();
         self.sim.with_node(i, |n, now, out| {
-            n.with_control(|c| n.merge_offered(c, now, v, out))
+            n.with_control(|e, c| e.merge_offered(c, now, v, out))
         });
     }
 
@@ -255,7 +254,7 @@ fn a_large_book_syncs_in_paced_pages() {
         "pacing was needed"
     );
     assert_eq!(stat(&net.sim, l, |s| &s.replies_limited), 0);
-    assert_eq!(net.sim.node(a).with_sync(|s| s.walks_failed), 0);
+    assert_eq!(net.sim.node(a).read_sync(|s| s.walks_failed), 0);
 }
 
 #[test]
@@ -317,7 +316,7 @@ fn a_lost_request_is_retried_from_the_same_cursor() {
     // from the top).
     assert_eq!(lists, 2);
     assert_eq!(tap.count(addr_a, Inner::BookList), 5);
-    assert_eq!(net.sim.node(a).with_sync(|s| s.walks_failed), 0);
+    assert_eq!(net.sim.node(a).read_sync(|s| s.walks_failed), 0);
 }
 
 #[test]
@@ -333,12 +332,13 @@ fn an_unanswered_walk_gives_up_and_backs_off() {
     net.sim.tick();
     net.sim.advance(RETRY_AFTER * (MAX_RETRIES + 1), ms(100));
     assert_eq!(tap.count(addr_a, Inner::BookList), 1 + MAX_RETRIES as usize);
-    assert_eq!(net.sim.node(a).with_sync(|s| s.walks_failed), 1);
+    assert_eq!(net.sim.node(a).read_sync(|s| s.walks_failed), 1);
     let peer = net.lh;
-    let backoff = net.sim.node(a).with_sync(|s| {
+    let now = net.sim.now.mono;
+    let backoff = net.sim.node(a).read_sync(|s| {
         s.active.is_none()
             && s.backoff
-                .get(&peer, net.sim.now.mono)
+                .get(&peer, now)
                 .is_some_and(|(_, d)| *d == BACKOFF_MIN)
     });
     assert!(backoff);
@@ -358,20 +358,20 @@ fn a_lighthouse_preempts_a_walk_against_a_peer() {
     let (vp, lh) = (ip("10.0.0.2"), net.lh);
     let block = |d: u8| vec![(id, [d; 12])];
     net.sim.with_node(a, |n, now, out| {
-        let hp = n.hostmap.by_vpn_addr(vp).unwrap();
-        n.on_book_block(now, &hp, &block(1), out);
+        let hp = n.hostmap().by_vpn_addr(vp).unwrap();
+        n.on_book_block(now, hp, &block(1), out);
     });
     assert_eq!(
         net.sim
             .node(a)
-            .with_sync(|s| s.active.as_ref().map(|w| (w.peer, w.is_lh))),
+            .read_sync(|s| s.active.as_ref().map(|w| (w.peer, w.is_lh))),
         Some((vp, false))
     );
     net.sim.with_node(a, |n, now, out| {
-        let hl = n.hostmap.by_vpn_addr(lh).unwrap();
-        n.on_book_block(now, &hl, &block(2), out);
+        let hl = n.hostmap().by_vpn_addr(lh).unwrap();
+        n.on_book_block(now, hl, &block(2), out);
     });
-    let (active, pending) = net.sim.node(a).with_sync(|s| {
+    let (active, pending) = net.sim.node_mut(a).with_sync(|s| {
         (
             s.active.as_ref().map(|w| (w.peer, w.is_lh, w.target)),
             s.pending.iter().copied().collect::<Vec<_>>(),
@@ -381,10 +381,10 @@ fn a_lighthouse_preempts_a_walk_against_a_peer() {
     assert_eq!(pending, vec![(vp, id, [1; 12])]);
     // Another peer's mismatch while a lighthouse walks only queues.
     net.sim.with_node(a, |n, now, out| {
-        let hp = n.hostmap.by_vpn_addr(vp).unwrap();
-        n.on_book_block(now, &hp, &block(3), out);
+        let hp = n.hostmap().by_vpn_addr(vp).unwrap();
+        n.on_book_block(now, hp, &block(3), out);
     });
-    let (active, pending) = net.sim.node(a).with_sync(|s| {
+    let (active, pending) = net.sim.node_mut(a).with_sync(|s| {
         (
             s.active.as_ref().map(|w| w.peer),
             s.pending.iter().copied().collect::<Vec<_>>(),
@@ -754,10 +754,10 @@ fn rogue() -> (Net, usize, usize, IpAddr) {
 fn start_walk(net: &mut Net, a: usize, vp: IpAddr) -> (u32, CaId) {
     let id = net.ca.ca.cert.ca_id();
     net.sim.with_node(a, |n, now, out| {
-        let hp = n.hostmap.by_vpn_addr(vp).unwrap();
-        n.on_book_block(now, &hp, &[(id, [7; 12])], out);
+        let hp = n.hostmap().by_vpn_addr(vp).unwrap();
+        n.on_book_block(now, hp, &[(id, [7; 12])], out);
     });
-    net.sim.node(a).with_sync(|s| {
+    net.sim.node_mut(a).with_sync(|s| {
         let w = s.active.as_ref().expect("walking");
         assert_eq!(w.peer, vp);
         (w.req_id, w.ca_id)
@@ -767,10 +767,10 @@ fn start_walk(net: &mut Net, a: usize, vp: IpAddr) -> (u32, CaId) {
 /// Hands `a` a message from `p`.
 fn from_peer(net: &mut Net, a: usize, vp: IpAddr, kind: Inner, body: &[u8]) {
     net.sim.with_node(a, |n, now, out| {
-        let hp = n.hostmap.by_vpn_addr(vp).unwrap();
+        let hp = n.hostmap().by_vpn_addr(vp).unwrap();
         match kind {
-            Inner::BookSummary => n.on_book_summary(now, &hp, body, out),
-            Inner::BookCerts => n.on_book_certs(now, &hp, body, out),
+            Inner::BookSummary => n.on_book_summary(now, hp, body, out),
+            Inner::BookCerts => n.on_book_certs(now, hp, body, out),
             _ => unreachable!(),
         }
     });
@@ -780,7 +780,7 @@ fn backoff_of(net: &Net, a: usize, vp: IpAddr) -> Option<Duration> {
     let now = net.sim.now.mono;
     net.sim
         .node(a)
-        .with_sync(|s| s.backoff.get(&vp, now).map(|(_, d)| *d))
+        .read_sync(|s| s.backoff.get(&vp, now).map(|(_, d)| *d))
 }
 
 fn summary(req_id: u32, ca_id: CaId, entries: Vec<SummaryEntry>, more: bool) -> Vec<u8> {
@@ -820,15 +820,15 @@ fn a_listing_out_of_order_aborts_and_backs_off_exponentially() {
             false,
         );
         from_peer(&mut net, a, vp, Inner::BookSummary, &body);
-        assert!(net.sim.node(a).with_sync(|s| s.active.is_none()));
+        assert!(net.sim.node(a).read_sync(|s| s.active.is_none()));
         assert_eq!(backoff_of(&net, a, vp), Some(expect));
         // Backed off: a mismatch from `p` starts nothing.
         let id = net.ca.ca.cert.ca_id();
         net.sim.with_node(a, |n, now, out| {
-            let hp = n.hostmap.by_vpn_addr(vp).unwrap();
-            n.on_book_block(now, &hp, &[(id, [8; 12])], out);
+            let hp = n.hostmap().by_vpn_addr(vp).unwrap();
+            n.on_book_block(now, hp, &[(id, [8; 12])], out);
         });
-        assert!(net.sim.node(a).with_sync(|s| s.active.is_none()));
+        assert!(net.sim.node(a).read_sync(|s| s.active.is_none()));
         net.sim.advance(expect, secs(1));
         expect *= 2;
     }
@@ -836,11 +836,11 @@ fn a_listing_out_of_order_aborts_and_backs_off_exponentially() {
     let (req, id) = start_walk(&mut net, a, vp);
     let body = summary(req ^ 1, id, vec![], false);
     from_peer(&mut net, a, vp, Inner::BookSummary, &body);
-    assert!(net.sim.node(a).with_sync(|s| s.active.is_some()));
+    assert!(net.sim.node(a).read_sync(|s| s.active.is_some()));
     // An empty page that claims more is a violation too.
     let body = summary(req, id, vec![], true);
     from_peer(&mut net, a, vp, Inner::BookSummary, &body);
-    assert!(net.sim.node(a).with_sync(|s| s.active.is_none()));
+    assert!(net.sim.node(a).read_sync(|s| s.active.is_none()));
     assert_eq!(backoff_of(&net, a, vp), Some(expect));
 }
 
@@ -850,9 +850,9 @@ fn walk_to_get(net: &mut Net, a: usize, vp: IpAddr, addr: &str, nb: i64) -> (u32
     let (req, id) = start_walk(net, a, vp);
     let body = summary(req, id, vec![entry(addr, nb)], false);
     from_peer(net, a, vp, Inner::BookSummary, &body);
-    net.sim.node(a).with_sync(|s| {
+    net.sim.node_mut(a).with_sync(|s| {
         let w = s.active.as_ref().expect("fetching");
-        assert_eq!(w.in_flight, vec![ip(addr)]);
+        assert_eq!(w.requested().collect::<Vec<_>>(), vec![ip(addr)]);
         (w.req_id, w.ca_id)
     })
 }
@@ -886,10 +886,10 @@ fn bad_certificate_answers_abort_the_walk() {
         assert!(net.sim.ping_pong(a, p, 1, 2));
         let (req, id) = walk_to_get(&mut net, a, vp, "10.1.0.1", nb as i64);
         from_peer(&mut net, a, vp, Inner::BookCerts, &certs(req, id, &ders));
-        assert!(net.sim.node(a).with_sync(|s| s.active.is_none()), "{why}");
+        assert!(net.sim.node(a).read_sync(|s| s.active.is_none()), "{why}");
         failed += 1;
         assert_eq!(
-            net.sim.node(a).with_sync(|s| s.walks_failed),
+            net.sim.node(a).read_sync(|s| s.walks_failed),
             failed,
             "{why}"
         );
@@ -910,8 +910,8 @@ fn bad_certificate_answers_abort_the_walk() {
     assert!(net.sim.ping_pong(a, p, 1, 2));
     let (req, id) = walk_to_get(&mut net, a, vp, "10.1.0.1", nb as i64);
     from_peer(&mut net, a, vp, Inner::BookCerts, &certs(req, id, &[&good]));
-    assert!(net.sim.node(a).with_sync(|s| s.active.is_none()));
-    assert_eq!(net.sim.node(a).with_sync(|s| s.walks_failed), failed);
+    assert!(net.sim.node(a).read_sync(|s| s.active.is_none()));
+    assert_eq!(net.sim.node(a).read_sync(|s| s.walks_failed), failed);
     assert!(
         net.sim
             .node(a)
@@ -929,11 +929,12 @@ fn an_empty_answer_marks_an_address_gone() {
     let (req, id) = walk_to_get(&mut net, a, vp, "10.1.0.1", nb);
     from_peer(&mut net, a, vp, Inner::BookCerts, &certs(req, id, &[&[]]));
     // Nothing new: no_news for the digest.
-    let (active, failed, no_news) = net.sim.node(a).with_sync(|s| {
+    let now = net.sim.now.mono;
+    let (active, failed, no_news) = net.sim.node(a).read_sync(|s| {
         (
             s.active.is_some(),
             s.walks_failed,
-            s.no_news.get(&(vp, id), net.sim.now.mono).copied(),
+            s.no_news.get(&(vp, id), now).copied(),
         )
     });
     assert!(!active && failed == 0);
@@ -948,13 +949,13 @@ fn no_news_suppresses_the_same_digest_until_it_expires_or_the_session_ends() {
     net.sim.drop_fn = None;
     let mine = digest(&net.sim, a, &net.ca);
     assert_eq!(mine, digest(&net.sim, p, &net.ca));
-    let walks = |net: &Net| net.sim.node(a).with_sync(|s| s.walks_done + s.walks_failed);
+    let walks = |net: &Net| net.sim.node(a).read_sync(|s| s.walks_done + s.walks_failed);
     // Walks `a` against `p` for digest `d`: how many walks ran.
     let walk = |net: &mut Net, d| {
         let before = walks(net);
         net.sim.with_node(a, |n, now, out| {
-            let hp = n.hostmap.by_vpn_addr(vp).unwrap();
-            n.on_book_block(now, &hp, &[(id, d)], out);
+            let hp = n.hostmap().by_vpn_addr(vp).unwrap();
+            n.on_book_block(now, hp, &[(id, d)], out);
         });
         walks(net) - before
     };
@@ -962,7 +963,7 @@ fn no_news_suppresses_the_same_digest_until_it_expires_or_the_session_ends() {
         let now = net.sim.now.mono;
         net.sim
             .node(a)
-            .with_sync(|s| s.no_news.get(&(vp, id), now).copied())
+            .read_sync(|s| s.no_news.get(&(vp, id), now).copied())
     };
     assert_eq!(walk(&mut net, [7; 12]), 1, "walked and finished");
     assert_eq!(suppressed(&net), Some([7; 12]));
@@ -993,7 +994,7 @@ fn no_news_suppresses_the_same_digest_until_it_expires_or_the_session_ends() {
 
 #[test]
 fn requests_are_rate_limited_and_certificates_taken_only_as_answers() {
-    let (net, a, _, vp) = rogue();
+    let (mut net, a, _, vp) = rogue();
     let id = net.ca.ca.cert.ca_id();
     let mut body = Vec::new();
     BookList {
@@ -1003,17 +1004,17 @@ fn requests_are_rate_limited_and_certificates_taken_only_as_answers() {
     }
     .encode(&mut body);
     let mut sink = Sink::default();
-    let node = net.sim.node(a).clone();
     let now = net.sim.now;
-    let hp = node.hostmap.by_vpn_addr(vp).unwrap();
+    let node = net.sim.node_mut(a);
+    let hp = node.hostmap().by_vpn_addr(vp).unwrap();
     let mut buf = vec![0u8; 2048];
-    let before = node.stats.get(&node.stats.replies_limited);
+    let before = node.stats().get(&node.stats().replies_limited);
     for _ in 0..200 {
-        node.answer_book_list(now, &hp, &body, &mut buf, &mut sink);
+        node.answer_book_list(now, hp, &body, &mut buf, &mut sink);
     }
     assert!(!sink.udp.is_empty());
     assert_eq!(
-        node.stats.get(&node.stats.replies_limited) - before,
+        node.stats().get(&node.stats().replies_limited) - before,
         200 - BOOK_RATE.burst
     );
     // An unknown CA id is dropped silently (and still costs a token).
@@ -1026,28 +1027,28 @@ fn requests_are_rate_limited_and_certificates_taken_only_as_answers() {
         after: Cursor::START,
     }
     .encode(&mut unknown);
-    node.answer_book_list(later, &hp, &unknown, &mut buf, &mut sink);
+    node.answer_book_list(later, hp, &unknown, &mut buf, &mut sink);
     assert!(sink.udp.is_empty());
-    node.answer_book_list(later, &hp, &body, &mut buf, &mut sink);
+    node.answer_book_list(later, hp, &body, &mut buf, &mut sink);
     assert!(!sink.udp.is_empty(), "witness: a known CA is answered");
     // `BookCerts` is taken only as the answer to the walk's in-flight
     // `BookGet`: unsolicited, it is dropped before any signature check
     // (a forged one counts nothing invalid) and merges nothing.
     let nb = net.ca.not_before;
-    let invalid = || node.stats.get(&node.stats.rx_invalid);
+    let invalid = |node: &super::Node| node.stats().get(&node.stats().rx_invalid);
     let good = sign(&net.ca, "z", ip("10.1.0.9"), nb + 1, new_key()).marshal();
     let mut forged = good.clone();
     let n = forged.len();
     forged[n - 1] ^= 1;
-    let inv = invalid();
+    let inv = invalid(node);
     for der in [&good, &forged] {
         for req in [0, 1, 0xFFFF_FFFF] {
             let mut push = Vec::new();
             encode_certs(&mut push, req, id, [&der[..]]);
-            node.on_book_certs(later, &hp, &push, &mut sink);
+            node.on_book_certs(later, hp, &push, &mut sink);
         }
     }
-    assert_eq!(invalid(), inv);
+    assert_eq!(invalid(node), inv);
     assert!(node.book_snapshot().get(id, ip("10.1.0.9")).is_none());
 }
 
@@ -1067,9 +1068,9 @@ fn a_certificate_answer_is_taken_once() {
         Inner::BookSummary,
         &summary(req, id, entries, false),
     );
-    let first = net.sim.node(a).with_sync(|s| {
+    let first = net.sim.node_mut(a).with_sync(|s| {
         let w = s.active.as_ref().expect("fetching");
-        assert_eq!(w.in_flight.len(), 8);
+        assert_eq!(w.requested().len(), 8);
         w.req_id
     });
     let ders: Vec<Vec<u8>> = addrs[..8]
@@ -1081,14 +1082,19 @@ fn a_certificate_answer_is_taken_once() {
     let n = encode_certs(&mut answer, first, id, refs.iter().copied());
     assert!(n >= 1);
     from_peer(&mut net, a, vp, Inner::BookCerts, &answer);
-    let (second, done) = net.sim.node(a).with_sync(|s| {
+    let (second, done) = net.sim.node_mut(a).with_sync(|s| {
         let w = s.active.as_ref().expect("still fetching");
         (w.req_id, w.want.len())
     });
     assert_ne!(second, first, "the walk moved on to a fresh request");
     // A copy of the answer already taken (and a forged one) is dropped
     // before any signature check: nothing invalid, the walk unchanged.
-    let invalid = |net: &Net| net.sim.node(a).stats.get(&net.sim.node(a).stats.rx_invalid);
+    let invalid = |net: &Net| {
+        net.sim
+            .node(a)
+            .stats()
+            .get(&net.sim.node(a).stats().rx_invalid)
+    };
     let inv = invalid(&net);
     from_peer(&mut net, a, vp, Inner::BookCerts, &answer);
     let mut forged = answer.clone();
@@ -1096,7 +1102,7 @@ fn a_certificate_answer_is_taken_once() {
     forged[l - 1] ^= 1;
     from_peer(&mut net, a, vp, Inner::BookCerts, &forged);
     assert_eq!(invalid(&net), inv);
-    net.sim.node(a).with_sync(|s| {
+    net.sim.node_mut(a).with_sync(|s| {
         let w = s.active.as_ref().expect("still fetching");
         assert_eq!((w.req_id, w.want.len(), s.walks_failed), (second, done, 0));
     });
@@ -1141,11 +1147,11 @@ fn a_walk_that_made_progress_ends_without_a_backoff() {
             let req = net
                 .sim
                 .node(a)
-                .with_sync(|s| s.active.as_ref().unwrap().req_id);
+                .read_sync(|s| s.active.as_ref().unwrap().req_id);
             from_peer(&mut net, a, vp, Inner::BookCerts, &certs(req, id, &[&good]));
         }
         let now = net.sim.now.mono;
-        let changed = net.sim.node(a).with_sync(|s| {
+        let changed = net.sim.node_mut(a).with_sync(|s| {
             let w = s.active.as_mut().expect("still walking");
             if timeout {
                 w.deadline = now + ms(500);
@@ -1160,7 +1166,7 @@ fn a_walk_that_made_progress_ends_without_a_backoff() {
         let (active, failed) = net
             .sim
             .node(a)
-            .with_sync(|s| (s.active.is_some(), s.walks_failed));
+            .read_sync(|s| (s.active.is_some(), s.walks_failed));
         assert!(!active && failed == 1, "{progress} {timeout}");
         let expect = (!progress).then_some(BACKOFF_MIN * 2);
         assert_eq!(backoff_of(&net, a, vp), expect, "{progress} {timeout}");
@@ -1174,15 +1180,15 @@ fn backed_off_peers_do_not_hold_the_pending_queue() {
     let lh = net.lh;
     let block = |net: &mut Net, peer: IpAddr, d: u8| {
         net.sim.with_node(a, |n, now, out| {
-            let h = n.hostmap.by_vpn_addr(peer).unwrap();
-            n.on_book_block(now, &h, &[(id, [d; 12])], out);
+            let h = n.hostmap().by_vpn_addr(peer).unwrap();
+            n.on_book_block(now, h, &[(id, [d; 12])], out);
         });
     };
     // A walk against the lighthouse runs; `p`'s mismatch queues.
     block(&mut net, lh, 2);
     block(&mut net, vp, 3);
     let now = net.sim.now.mono;
-    let pending = net.sim.node(a).with_sync(|s| {
+    let pending = net.sim.node_mut(a).with_sync(|s| {
         // Both peers back off, and a lighthouse entry waits too.
         for peer in [vp, lh] {
             s.backoff
@@ -1195,7 +1201,7 @@ fn backed_off_peers_do_not_hold_the_pending_queue() {
     // The lighthouse walk gives up: `p`'s backed-off entry is dropped, the
     // lighthouse's waits for its backoff.
     net.sim.advance(RETRY_AFTER * (MAX_RETRIES + 1), ms(100));
-    let (active, pending) = net.sim.node(a).with_sync(|s| {
+    let (active, pending) = net.sim.node_mut(a).with_sync(|s| {
         (
             s.active.is_some(),
             s.pending.iter().copied().collect::<Vec<_>>(),
@@ -1220,21 +1226,19 @@ fn a_superseded_lighthouse_cannot_mark_a_ca_synced() {
     let newer = sign(&net.ca, "lh", lh, cert_l.not_before() + 5, new_key());
     let v = crate::book::verify_for_book(net.sim.node(a).pki.state.ca_pool(), newer).unwrap();
     net.sim.with_node(a, |n, _, _| {
-        n.with_control(|ctl| {
+        n.with_control(|e, ctl| {
             assert!(ctl.book.merge(v).changed());
-            n.publish_book(ctl);
+            e.publish_book(ctl);
         })
     });
     // The lighthouse advertises digests matching ours on each node.
     let confirm = |net: &mut Net, i: usize| {
         let d = digest(&net.sim, i, &net.ca);
         net.sim.with_node(i, |n, now, out| {
-            let hl = n.hostmap.by_vpn_addr(lh).expect("session");
-            n.on_book_block(now, &hl, &[(id, d)], out);
+            let hl = n.hostmap().by_vpn_addr(lh).expect("session");
+            n.on_book_block(now, hl, &[(id, d)], out);
         });
-        net.sim
-            .node(i)
-            .with_control(|ctl| ctl.book_sync.is_synced(id))
+        net.sim.node(i).read(|ctl| ctl.book_sync.is_synced(id))
     };
     assert!(!confirm(&mut net, a), "superseded: not its word");
     assert!(!net.sim.node(a).book_synced());
@@ -1260,15 +1264,16 @@ fn a_changed_advert_survives_a_lost_keepalive_without_lighthouses() {
     let x = sign(&ca, "x", ip("10.0.0.9"), ca.not_before + 1, new_key());
     let v = crate::book::verify_for_book(sim.node(a).pki.state.ca_pool(), x).unwrap();
     sim.with_node(a, |n, now, out| {
-        n.with_control(|c| n.merge_offered(c, now, v, out))
+        n.with_control(|e, c| e.merge_offered(c, now, v, out))
     });
-    let node = sim.node(a).clone();
-    let hb = node.hostmap.by_vpn_addr(vb).unwrap();
+    let now = sim.now;
+    let node = sim.node_mut(a);
+    let hb = node.hostmap().by_vpn_addr(vb).unwrap();
     // `a`'s first passive keepalive to `b` (`0x00 | book_block`, the new
     // digest) is lost.
     let mut lost = Sink::default();
     let mut buf = vec![0u8; 2048];
-    node.send_keepalive(sim.now, &hb, &hb.path.load(), &mut buf, &mut lost);
+    node.send_keepalive(now, hb, &mut buf, &mut lost);
     assert_eq!(lost.udp.len(), 1);
     // Traffic from `b` only: `a` answers with passive keepalives, each of
     // which carries the advert; `b` walks `a` and learns `x`.
@@ -1310,7 +1315,7 @@ fn a_busy_two_way_tunnel_without_lighthouses_syncs_on_rekey() {
     let x = sign(&ca, "x", ip("10.0.0.9"), ca.not_before + 1, new_key());
     let v = crate::book::verify_for_book(sim.node(a).pki.state.ca_pool(), x).unwrap();
     sim.with_node(a, |n, now, out| {
-        n.with_control(|c| n.merge_offered(c, now, v, out))
+        n.with_control(|e, c| e.merge_offered(c, now, v, out))
     });
     // Drive continuous two-way traffic every 2 s (well under KEEPALIVE_TIMEOUT)
     // so passive keepalives never fire: `b` still learns `x` once rekey's
@@ -1380,8 +1385,7 @@ fn lighthouses_listing_each_other_sync_directly() {
         );
     }
     // Each saw the other's reflexive report (its own underlay address).
-    let reflexive =
-        |sim: &Sim, i: usize| sim.node(i).with_control(|c| c.lighthouse.own_candidates());
+    let reflexive = |sim: &Sim, i: usize| sim.node(i).ctl.lighthouse.own_candidates();
     assert!(
         reflexive(&sim, l1).contains(&addr1),
         "{:?}",

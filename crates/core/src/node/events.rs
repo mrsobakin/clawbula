@@ -6,8 +6,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use super::path::Remote;
-use super::session::Session;
-use super::{Control, Node};
+use super::{Control, Env};
 use crate::logging::{Dur, List};
 use crate::time::Now;
 
@@ -31,21 +30,30 @@ impl Unreachable {
     }
 }
 
-impl Node {
-    fn relay_name(&self, r: std::net::IpAddr) -> String {
-        match self.hostmap.by_vpn_addr(r) {
+impl Env {
+    fn relay_name(&self, ctl: &Control, r: std::net::IpAddr) -> String {
+        match ctl.hostmap.session_by_vpn(r) {
             Some(rh) => rh.peer().to_string(),
             None => r.to_string(),
         }
     }
 
     /// Logs the tunnel as up on its first authenticated packet (no-op if already up).
-    pub(crate) fn log_tunnel_up(&self, ctl: &mut Control, now: Now, hi: &Session) {
-        ctl.unreachable.clear(hi.vpn_addr());
-        if !hi.mark_up(now.mono) {
+    pub(crate) fn log_tunnel_up(&self, ctl: &mut Control, now: Now, hid: u32) {
+        let Some(vpn) = ctl.hostmap.get(hid).map(|h| h.vpn_addr()) else {
+            return;
+        };
+        ctl.unreachable.clear(vpn);
+        if !ctl
+            .shared_of_mut(hid)
+            .is_some_and(|sh| sh.mark_up(now.mono))
+        {
             return;
         }
-        let path = self.current_class(hi);
+        let path = self.current_class(ctl, hid);
+        let Some(hi) = ctl.hostmap.get(hid) else {
+            return;
+        };
         let psks = &self.pki.credential.psks;
         let fallback_psk = !psks.is_primary(hi.cs.psk_id);
         let msg = if ctl.lighthouse.is_any_lighthouse_addr(&hi.vpn_addrs) {
@@ -53,10 +61,10 @@ impl Node {
         } else {
             "tunnel up"
         };
-        match hi.remote() {
+        match ctl.hostmap.remote_of(hi) {
             Remote::Direct(remote) => tracing::info!(peer = %hi.peer(), %path, %remote, "{msg}"),
             Remote::Relay(r) => {
-                tracing::info!(peer = %hi.peer(), %path, via = %self.relay_name(r), "{msg}")
+                tracing::info!(peer = %hi.peer(), %path, via = %self.relay_name(ctl, r), "{msg}")
             }
             Remote::None => tracing::info!(peer = %hi.peer(), %path, via = "none", "{msg}"),
         }
@@ -69,15 +77,20 @@ impl Node {
         }
     }
 
-    /// Logs when the last session with a peer ends. Unconfirmed tunnels log only at debug.
+    /// Logs when the last session with a peer ends (`up_since`: when its
+    /// peer's tunnel first came up). Unconfirmed tunnels log only at debug.
     pub(crate) fn log_tunnel_down(
         &self,
         ctl: &Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
+        up_since: Option<crate::time::Instant>,
         reason: super::tunnel::Why,
     ) {
-        let Some(since) = hi.up_since() else {
+        let Some(hi) = ctl.hostmap.get(hid) else {
+            return;
+        };
+        let Some(since) = up_since else {
             tracing::debug!(peer = %hi.peer(), %reason, "unconfirmed tunnel dropped");
             return;
         };

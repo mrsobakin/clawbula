@@ -36,13 +36,13 @@
 //! validation), then, under `control`, its head is taken and classified
 //! ([`message1`]), and its certificate is merged into the address book and
 //! must then be the book's winner for its address
-//! ([`Node::admit_handshake_cert`]); an answer caches `p1`/`p2` on the waiting session
+//! ([`Env::admit_handshake_cert`]); an answer caches `p1`/`p2` on the waiting session
 //! ([`Reply`]), sends `p1` along every recorded head path and `p2` along the
 //! tail's. A byte-identical copy of the tail gets `p2` again. A tail that
 //! overtook its head matches nothing and is held briefly
 //! ([`super::halves::OrphanTails`]); storing the head takes every datagram
 //! held under its tail id, and they go through the same tail path once
-//! `control` is released ([`Node::feed_orphans`]). One that fails to open is
+//! `control` is released ([`Env::feed_orphans`]). One that fails to open is
 //! dropped and the head keeps waiting for its real tail.
 //!
 //! # Initiator
@@ -61,29 +61,28 @@ use std::sync::Arc;
 
 use clawbula_machines::isolation;
 
-use super::book_io::{PeerCert, verify_peer_cert};
+use super::book_io::PeerCert;
 use super::conn_state::{ConnectionState, Peer};
 use super::halves::{
     Fingerprint, HeadCrypto, Known, Orphan, OrphanVia, PendingHead, PendingKind, ReplyRef,
     Unstored, fingerprint, same_bytes,
 };
 pub(crate) use super::halves::{HALF_TTL, PendingIndexes};
-use super::path::{Remote, role_preference};
+use super::hostmap::HostMap;
+use super::path::{Candidates, Remote, RolePreference, role_preference};
 use super::relay::{OwnedVia, Via};
+use super::released::{Msg2Error, Msg2Job, Msg2Result};
 use super::replay::{ReplayTable, Stale};
 use super::send::Msg;
-use super::session::{Reply, Session, SessionInit};
+use super::session::{PeerShared, Reply, Session, SessionInit};
 use super::tunnel::{Answer, Event, Message1, Order, Why, message1};
-use super::{Control, Node, PkiSnapshot, Stats, Transmit, inc};
+use super::{Control, Env, PkiSnapshot, Stats, Transmit};
 use crate::book::{Book, BookEntry};
 use crate::cert::{CachedCertificate, CertError, Certificate};
 use crate::config::Level;
 use crate::crypto::dh::PublicKey;
 use crate::firewall::PeerNetworks;
-use crate::handshake::{
-    Completed, HandshakeError, Head, Initiator, Msg1, Pad2, Part, cert_request,
-};
-use crate::lighthouse::RemoteList;
+use crate::handshake::{Completed, HandshakeError, Head, Initiator, Msg1, Part, cert_request};
 use crate::logging::List;
 use crate::overlay::Relation;
 use crate::packet::ParsedPacket;
@@ -109,7 +108,7 @@ pub struct CachedPacket {
 #[derive(Debug)]
 pub enum Hello {
     Msg1 {
-        init: Box<Initiator>,
+        init: Arc<Initiator>,
         my_cert: Arc<Certificate>,
     },
     CertRequest(Box<cert_request::Pending>),
@@ -119,19 +118,10 @@ pub enum Hello {
 enum Got {
     /// A certificate reply, still to verify.
     Cert(Vec<u8>),
-    /// Message 2 complete, with the paths `p1` and `p2` came by.
-    Done(Box<Completed>, Arc<Certificate>, [OwnedVia; 2]),
+    /// Both parts of message 2, to read with the control lock released.
+    Pair(Box<super::released::Msg2Pair>),
     /// Authenticated, and buffered or dropped.
     Held,
-}
-
-/// A complete message 2 for round `index` of the attempt for `vpn`.
-struct Done {
-    vpn: IpAddr,
-    index: u32,
-    completed: Completed,
-    my_cert: Arc<Certificate>,
-    vias: [OwnedVia; 2],
 }
 
 /// One handshake retry round: wire bytes and reply reader state. Dropping it
@@ -168,13 +158,18 @@ pub struct Pending {
     /// Relays tried in the previous round.
     pub last_relays: Vec<IpAddr>,
     pub packet_store: Vec<CachedPacket>,
-    pub remotes: Option<Arc<RemoteList>>,
+    /// The vpn addresses whose remote list the attempt dials.
+    pub remotes: Option<Vec<IpAddr>>,
     pub(crate) hinted: bool,
     /// Index of the companion certificate request ([`Round::ask`]) registered in `by_index`.
     pub(crate) asked: Option<u32>,
     /// Message 1 rounds built in this attempt: from the second on (the
     /// first went unanswered), a certificate request rides along.
     pub(crate) msg1_rounds: u8,
+    /// The number of the last round build this attempt planned (from
+    /// [`super::Control::next_build`]): a released build commits only if it
+    /// is still the attempt's latest ([`super::released`]).
+    pub(crate) build: u64,
 }
 
 impl std::fmt::Debug for Pending {
@@ -187,7 +182,7 @@ impl std::fmt::Debug for Pending {
 }
 
 impl Pending {
-    pub fn cache_packet(&mut self, p: CachedPacket, stats: &Stats) {
+    pub fn cache_packet(&mut self, p: CachedPacket, stats: &mut Stats) {
         if self.packet_store.len() < MAX_CACHED_PACKETS {
             self.packet_store.push(p);
             tracing::trace!(
@@ -195,7 +190,7 @@ impl Pending {
                 "packet queued until the handshake completes"
             );
         } else {
-            inc(&stats.cached_packets_dropped);
+            stats.cached_packets_dropped += 1;
             tracing::trace!(
                 queued = self.packet_store.len(),
                 "packet dropped, the handshake queue is full"
@@ -209,6 +204,10 @@ pub struct Handshakes {
     /// and refusals by tail id.
     pub by_index: PendingIndexes,
     pub replay: ReplayTable,
+    /// Tail ids whose message 2 is being built with the control lock
+    /// released ([`Env::answered`]), with the copies of their tail that
+    /// came meanwhile (each answered as a copy once it is answered).
+    pub answering: std::collections::HashMap<u32, Vec<(OwnedVia, Vec<u8>)>>,
 }
 
 impl Handshakes {
@@ -216,6 +215,102 @@ impl Handshakes {
         Handshakes {
             by_index: PendingIndexes::new(),
             replay: ReplayTable::default(),
+            answering: std::collections::HashMap::new(),
+        }
+    }
+
+    /// Holds a copy of tail `id`'s datagram while its message 2 is built:
+    /// true if it is being built.
+    pub(crate) fn hold_copy(&mut self, id: u32, via: Via, buf: &[u8]) -> bool {
+        let Some(held) = self.answering.get_mut(&id) else {
+            return false;
+        };
+        if held.len() < super::halves::MAX_HEAD_VIAS {
+            held.push((via.to_owned(), buf.to_vec()));
+        }
+        true
+    }
+}
+
+/// A completed handshake as the session it becomes (its keys derived, the
+/// peer's networks resolved): from the PKI snapshot alone, so it runs with
+/// the control lock released ([`super::released`]).
+pub(crate) struct PreparedSession {
+    local_index: u32,
+    remote_index: u32,
+    cs: ConnectionState,
+    roles: (RolePreference, RolePreference),
+    peer_epoch: u16,
+    cands: Candidates,
+}
+
+impl PreparedSession {
+    pub(crate) fn new(
+        pki: &PkiSnapshot,
+        now: Instant,
+        c: Completed,
+        peer: Peer,
+        my_cert: Arc<Certificate>,
+    ) -> Self {
+        let overlay = pki.state.overlay();
+        for n in peer.certificate.unsafe_networks() {
+            if overlay.relation(n) == Relation::Inside {
+                crate::rate_limited!(
+                    WARN,
+                    now,
+                    peer.certificate.name(),
+                    "peer certificate has an unsafe network inside the overlay range, ignoring it",
+                    peer = %peer_label(&peer),
+                    unsafe_network = %n,
+                    overlay = %List(overlay.networks())
+                );
+            }
+        }
+        let peer_networks = PeerNetworks::new(
+            pki.state.vpn_networks(),
+            overlay,
+            peer.certificate.networks(),
+            peer.certificate.unsafe_networks(),
+        );
+        let ca_name = Env::ca_name_for(pki, &peer);
+        Self {
+            local_index: c.local_index,
+            remote_index: c.peer.index,
+            roles: (c.role, c.peer.role),
+            peer_epoch: c.peer.epoch,
+            cands: Candidates::new(&c.peer.cands),
+            cs: ConnectionState::from_completed(c, peer, my_cert, peer_networks, ca_name),
+        }
+    }
+
+    /// Apply the path and isolation decision only after the control-side rechecks.
+    fn into_init(
+        self,
+        vpn_addrs: &[IpAddr],
+        level: Level,
+        remote: Remote,
+        reply: Option<Reply>,
+        now: Instant,
+        epoch: u64,
+    ) -> SessionInit {
+        SessionInit {
+            vpn_addrs: vpn_addrs.to_vec(),
+            local_index: self.local_index,
+            remote_index: self.remote_index,
+            cs: self.cs,
+            roles: self.roles,
+            peer_epoch: self.peer_epoch,
+            cands: if isolation::shares_candidates(level) {
+                self.cands
+            } else {
+                Candidates::EMPTY
+            },
+            remote,
+            level,
+            reply,
+            now,
+            epoch,
+            expires: true,
         }
     }
 }
@@ -236,25 +331,28 @@ pub(crate) fn generate_index() -> u32 {
         #[cfg(not(test))]
         rng.fill(&mut b).expect("system rng");
         let i = u32::from_be_bytes(b);
+        #[cfg(test)]
+        let i = crate::random::fold_index(i);
         if i != 0 {
             return i;
         }
     }
 }
 
-fn peer_label<'a>(peer: &'a CachedCertificate, vpn_addrs: &[IpAddr]) -> crate::logging::Peer<'a> {
+fn peer_label(peer: &CachedCertificate) -> crate::logging::Peer<'_> {
     crate::logging::Peer {
         name: peer.certificate.name(),
-        addr: vpn_addrs
+        addr: peer
+            .certificate
+            .networks()
             .first()
-            .copied()
-            .or_else(|| peer.certificate.networks().first().map(|n| n.addr()))
+            .map(|n| n.addr())
             .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
     }
 }
 
 /// Rate-limited warning for a peer that knows our PSK but presented an invalid certificate.
-fn refuse_cert(now: Instant, from: Via<'_>, raw: &[u8], e: &crate::cert::CertError) {
+fn refuse_cert(now: Instant, from: Via, raw: &[u8], e: &crate::cert::CertError) {
     if !tracing::enabled!(tracing::Level::WARN) {
         return;
     }
@@ -264,7 +362,7 @@ fn refuse_cert(now: Instant, from: Via<'_>, raw: &[u8], e: &crate::cert::CertErr
     crate::rate_limited!(WARN, now, from.addr.ip(), "handshake refused: invalid peer certificate", %from, cert_name = name, error = %e);
 }
 
-fn refuse_own_addr(now: Instant, from: Via<'_>, peer: &CachedCertificate) {
+fn refuse_own_addr(now: Instant, from: Via, peer: &CachedCertificate) {
     crate::rate_limited!(
         WARN,
         now,
@@ -276,57 +374,56 @@ fn refuse_own_addr(now: Instant, from: Via<'_>, peer: &CachedCertificate) {
     );
 }
 
-impl Node {
+/// Allocates a non-zero local index unused by any live session or pending index.
+pub(crate) fn allocate_index(by_index: &PendingIndexes, hostmap: &HostMap) -> Option<u32> {
+    #[cfg(test)]
+    if let Some(i) = crate::random::freed_indexes()
+        .into_iter()
+        .find(|&i| index_free(by_index, hostmap, i))
+    {
+        return Some(i);
+    }
+    for _ in 0..32 {
+        let i = generate_index();
+        if index_free(by_index, hostmap, i) {
+            return Some(i);
+        }
+    }
+    tracing::error!("failed to generate a unique local index");
+    None
+}
+
+pub(crate) fn index_free(by_index: &PendingIndexes, hostmap: &HostMap, i: u32) -> bool {
+    i != 0 && !by_index.contains_key(&i) && hostmap.get(i).is_none()
+}
+
+/// Returns a strictly monotonic wall-clock timestamp for outbound message 1
+/// (`last`: the previous one) so small backward clock steps do not look like
+/// replays to peers. If the wall clock jumps backward past
+/// [`MAX_CLOCK_SKEW`](super::MAX_CLOCK_SKEW), resets to `now` so RTC-less
+/// hosts are not permanently wedged on skew.
+pub(crate) fn next_handshake_time(last: &mut u64, now: Now) -> u64 {
+    let skew = super::MAX_CLOCK_SKEW.as_nanos() as u64;
+    let jumped_back = last.saturating_sub(now.unix_nanos) > skew;
+    let t = if jumped_back {
+        now.unix_nanos.max(1)
+    } else {
+        now.unix_nanos.max(last.saturating_add(1))
+    };
+    if jumped_back {
+        tracing::warn!(
+            by = %crate::logging::Dur(std::time::Duration::from_nanos(*last - now.unix_nanos)),
+            "wall clock jumped backward past max skew; resetting handshake timestamp"
+        );
+    }
+    *last = t;
+    t
+}
+
+impl Env {
     /// Allocates a non-zero local index unused by any active session or pending round.
-    pub(crate) fn allocate_index(&self, by_index: &PendingIndexes) -> Option<u32> {
-        for _ in 0..32 {
-            let i = generate_index();
-            if self.index_free(by_index, i) {
-                return Some(i);
-            }
-        }
-        tracing::error!("failed to generate a unique local index");
-        None
-    }
-
-    pub(crate) fn index_free(&self, by_index: &PendingIndexes, i: u32) -> bool {
-        i != 0 && !by_index.contains_key(&i) && !self.hostmap.read().indexes.contains_key(&i)
-    }
-
-    /// Returns a strictly monotonic wall-clock timestamp for outbound message 1
-    /// so small backward clock steps do not look like replays to peers. If the
-    /// wall clock jumps backward past [`MAX_CLOCK_SKEW`](super::MAX_CLOCK_SKEW),
-    /// resets to `now` so RTC-less hosts are not permanently wedged on skew.
-    pub(crate) fn next_handshake_time(&self, now: Now) -> u64 {
-        let skew = super::MAX_CLOCK_SKEW.as_nanos() as u64;
-        let mut last = self.hs_time.load(std::sync::atomic::Ordering::Relaxed);
-        loop {
-            let jumped_back = last.saturating_sub(now.unix_nanos) > skew;
-            let t = if jumped_back {
-                now.unix_nanos.max(1)
-            } else {
-                now.unix_nanos.max(last.saturating_add(1))
-            };
-            match self.hs_time.compare_exchange_weak(
-                last,
-                t,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => {
-                    if jumped_back {
-                        tracing::warn!(
-                            by = %crate::logging::Dur(std::time::Duration::from_nanos(
-                                last - now.unix_nanos
-                            )),
-                            "wall clock jumped backward past max skew; resetting handshake timestamp"
-                        );
-                    }
-                    return t;
-                }
-                Err(l) => last = l,
-            }
-        }
+    pub(crate) fn allocate_index(&self, ctl: &Control) -> Option<u32> {
+        allocate_index(&ctl.hs.by_index, &ctl.hostmap)
     }
 
     fn ca_name_for(pki: &PkiSnapshot, cert: &CachedCertificate) -> Option<String> {
@@ -335,6 +432,25 @@ impl Node {
             .cas()
             .get(&cert.signer_fingerprint)
             .map(|c| c.certificate.name().to_string())
+    }
+
+    /// Builds a session for the certificate's primary address (creating its shared state
+    /// with the first session) and puts it in the peer cell, not yet
+    /// installed. Returns its local index.
+    pub(crate) fn new_session(&self, ctl: &mut Control, init: SessionInit) -> u32 {
+        let id = init.local_index;
+        let (now, epoch, vpn) = (init.now, init.epoch, init.vpn_addrs[0]);
+        let seq = ctl.next_seq;
+        ctl.next_seq += 1;
+        let st = ctl.tunnels.entry(vpn);
+        let data = ctl.hostmap.peer_data_mut(vpn);
+        let sh = data
+            .shared
+            .get_or_insert_with(|| PeerShared::new(now, epoch));
+        let s = Session::new(init, sh, seq);
+        st.publish(Some(data));
+        ctl.hostmap.insert(s);
+        id
     }
 
     /// Ensures a handshake attempt is running for `vpn` when no unexpired session
@@ -346,9 +462,9 @@ impl Node {
         now: Now,
         vpn: IpAddr,
         out: &mut dyn Transmit,
-        cb: impl FnOnce(&mut Pending),
-    ) -> Option<Arc<Session>> {
-        let key = self.tunnel_key(vpn);
+        cb: impl FnOnce(&mut Pending, &mut Stats),
+    ) -> Option<u32> {
+        let key = self.tunnel_key(ctl, vpn);
         if self.peer_level(&ctl.book, vpn, now) == Level::None {
             tracing::trace!(peer = %vpn, "no handshake: isolation");
             return None;
@@ -363,14 +479,14 @@ impl Node {
             return None;
         }
         self.tunnel_event(ctl, now, key, Event::Want, out);
-        if let Some(hi) = self
+        if let Some(hi) = ctl
             .hostmap
-            .by_vpn_addr(vpn)
+            .session_by_vpn(vpn)
             .filter(|h| !h.expired(now.mono))
         {
-            return Some(hi);
+            return Some(hi.local_index);
         }
-        ctl.tunnels.pending(key, cb);
+        cb(ctl.tunnels.pending(key)?, &mut ctl.stats);
         None
     }
 
@@ -422,20 +538,14 @@ impl Node {
         &self,
         ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
         why: Why,
         out: &mut dyn Transmit,
     ) {
-        self.tunnel_event(
-            ctl,
-            now,
-            hi.vpn_addrs[0],
-            Event::Rekey {
-                index: hi.local_index,
-                why,
-            },
-            out,
-        );
+        let Some(key) = ctl.hostmap.get(hid).map(|h| h.vpn_addrs[0]) else {
+            return;
+        };
+        self.tunnel_event(ctl, now, key, Event::Rekey { index: hid, why }, out);
     }
 
     /// Extracts the peer's VPN addresses and whether any overlap our VPN networks;
@@ -443,7 +553,7 @@ impl Node {
     fn validate_peer_cert(
         pki: &PkiSnapshot,
         now: Instant,
-        from: Via<'_>,
+        from: Via,
         cert: &CachedCertificate,
     ) -> Option<(Vec<IpAddr>, bool)> {
         let networks = cert.certificate.networks();
@@ -470,7 +580,7 @@ impl Node {
     /// Whether a packet from `from` may come from the peer `vpn_addrs` at
     /// isolation `level`: the remote allow list (direct packets), isolation,
     /// and for relayed packets an accepted relay naming the peer.
-    fn path_ok(&self, from: Via<'_>, vpn_addrs: &[IpAddr], level: Level) -> bool {
+    fn path_ok(&self, hosts: &HostMap, from: Via, vpn_addrs: &[IpAddr], level: Level) -> bool {
         if let Some(a) = from.direct_addr()
             && !self.remote_allow.allow(a.ip())
         {
@@ -481,11 +591,10 @@ impl Node {
         }
         // A relay that is not ours is trusted only as the peer's path.
         from.accepts(vpn_addrs, |r| {
-            let relay = Remote::Relay(self.relay_id(r.hop));
-            self.hostmap.by_vpn_addr(vpn_addrs[0]).is_some_and(|h| {
-                let snap = h.path.load();
-                relay == snap.remote() || relay == snap.gates.heard
-            })
+            let relay = Remote::Relay(r.relay_id);
+            hosts
+                .path_to(vpn_addrs[0])
+                .is_some_and(|snap| relay == snap.remote() || relay == snap.gates.heard)
         })
     }
 
@@ -501,7 +610,7 @@ impl Node {
         &self,
         ctl: &mut Control,
         now: Now,
-        from: Via<'_>,
+        from: Via,
         e: &PublicKey,
         fp: &Fingerprint,
         out: &mut dyn Transmit,
@@ -511,9 +620,9 @@ impl Node {
             Some(Known::Head(h)) => {
                 let c = &h.crypto;
                 if !same_bytes(&c.head_fp, fp) {
-                    crate::rate_limited!(DEBUG, now.mono, c.vpn_addrs[0], "handshake copy refused: not the head it names", %from, peer = %peer_label(&c.peer, &c.vpn_addrs));
-                } else if !self.path_ok(from, &c.vpn_addrs, c.level) {
-                    crate::rate_limited!(DEBUG, now.mono, c.vpn_addrs[0], "handshake copy refused: path not allowed for the peer", %from, peer = %peer_label(&c.peer, &c.vpn_addrs));
+                    crate::rate_limited!(DEBUG, now.mono, c.vpn_addrs[0], "handshake copy refused: not the head it names", %from, peer = %peer_label(&c.peer));
+                } else if !self.path_ok(&ctl.hostmap, from, &c.vpn_addrs, c.level) {
+                    crate::rate_limited!(DEBUG, now.mono, c.vpn_addrs[0], "handshake copy refused: path not allowed for the peer", %from, peer = %peer_label(&c.peer));
                 } else if h.vias.len() < super::halves::MAX_HEAD_VIAS
                     && !h.vias.iter().any(|v| v.same(from))
                 {
@@ -522,11 +631,10 @@ impl Node {
                 true
             }
             Some(Known::Reply(r)) => {
-                let Some(hi) = ctl
-                    .tunnels
-                    .answered(r.vpn)
-                    .filter(|s| s.local_index == r.session)
-                else {
+                let Some(hid) = ctl.tunnels.answered(r.vpn).filter(|s| *s == r.session) else {
+                    return false;
+                };
+                let Some(hi) = ctl.hostmap.get(hid) else {
                     return false;
                 };
                 let Some(reply) = hi.reply.as_ref().filter(|x| x.ephemeral == *e) else {
@@ -534,33 +642,30 @@ impl Node {
                 };
                 if !same_bytes(&reply.head_fp, fp) {
                     crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "handshake copy refused: not the head it names", %from, peer = %hi.peer());
-                } else if !self.path_ok(from, &hi.vpn_addrs, hi.level) {
+                } else if !self.path_ok(&ctl.hostmap, from, &hi.vpn_addrs, hi.level) {
                     crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "handshake copy refused: path not allowed for the peer", %from, peer = %hi.peer());
-                } else if reply.p1.len() <= fp.0 && reply.take_resend() {
-                    // Re-send the cached `p1` back along the path this copy came by.
-                    inc(&self.stats.handshakes_resent);
-                    self.send_handshake_response(now, from, &reply.p1, &hi, out);
+                } else if reply.p1.len() <= fp.0 {
+                    self.resend(ctl, now, from, hid, |r| &r.p1, out);
                 }
                 true
             }
         }
     }
 
-    /// Responder handling for a head read (DHs, payload) outside `control`,
-    /// with its datagram's fingerprint and its certificate checked
-    /// ([`verify_peer_cert`]) outside `control` too. A head that passes waits
-    /// for its tail; one refused is dropped. Never touches replay state, keys
-    /// or the session machine.
+    /// Responder handling for a head read (DHs, payload), with its
+    /// datagram's fingerprint and its certificate checked
+    /// ([`verify_peer_cert`]). A head that passes waits for its tail; one
+    /// refused is dropped. Never touches replay state, keys or the session
+    /// machine.
     pub(crate) fn accept_head(
         &self,
         ctl: &mut Control,
         now: Now,
-        from: Via<'_>,
+        from: Via,
         (head, fp): (Head, Fingerprint),
         checked: Result<PeerCert, CertError>,
         out: &mut dyn Transmit,
     ) -> Option<(u32, Vec<Orphan>)> {
-        // A copy may have been stored by another worker meanwhile.
         if self.head_copy(ctl, now, from, head.ephemeral(), &fp, out) {
             return None;
         }
@@ -571,16 +676,15 @@ impl Node {
             Ok(false) => {}
             // A copy of an accepted stamp under another ephemeral key, or older.
             Ok(true) | Err(Stale::Replayed) => {
-                self.replayed(from);
+                self.replayed(ctl, from);
                 return None;
             }
             Err(Stale::Skewed(skew)) => {
-                inc(&self.stats.handshakes_stale);
+                ctl.stats.handshakes_stale += 1;
                 crate::rate_limited!(INFO, now.mono, from.addr.ip(), "handshake refused: clock skew", %from, error = %skew);
                 return None;
             }
         }
-        let pki = self.pki.clone();
         let checked = match checked {
             Ok(c) => c,
             Err(e) => {
@@ -588,24 +692,24 @@ impl Node {
                 return None;
             }
         };
-        let peer = checked.peer.clone();
-        let addrs = Self::validate_peer_cert(&pki, now.mono, from, &peer)?;
+        let peer = &checked.peer;
+        let addrs = Self::validate_peer_cert(&self.pki, now.mono, from, peer)?;
         // Checked again, and merged, when the tail comes.
         if self.book_outranks(ctl, &checked.book) {
-            inc(&self.stats.handshakes_superseded);
-            crate::rate_limited!(INFO, now.mono, addrs.0[0], "handshake refused: the address book holds a newer certificate or a revocation for the peer", %from, peer = %peer_label(&peer, &addrs.0), fingerprint = %peer.fingerprint);
+            ctl.stats.handshakes_superseded += 1;
+            crate::rate_limited!(INFO, now.mono, addrs.0[0], "handshake refused: the address book holds a newer certificate or a revocation for the peer", %from, peer = %peer_label(peer), fingerprint = %peer.fingerprint);
             return None;
         }
         if self.sync_holds(ctl, addrs.0[0]) {
-            inc(&self.stats.handshakes_held);
-            crate::rate_limited!(DEBUG, now.mono, addrs.0[0], "handshake held: waiting for the initial address book sync", %from, peer = %peer_label(&peer, &addrs.0));
+            ctl.stats.handshakes_held += 1;
+            crate::rate_limited!(DEBUG, now.mono, addrs.0[0], "handshake held: waiting for the initial address book sync", %from, peer = %peer_label(peer));
             return None;
         }
         let level = self.level_of(&peer.certificate);
         // Relayed heads must arrive via an accepted relay naming this sender
         // (the same head may still come along an allowed path).
-        if !self.path_ok(from, &addrs.0, level) {
-            crate::rate_limited!(DEBUG, now.mono, addrs.0[0], "handshake refused: isolation, or not through one of our relays naming the peer", %from, peer = %peer_label(&peer, &addrs.0), ?level);
+        if !self.path_ok(&ctl.hostmap, from, &addrs.0, level) {
+            crate::rate_limited!(DEBUG, now.mono, addrs.0[0], "handshake refused: isolation, or not through one of our relays naming the peer", %from, peer = %peer_label(peer), ?level);
             return None;
         }
         let crypto = Arc::new(HeadCrypto::new((head, fp), checked, addrs, level));
@@ -621,11 +725,10 @@ impl Node {
             .add_head((peer_static, stamp), pending, now.mono)
         {
             Ok(()) => {
-                self.wake_at(expires);
+                ctl.deadline_moved();
                 tracing::trace!(%from, tail_id = id, "handshake head waits for its tail");
-                // Its tail may have overtaken it. Taken after the head is in
-                // the registry; see `Node::feed_orphans` for the race.
-                let orphans = self.orphan_tails.lock().take(id, now.mono);
+                // Its tail may have overtaken it.
+                let orphans = ctl.orphan_tails.take(id, now.mono);
                 Some((id, orphans))
             }
             // Never replace a live index; the initiator's next round draws another.
@@ -641,37 +744,31 @@ impl Node {
     }
 
     /// Feeds datagrams held under tail id `id` (taken once a head for `id`
-    /// was stored) through the normal tail paths, outside `control`. Each
-    /// goes where the registry sends `id` at that moment: the waiting head's
-    /// tail path until one opens, then the answered message 1's copy path
-    /// (`p2` again only for a byte-identical copy); anything else drops the
-    /// rest. So a forged datagram held under a real tail id never shadows
-    /// the real tail. A relayed one whose hop session is gone is dropped.
-    ///
-    /// Race with a worker holding a tail as the head is stored: the head's
-    /// worker writes the registry (`add_head`) before taking orphans, and the
-    /// tail's worker re-reads the registry after holding (see
-    /// `Node::unopened`). Both steps take the `orphan_tails` lock, which
-    /// orders them: whichever takes it second sees the other's effect, so a
-    /// held tail is always picked up by one of them.
+    /// was stored) through the normal tail paths. Each goes where the
+    /// classification sends `id` at that moment: the waiting head's tail
+    /// path until one opens, then the answered message 1's copy path (`p2`
+    /// again only for a byte-identical copy); anything else drops the rest.
+    /// So a forged datagram held under a real tail id never shadows the real
+    /// tail. A relayed one whose hop session is gone is dropped.
     pub(crate) fn feed_orphans(
         &self,
+        ctl: &mut Control,
         now: Now,
         id: u32,
         orphans: Vec<Orphan>,
         out: &mut dyn Transmit,
     ) {
         for o in orphans {
-            let Some(via) = self.orphan_via(now, o.via) else {
+            let Some(via) = self.orphan_via(ctl, now, o.via) else {
                 continue;
             };
-            let kind = self.pending_indexes.read().get(&id).cloned();
+            let kind = ctl.hs.by_index.kind(id).cloned();
             match kind {
-                Some(PendingKind::Tail(crypto)) => {
-                    self.handle_tail(now, via.as_via(), id, crypto, &o.bytes, out);
+                Some(PendingKind::Tail) => {
+                    self.handle_tail(ctl, now, via, id, &o.bytes, None);
                 }
-                Some(PendingKind::Reply(session)) => {
-                    self.handle_tail_copy(now, via.as_via(), session, &o.bytes, out);
+                Some(PendingKind::Reply(r)) => {
+                    self.handle_tail_copy(ctl, now, via, r.session, &o.bytes, out);
                 }
                 _ => return,
             }
@@ -680,7 +777,7 @@ impl Node {
 
     /// The path an orphan came by, its relay hop re-resolved: `None` if that
     /// session is gone or expired.
-    fn orphan_via(&self, now: Now, via: OrphanVia) -> Option<OwnedVia> {
+    fn orphan_via(&self, ctl: &Control, now: Now, via: OrphanVia) -> Option<OwnedVia> {
         match via {
             OrphanVia::Direct(addr) => Some(OwnedVia { addr, relay: None }),
             OrphanVia::Relayed {
@@ -690,63 +787,93 @@ impl Node {
                 stamp,
                 own,
             } => {
-                let s = self
+                let s = ctl
                     .hostmap
                     .by_index(hop)
                     .filter(|s| s.vpn_addrs[0] == hop_vpn && !s.expired(now.mono))?;
                 Some(OwnedVia {
                     addr,
-                    relay: Some((s, stamp, own)),
+                    relay: Some(super::relay::Relayed {
+                        hop,
+                        hop_vpn,
+                        relay_id: self.relay_id(s),
+                        stamp,
+                        own,
+                    }),
                 })
             }
         }
     }
 
-    fn replayed(&self, from: Via<'_>) {
-        inc(&self.stats.handshakes_replayed);
+    fn replayed(&self, ctl: &mut Control, from: Via) {
+        ctl.stats.handshakes_replayed += 1;
         tracing::debug!(%from, "handshake refused: timestamp is not newer than the last accepted handshake");
     }
 
     /// A datagram starting with the tail id `id` of a waiting head. Checks
-    /// the path and opens the tail (AEAD, ML-KEM key validation) outside
-    /// `control`, so forged tails never take it (the head waits for its
-    /// real tail until it expires); answers under it. Returns false if the
-    /// tail does not open (the caller tries it as a head).
+    /// the path, then has the tail opened (AEAD, ML-KEM key validation) with
+    /// the control lock released ([`Env::read_tail`] commits it), so forged
+    /// tails never take it (the head waits for its real tail until it
+    /// expires). `or_head`: one that does not open is then tried as a head
+    /// (a datagram, not an orphan), its message 1 rate limit spent if so.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_tail(
         &self,
+        ctl: &mut Control,
         now: Now,
-        from: Via<'_>,
+        from: Via,
         id: u32,
-        crypto: Arc<HeadCrypto>,
         buf: &[u8],
-        out: &mut dyn Transmit,
-    ) -> bool {
-        if !self.path_ok(from, &crypto.vpn_addrs, crypto.level) {
-            crate::rate_limited!(DEBUG, now.mono, crypto.vpn_addrs[0], "handshake tail refused: path not allowed for the peer", %from, peer = %peer_label(&crypto.peer, &crypto.vpn_addrs));
-            return true;
+        or_head: Option<bool>,
+    ) {
+        let crypto = ctl.hs.by_index.head(id).expect("pending tail").clone();
+        if !self.path_ok(&ctl.hostmap, from, &crypto.vpn_addrs, crypto.level) {
+            crate::rate_limited!(DEBUG, now.mono, crypto.vpn_addrs[0], "handshake tail refused: path not allowed for the peer", %from, peer = %peer_label(&crypto.peer));
+            return;
         }
-        let msg1 = match crypto.head.read_tail(buf) {
-            Ok(m) => m,
+        let job = super::released::TailJob {
+            id,
+            crypto,
+            via: from.to_owned(),
+            buf: buf.to_vec(),
+            or_head,
+        };
+        ctl.released.push(super::released::Job::Tail(Box::new(job)));
+    }
+
+    /// Commits a tail read with the control lock released: answers it
+    /// ([`Env::answer_tail`]); one that does not open is tried as a head
+    /// if it may be one.
+    pub(crate) fn read_tail(
+        &self,
+        ctl: &mut Control,
+        now: Now,
+        j: super::released::TailJob,
+        r: Result<Msg1, HandshakeError>,
+        out: &mut dyn Transmit,
+    ) {
+        let (from, id, crypto) = (j.via.as_via(), j.id, &j.crypto);
+        match r {
+            Ok(msg1) => {
+                self.note_now(ctl, now);
+                self.answer_tail(ctl, now, from, (id, crypto), msg1, &j.buf, out);
+            }
             Err(HandshakeError::BadKemKey) => {
                 // The tail opened: the initiator itself sent an invalid key.
-                inc(&self.stats.handshakes_bad_kem_key);
-                crate::rate_limited!(INFO, now.mono, crypto.vpn_addrs[0], "handshake refused: invalid ML-KEM key", %from, peer = %peer_label(&crypto.peer, &crypto.vpn_addrs));
-                self.note_now(now);
-                let mut ctl = self.control.lock();
-                if ctl.hs.by_index.take_head(id, &crypto, now.mono).is_some() {
-                    ctl.hs.by_index.unlist_e(crypto.head.ephemeral(), id);
-                }
-                return true;
+                ctl.stats.handshakes_bad_kem_key += 1;
+                crate::rate_limited!(INFO, now.mono, crypto.vpn_addrs[0], "handshake refused: invalid ML-KEM key", %from, peer = %peer_label(&crypto.peer));
+                self.note_now(ctl, now);
+                ctl.hs.by_index.take_head(id, crypto, now.mono);
             }
             Err(e) => {
                 tracing::trace!(%from, error = %e, "a datagram for a waiting head is not its tail");
-                return false;
+                if let Some(admitted) = j.or_head
+                    && crate::wire::is_msg1_len(j.buf.len())
+                {
+                    self.handle_msg1(ctl, now, from, &j.buf, false, admitted, out);
+                }
             }
-        };
-        self.note_now(now);
-        let mut ctl = self.control.lock();
-        self.answer_tail(&mut ctl, now, from, (id, &crypto), msg1, buf, out);
-        true
+        }
     }
 
     /// Answers a complete message 1 (its head `crypto` waiting under tail id
@@ -758,38 +885,41 @@ impl Node {
         &self,
         ctl: &mut Control,
         now: Now,
-        from: Via<'_>,
+        from: Via,
         (id, crypto): (u32, &Arc<HeadCrypto>),
         msg1: Msg1,
         tail: &[u8],
         out: &mut dyn Transmit,
     ) {
-        // Gone if another worker answered it, a newer head replaced it, or
-        // it expired.
+        // Gone if a newer head replaced it, or it expired; or answered
+        // meanwhile (a copy of the tail read on another worker): the copy
+        // path then, as for any copy of an answered tail.
         let Some(pending) = ctl.hs.by_index.take_head(id, crypto, now.mono) else {
+            if let Some(PendingKind::Reply(r)) = ctl.hs.by_index.kind(id).cloned() {
+                self.handle_tail_copy(ctl, now, from, r.session, tail, out);
+            } else {
+                ctl.hs.hold_copy(id, from, tail);
+            }
             return;
         };
-        let e = *crypto.head.ephemeral();
-        // Unless answered, its ephemeral key is forgotten with it.
-        let refuse = |ctl: &mut Control| ctl.hs.by_index.unlist_e(&e, id);
         let (peer, vpn_addrs, level) = (&crypto.peer, &crypto.vpn_addrs, crypto.level);
         let peer_static = *crypto.head.peer_static();
         let stamp = crypto.head.stamp();
         let copy = match ctl.hs.replay.judge(&peer_static, stamp, now.unix_nanos) {
             Ok(copy) => copy,
             Err(Stale::Replayed) => {
-                self.replayed(from);
-                return refuse(ctl);
+                self.replayed(ctl, from);
+                return;
             }
             Err(Stale::Skewed(skew)) => {
-                inc(&self.stats.handshakes_stale);
+                ctl.stats.handshakes_stale += 1;
                 crate::rate_limited!(INFO, now.mono, from.addr.ip(), "handshake refused: clock skew", %from, error = %skew);
-                return refuse(ctl);
+                return;
             }
         };
         if self.sync_holds(ctl, vpn_addrs[0]) {
-            inc(&self.stats.handshakes_held);
-            return refuse(ctl);
+            ctl.stats.handshakes_held += 1;
+            return;
         }
         // A waiting session for this ephemeral key would have caught the head
         // as a copy, so this is a new message 1 (or a replay of one).
@@ -801,8 +931,8 @@ impl Node {
         let verdict = message1(copy, false, ours_wins);
         match verdict {
             Message1::Replayed | Message1::Again => {
-                self.replayed(from);
-                return refuse(ctl);
+                self.replayed(ctl, from);
+                return;
             }
             // Record the timestamp even when crossed so copies are still rejected.
             Message1::Crossed | Message1::Answer => {
@@ -813,44 +943,108 @@ impl Node {
             }
         }
         if verdict == Message1::Crossed {
-            inc(&self.stats.handshakes_crossed);
-            tracing::debug!(%from, peer = %peer_label(peer, vpn_addrs), "handshake not answered: ours crosses it and wins");
-            return refuse(ctl);
+            ctl.stats.handshakes_crossed += 1;
+            tracing::debug!(%from, peer = %peer_label(peer), "handshake not answered: ours crosses it and wins");
+            return;
         }
-        // Re-checked under `control` against the book it installs under: the
-        // certificate must be the winner for its address once merged (older
-        // sessions it supersedes are evicted here).
+        // Re-checked against the book it installs under: the certificate
+        // must be the winner for its address once merged (older sessions it
+        // supersedes are evicted here).
         if !self.admit_handshake_cert(ctl, now, &crypto.book, out) {
-            return refuse(ctl);
+            return;
         }
-        let Some(local_index) = self.allocate_index(&ctl.hs.by_index) else {
-            return refuse(ctl);
+        let Some(local_index) = self.allocate_index(ctl) else {
+            return;
         };
         let payload = msg1.payload();
-        let (cands, peer_cands) = if isolation::shares_candidates(level) {
-            (
-                ctl.lighthouse.own_candidates(),
-                super::path::Candidates::new(&payload.cands),
-            )
+        let cands = if isolation::shares_candidates(level) {
+            ctl.lighthouse.own_candidates()
         } else {
-            Default::default()
+            Vec::new()
         };
         let role = role_preference(
             self.settings.am_lighthouse,
             vpn_addrs.iter().any(|a| ctl.lighthouse.is_static_host(*a)),
         );
-        let pki = self.pki.clone();
         let hello = (
             local_index,
             role,
-            self.answer_epoch(vpn_addrs[0], payload.epoch),
+            self.answer_epoch(ctl, vpn_addrs[0], payload.epoch),
         );
-        let respond = msg1.respond(&pki.credential, hello, &cands, Pad2::Random);
+        // Message 2 is built with the control lock released, its index
+        // reserved meanwhile ([`Env::answered`] commits it).
+        ctl.hs.by_index.reserve(local_index);
+        ctl.hs.answering.insert(id, Vec::new());
+        let job = super::released::RespondJob {
+            msg1: Some(msg1),
+            pki: self.pki.clone(),
+            hello,
+            cands,
+            id,
+            crypto: crypto.clone(),
+            vias: pending.vias,
+            from: from.to_owned(),
+            tail_fp: fingerprint(tail),
+            order,
+            now_mono: now.mono,
+        };
+        ctl.released
+            .push(super::released::Job::Respond(Box::new(job)));
+    }
+
+    /// Commits message 2 built with the control lock released, re-checking
+    /// what may have changed since its message 1 was accepted: the book
+    /// still holds the certificate admitted (not outranked by a newer one or
+    /// a revocation), our own handshake toward the peer has not crossed it
+    /// and won, and the initial sync does not hold the peer back. A failed
+    /// re-check drops it (the initiator's next round goes through).
+    pub(crate) fn answered(
+        &self,
+        ctl: &mut Control,
+        now: Now,
+        j: super::released::RespondJob,
+        respond: Result<super::released::Answer, HandshakeError>,
+        out: &mut dyn Transmit,
+    ) {
+        let super::released::RespondJob {
+            hello: (local_index, ..),
+            id,
+            crypto,
+            vias,
+            from,
+            tail_fp,
+            order,
+            ..
+        } = j;
+        let from = from.as_via();
+        ctl.hs.by_index.unreserve(local_index);
+        // Copies of the tail that came while it was built: answered as
+        // copies once it is answered (dropped with it if it is not).
+        let copies = ctl.hs.answering.remove(&id).unwrap_or_default();
+        let e = *crypto.head.ephemeral();
+        let (peer, vpn_addrs, level) = (&crypto.peer, &crypto.vpn_addrs, crypto.level);
+        if self.book_outranks(ctl, &crypto.book) {
+            ctl.stats.handshakes_superseded += 1;
+            #[cfg(test)]
+            crate::wiretap::seam_dropped("message 2 for a certificate the book outranks now");
+            return;
+        }
+        if !vpn_addrs.iter().all(|a| ctl.tunnels.answers(*a, order)) {
+            ctl.stats.handshakes_crossed += 1;
+            #[cfg(test)]
+            crate::wiretap::seam_dropped("message 2 crossed by our own handshake");
+            tracing::debug!(%from, peer = %peer_label(peer), "handshake not answered: ours crossed it meanwhile and wins");
+            return;
+        }
+        if self.sync_holds(ctl, vpn_addrs[0]) {
+            ctl.stats.handshakes_held += 1;
+            return;
+        }
         let (p1, p2, completed) = match respond {
             Ok(x) => x,
             Err(e) => {
-                crate::rate_limited!(WARN, now.mono, from.addr.ip(), "cannot answer a handshake", %from, peer = %peer_label(peer, vpn_addrs), error = %e);
-                return refuse(ctl);
+                crate::rate_limited!(WARN, now.mono, from.addr.ip(), "cannot answer a handshake", %from, peer = %peer_label(peer), error = %e);
+                return;
             }
         };
         #[cfg(test)]
@@ -858,56 +1052,35 @@ impl Node {
             crate::wiretap::record(crate::wiretap::Sent::Msg2, &p1);
             crate::wiretap::record(crate::wiretap::Sent::Msg2Tail, &p2);
         }
-        let remote_index = completed.peer.index;
-        let roles = (completed.role, completed.peer.role);
-        let peer_epoch = completed.peer.epoch;
+        debug_assert_eq!(completed.local_index, local_index);
         // Prefer a direct path: the first head's, else the tail's.
-        let remote = pending
-            .vias
+        let remote = vias
             .iter()
             .find_map(|v| v.as_via().direct_addr())
             .map_or_else(|| self.via_remote(from), Remote::Direct);
-        let cs = self.session_from(
-            &pki,
-            now.mono,
-            completed,
-            peer.clone(),
-            pki.cert.clone(),
-            vpn_addrs,
-        );
-        let hi = Arc::new(Session::new(SessionInit {
-            peer: ctl.tunnels.entry(vpn_addrs[0]),
-            reply: Some(Reply {
-                ephemeral: e,
-                tail_id: id,
-                head_fp: crypto.head_fp,
-                tail_fp: fingerprint(tail),
-                p1: p1.into_boxed_slice(),
-                p2: p2.into_boxed_slice(),
-                resends: Default::default(),
-            }),
-            vpn_addrs: vpn_addrs.clone(),
-            local_index,
-            remote_index,
-            cs,
-            remotes: ctl.lighthouse.query_cache(vpn_addrs),
-            expires: true,
-            remote,
-            cands: peer_cands,
-            peer_epoch,
-            roles,
-            level,
-            epoch: out.epoch(),
-            now: now.mono,
-        }));
-        tracing::debug!(
-            peer = %hi.peer(), %from,
-            fingerprint = %hi.cs.peer_cert.fingerprint,
-            psk = %crate::logging::Opt(&hi.cs.psk_id),
-            common_networks = crypto.any_common,
-            "handshake answered"
-        );
-        let key = hi.vpn_addrs[0];
+        let key = vpn_addrs[0];
+        let reply = Reply {
+            ephemeral: e,
+            tail_id: id,
+            head_fp: crypto.head_fp,
+            tail_fp,
+            p1: p1.clone().into_boxed_slice(),
+            p2: p2.clone().into_boxed_slice(),
+            resends: 0,
+        };
+        let init =
+            completed.into_init(vpn_addrs, level, remote, Some(reply), now.mono, out.epoch());
+        let hid = self.new_session(ctl, init);
+        if let Some(hi) = ctl.hostmap.get(hid) {
+            tracing::debug!(
+                peer = %hi.peer(), %from,
+                fingerprint = %hi.cs.peer_cert.fingerprint,
+                psk = %crate::logging::Opt(&hi.cs.psk_id),
+                common_networks = crypto.any_common,
+                "handshake answered"
+            );
+        }
+        ctl.deadline_moved();
         ctl.hs.by_index.add_reply(
             id,
             ReplyRef {
@@ -916,28 +1089,28 @@ impl Node {
                 ephemeral: e,
             },
         );
-        let ev = Event::Answered(hi.local_index);
-        self.tunnel_event_on(ctl, now, key, ev, &hi, out);
-        if !ctl
-            .tunnels
-            .answered(key)
-            .is_some_and(|s| Arc::ptr_eq(&s, &hi))
-        {
-            ctl.hs.by_index.forget_reply(id, local_index);
-        }
+        // Answered can move the path immediately. Record the authenticated
+        // source before the machine uses it, just as on the initiator.
         #[cfg(test)]
         {
             let obs = crate::wiretap::PathObs::Handshake { from: remote };
             crate::wiretap::path(key, obs);
         }
-        let reply = hi.reply.as_ref().expect("just cached");
-        for v in &pending.vias {
-            self.send_handshake_response(now, v.as_via(), &reply.p1, &hi, out);
+        let ev = Event::Answered(hid);
+        self.tunnel_event_on(ctl, now, key, ev, hid, out);
+        if ctl.tunnels.answered(key) != Some(hid) {
+            ctl.hs.by_index.forget_reply(id, local_index);
         }
-        self.send_handshake_response(now, from, &reply.p2, &hi, out);
-        hi.remotes.refresh_from_handshake(&hi.vpn_addrs);
-        inc(&self.stats.handshakes_completed);
-        if ctl.lighthouse.is_any_lighthouse_addr(&hi.vpn_addrs) {
+        for v in &vias {
+            self.send_handshake_response(ctl, now, v.as_via(), &p1, hid, out);
+        }
+        self.send_handshake_response(ctl, now, from, &p2, hid, out);
+        for (via, buf) in copies {
+            self.handle_tail_copy(ctl, now, via.as_via(), hid, &buf, out);
+        }
+        ctl.lighthouse.refresh_remote(vpn_addrs);
+        ctl.stats.handshakes_completed += 1;
+        if ctl.lighthouse.is_any_lighthouse_addr(vpn_addrs) {
             // Immediately query the lighthouse so it reports our observed address.
             self.with_lighthouse(ctl, now, out, |lh, io| lh.keepalive(now, io));
         }
@@ -946,17 +1119,18 @@ impl Node {
     /// A datagram starting with the tail id of an answered message 1 whose
     /// session `session` waits: an exact copy of the tail (same length and
     /// SHA-256, so a truncated or altered one never amplifies) gets the
-    /// cached `p2` along its path. No `control` needed. Returns false if it
-    /// is not that tail (the caller tries it as a head).
+    /// cached `p2` along its path. Returns false if it is not that tail (the
+    /// caller tries it as a head).
     pub(crate) fn handle_tail_copy(
         &self,
+        ctl: &mut Control,
         now: Now,
-        from: Via<'_>,
+        from: Via,
         session: u32,
         buf: &[u8],
         out: &mut dyn Transmit,
     ) -> bool {
-        let Some(hi) = self.hostmap.by_index(session) else {
+        let Some(hi) = ctl.hostmap.by_index(session) else {
             return false;
         };
         let Some(reply) = hi.reply.as_ref() else {
@@ -965,34 +1139,52 @@ impl Node {
         if buf.len() != reply.tail_fp.0 || !same_bytes(&reply.tail_fp, &fingerprint(buf)) {
             return false;
         }
-        if !self.path_ok(from, &hi.vpn_addrs, hi.level) {
+        if !self.path_ok(&ctl.hostmap, from, &hi.vpn_addrs, hi.level) {
             crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "handshake copy refused: path not allowed for the peer", %from, peer = %hi.peer());
-        } else if reply.take_resend() {
-            inc(&self.stats.handshakes_resent);
-            self.send_handshake_response(now, from, &reply.p2, &hi, out);
+            return true;
         }
+        self.resend(ctl, now, from, session, |r| &r.p2, out);
         true
     }
 
-    /// Deregisters `hi`'s cached reply (its tail id) once it is no longer
-    /// the waiting session: confirmed, expired or evicted.
-    pub(crate) fn settle_reply(&self, ctl: &mut Control, hi: &Session) {
-        let Some(r) = hi.reply.as_ref() else {
-            return;
-        };
-        let waiting = ctl
-            .tunnels
-            .answered(hi.vpn_addrs[0])
-            .is_some_and(|s| std::ptr::eq(&*s, hi));
-        if !waiting {
-            ctl.hs.by_index.forget_reply(r.tail_id, hi.local_index);
+    fn resend(
+        &self,
+        ctl: &mut Control,
+        now: Now,
+        from: Via,
+        session: u32,
+        part: impl FnOnce(&Reply) -> &[u8],
+        out: &mut dyn Transmit,
+    ) {
+        if let Some(reply) = ctl.hostmap.get_mut(session).and_then(|h| h.reply.as_mut())
+            && reply.take_resend()
+        {
+            let packet = part(reply).to_vec();
+            ctl.stats.handshakes_resent += 1;
+            self.send_handshake_response(ctl, now, from, &packet, session, out);
         }
     }
 
-    /// Processes a certificate-request reply for `vpn`, verified outside
-    /// `control` ([`verify_peer_cert`]): merges it into the address book and
-    /// acts on the outcome ([`Node::merge_offered`]); a newly known key
-    /// retries a waiting attempt at once.
+    /// Deregisters session `hid`'s cached reply (its tail id) once it is no
+    /// longer the waiting session: confirmed, expired or evicted.
+    pub(crate) fn settle_reply(&self, ctl: &mut Control, hid: u32) {
+        let Some(hi) = ctl.hostmap.get(hid) else {
+            return;
+        };
+        let Some(r) = hi.reply.as_ref() else {
+            return;
+        };
+        let tail_id = r.tail_id;
+        let waiting = ctl.tunnels.answered(hi.vpn_addrs[0]) == Some(hid);
+        if !waiting {
+            ctl.hs.by_index.forget_reply(tail_id, hid);
+        }
+    }
+
+    /// Processes a certificate-request reply for `vpn`, verified
+    /// ([`verify_peer_cert`]): merges it into the address book and acts on
+    /// the outcome ([`Env::merge_offered`]); a newly known key retries a
+    /// waiting attempt at once.
     pub(crate) fn offered_cert(
         &self,
         ctl: &mut Control,
@@ -1019,51 +1211,16 @@ impl Node {
         self.merge_offered(ctl, now, checked.book, out);
     }
 
-    fn session_from(
-        &self,
-        pki: &PkiSnapshot,
-        now: Instant,
-        c: Completed,
-        peer: Peer,
-        my_cert: Arc<Certificate>,
-        vpn_addrs: &[IpAddr],
-    ) -> ConnectionState {
-        let overlay = pki.state.overlay();
-        for n in peer.certificate.unsafe_networks() {
-            if overlay.relation(n) == Relation::Inside {
-                crate::rate_limited!(
-                    WARN,
-                    now,
-                    peer.certificate.name(),
-                    "peer certificate has an unsafe network inside the overlay range, ignoring it",
-                    peer = %peer_label(&peer, vpn_addrs),
-                    unsafe_network = %n,
-                    overlay = %List(overlay.networks())
-                );
-            }
-        }
-        let peer_networks = PeerNetworks::new(
-            pki.state.vpn_networks(),
-            overlay,
-            peer.certificate.networks(),
-            peer.certificate.unsafe_networks(),
-        );
-        let ca_name = Self::ca_name_for(pki, &peer);
-        ConnectionState::from_completed(c, peer, my_cert, peer_networks, ca_name)
-    }
-
     /// Handles a datagram matching our round or certificate request `index`
     /// (a part of message 2 or a certificate reply). Returns false if it does
-    /// not authenticate, so the caller can try it as a head. The certificate
-    /// of a complete message 2 or a reply is verified with `control`
-    /// released.
+    /// not authenticate, so the caller can try it as a head.
     pub(crate) fn handle_msg2(
         &self,
+        ctl: &mut Control,
         now: Now,
-        from: Via<'_>,
-        index: u32,
+        from: Via,
+        (index, vpn): (u32, IpAddr),
         packet: &[u8],
-        out: &mut dyn Transmit,
     ) -> bool {
         if let Some(addr) = from.direct_addr()
             && !self.remote_allow.allow(addr.ip())
@@ -1071,37 +1228,34 @@ impl Node {
             crate::rate_limited!(DEBUG, now.mono, addr.ip(), "handshake refused: lighthouse.remote_allow_list denies the address", %from);
             return true;
         }
-        self.note_now(now);
-        let (vpn, got) = {
-            let mut ctl = self.control.lock();
-            let Some(vpn) = ctl.hs.by_index.get(&index).copied() else {
-                return false;
-            };
-            match self.read_reply(&mut ctl, from, vpn, index, packet) {
-                Some(got) => (vpn, got),
-                None => return false,
-            }
+        self.note_now(ctl, now);
+        let Some(got) = self.read_reply(ctl, from, vpn, index, packet) else {
+            return false;
         };
-        let pki = self.pki.clone();
+        // Reading message 2 (DHs, decapsulation) and verifying a
+        // certificate run with the control lock released ([`super::released`]).
+        let (pki, now_secs) = (self.pki.clone(), now.unix_secs());
         match got {
             Got::Held => {}
             Got::Cert(der) => {
-                let checked = verify_peer_cert(&pki, now.unix_secs(), &der, None);
-                let mut ctl = self.control.lock();
-                self.offered_cert(&mut ctl, now, vpn, checked, out);
+                let job = super::released::CertJob {
+                    vpn,
+                    der,
+                    pki,
+                    now_secs,
+                };
+                ctl.released.push(super::released::Job::Cert(Box::new(job)));
             }
-            Got::Done(c, my_cert, vias) => {
-                let checked =
-                    verify_peer_cert(&pki, now.unix_secs(), &c.peer.cert, Some(&c.peer_static));
-                let mut ctl = self.control.lock();
-                let done = Done {
+            Got::Pair(pair) => {
+                let job = super::released::Msg2Job {
                     vpn,
                     index,
-                    completed: *c,
-                    my_cert,
-                    vias,
+                    pair: *pair,
+                    pki,
+                    now_secs,
+                    now_mono: now.mono,
                 };
-                self.complete_handshake(&mut ctl, now, done, checked, out);
+                ctl.released.push(super::released::Job::Msg2(Box::new(job)));
             }
         }
         true
@@ -1112,126 +1266,133 @@ impl Node {
     fn read_reply(
         &self,
         ctl: &mut Control,
-        from: Via<'_>,
+        from: Via,
         vpn: IpAddr,
         index: u32,
         packet: &[u8],
     ) -> Option<Got> {
-        let got = ctl.tunnels.with(vpn, |st| {
-            let open = st.peer.tunnel().open_round()?;
-            // Relayed replies must arrive via one of our relays or one we sent
-            // message 1 through; the relay stamp is verified after cert parsing.
-            let last_relays = st.payload().map_or(&[][..], |p| &p.last_relays[..]);
-            let relay_ok = match from.relay {
-                Some(r) if !r.own => r.hop.vpn_addrs.iter().any(|a| last_relays.contains(a)),
-                _ => true,
-            };
-            let round = st.round_mut(open)?;
-            let req = if index == open {
-                match &round.hello {
-                    Hello::CertRequest(req) => Some(req),
-                    Hello::Msg1 { .. } => None,
-                }
-            } else {
-                Some(&round.ask.as_ref().filter(|(req, _)| req.id == index)?.0)
-            };
-            if let Some(req) = req {
-                let cert = req.read(packet)?;
-                if !relay_ok {
-                    tracing::debug!(peer = %vpn, %from, "dropping a certificate reply: not through a relay we use");
-                    return Some(Got::Held);
-                }
-                return Some(Got::Cert(cert));
+        let st = ctl.tunnels.get_mut(vpn)?;
+        let open = st.peer.tunnel().open_round()?;
+        // Relayed replies must arrive via one of our relays or one we sent
+        // message 1 through; the relay stamp is verified after cert parsing.
+        let last_relays = st.payload().map_or(&[][..], |p| &p.last_relays[..]);
+        let relay_ok = match from.relay {
+            Some(r) if !r.own => ctl
+                .hostmap
+                .get(r.hop)
+                .is_some_and(|h| h.vpn_addrs.iter().any(|a| last_relays.contains(a))),
+            _ => true,
+        };
+        let round = st.round_mut(open)?;
+        let req = if index == open {
+            match &round.hello {
+                Hello::CertRequest(req) => Some(req),
+                Hello::Msg1 { .. } => None,
             }
-            let Hello::Msg1 { init, my_cert } = &round.hello else {
-                return None;
-            };
-            // Unauthenticated datagrams never change the round.
-            let part = init.part(packet)?;
+        } else {
+            Some(&round.ask.as_ref().filter(|(req, _)| req.id == index)?.0)
+        };
+        if let Some(req) = req {
+            let cert = req.read(packet)?;
             if !relay_ok {
-                tracing::debug!(peer = %vpn, %from, "dropping handshake message 2: not through a relay we use");
+                tracing::debug!(peer = %vpn, %from, "dropping a certificate reply: not through a relay we use");
                 return Some(Got::Held);
             }
-            let other = match round.half.take() {
-                Some((p, b, v)) if p != part => (b, v),
-                kept => {
-                    // The first of its part, or another copy (or reply) of
-                    // the part already held: hold the newer, unless that only
-                    // trades a direct path for a relayed one.
-                    let keep_old = kept.as_ref().is_some_and(|(_, b, v)| {
-                        b[..] == *packet && v.relay.is_none() && from.is_relayed()
-                    });
-                    round.half = match keep_old {
-                        true => kept,
-                        false => Some((part, packet.to_vec(), from.to_owned())),
-                    };
-                    return Some(Got::Held);
-                }
-            };
-            let (b, v) = other;
-            let (p1, p2, vias) = match part {
-                Part::P1 => (packet, &b[..], [from.to_owned(), v.clone()]),
-                Part::P2 => (&b[..], packet, [v.clone(), from.to_owned()]),
-            };
-            match init.read_msg2(p1, p2) {
-                Ok(c) => Some(Got::Done(Box::new(c), my_cert.clone(), vias)),
-                Err(e) => {
-                    // Halves of two replies (the responder restarted between
-                    // them): keep the newer half and wait for its partner.
-                    inc(&self.stats.handshakes_msg2_rejected);
-                    tracing::debug!(peer = %vpn, %from, error = %e, "handshake message 2 parts do not match; keeping the newer");
-                    round.half = Some((part, packet.to_vec(), from.to_owned()));
-                    Some(Got::Held)
-                }
+            return Some(Got::Cert(cert));
+        }
+        let Hello::Msg1 { init, my_cert } = &round.hello else {
+            return None;
+        };
+        // Unauthenticated datagrams never change the round.
+        let part = init.part(packet)?;
+        if !relay_ok {
+            tracing::debug!(peer = %vpn, %from, "dropping handshake message 2: not through a relay we use");
+            return Some(Got::Held);
+        }
+        let other = match round.half.take() {
+            Some((p, b, v)) if p != part => (b, v),
+            kept => {
+                // The first of its part, or another copy (or reply) of
+                // the part already held: hold the newer, unless that only
+                // trades a direct path for a relayed one.
+                let keep_old = kept.as_ref().is_some_and(|(_, b, v)| {
+                    b[..] == *packet && v.relay.is_none() && from.is_relayed()
+                });
+                round.half = match keep_old {
+                    true => kept,
+                    false => Some((part, packet.to_vec(), from.to_owned())),
+                };
+                return Some(Got::Held);
             }
-        });
-        got.flatten()
+        };
+        let (b, v) = other;
+        let (p1, p2, vias) = match part {
+            Part::P1 => (packet.to_vec(), b, [from.to_owned(), v]),
+            Part::P2 => (b, packet.to_vec(), [v, from.to_owned()]),
+        };
+        Some(Got::Pair(Box::new(super::released::Msg2Pair {
+            init: init.clone(),
+            p1,
+            p2,
+            my_cert: my_cert.clone(),
+            vias,
+            newer: part,
+        })))
     }
 
-    /// Installs the session of a complete message 2 whose certificate was
-    /// verified outside `control` (`checked`), if its round is still open
-    /// and the book, re-checked here under `control`, does not outrank the
-    /// certificate.
-    fn complete_handshake(
+    /// Commit only to the same open round. A later round may reuse
+    /// its index, so also check the identity of the initiator.
+    pub(crate) fn complete_handshake(
         &self,
         ctl: &mut Control,
         now: Now,
-        done: Done,
-        checked: Result<PeerCert, CertError>,
+        job: Msg2Job,
+        result: Msg2Result,
         out: &mut dyn Transmit,
     ) {
-        let Done {
-            vpn,
-            index,
-            completed,
-            my_cert,
-            vias,
-        } = done;
+        let Msg2Job {
+            vpn, index, pair, ..
+        } = job;
+        let round = ctl
+            .tunnels
+            .get_mut(vpn)
+            .filter(|st| st.peer.tunnel().open_round() == Some(index))
+            .and_then(|st| st.round_mut(index));
+        let Some(round) = round.filter(
+            |r| matches!(&r.hello, Hello::Msg1 { init, .. } if Arc::ptr_eq(init, &pair.init)),
+        ) else {
+            #[cfg(test)]
+            crate::wiretap::seam_dropped("message 2 for a round that ended");
+            return;
+        };
+        let vias = pair.vias;
         // Prefer the direct path for the session: `p1`'s, else `p2`'s.
         let via = vias
             .iter()
             .find(|v| v.relay.is_none())
             .unwrap_or(&vias[0])
             .as_via();
-        let open = ctl
-            .tunnels
-            .with(vpn, |st| st.peer.tunnel().open_round())
-            .flatten();
-        if open != Some(index) {
-            tracing::debug!(peer = %vpn, from = %via, "dropping handshake message 2: its round ended while the certificate was checked");
-            return;
-        }
-        let pki = self.pki.clone();
-        let checked = match checked {
-            Ok(c) => c,
-            Err(e) => {
-                inc(&self.stats.handshakes_msg2_rejected);
-                refuse_cert(now.mono, via, &completed.peer.cert, &e);
+        let (completed, book) = match result {
+            Ok(x) => x,
+            Err(Msg2Error::Parts(e)) => {
+                // A restart between halves can mix replies. Keep only the newer half.
+                let [a, b] = vias;
+                round.half = Some(match pair.newer {
+                    Part::P1 => (Part::P1, pair.p1, a),
+                    Part::P2 => (Part::P2, pair.p2, b),
+                });
+                ctl.stats.handshakes_msg2_rejected += 1;
+                tracing::debug!(peer = %vpn, error = %e, "handshake message 2 parts do not match; keeping the newer");
+                return;
+            }
+            Err(Msg2Error::Cert(e, cert)) => {
+                ctl.stats.handshakes_msg2_rejected += 1;
+                refuse_cert(now.mono, via, &cert, &e);
                 return;
             }
         };
-        let peer = checked.peer.clone();
-        let remote_index = completed.peer.index;
+        debug_assert_eq!(completed.local_index, index);
+        let peer = &completed.cs.peer_cert;
         let level = self.level_of(&peer.certificate);
         if let Some(v) = vias
             .iter()
@@ -1240,69 +1401,49 @@ impl Node {
             tracing::debug!(peer = %vpn, from = %v.as_via(), ?level, "dropping handshake message 2: isolation");
             return;
         }
-        let peer_cands = if isolation::shares_candidates(level) {
-            super::path::Candidates::new(&completed.peer.cands)
-        } else {
-            Default::default()
+        let Some((vpn_addrs, any_common)) =
+            Self::validate_peer_cert(&self.pki, now.mono, via, peer)
+        else {
+            return;
         };
-        let networks = peer.certificate.networks().to_vec();
-        let mut vpn_addrs = Vec::with_capacity(networks.len());
-        let mut any_common = false;
-        for n in &networks {
-            let a = n.addr();
-            if pki.state.is_vpn_addr(a) {
-                refuse_own_addr(now.mono, via, &peer);
-                return;
-            }
-            vpn_addrs.push(a);
-            if pki.state.in_vpn_networks(a) {
-                any_common = true;
-            }
-        }
         // Reject if the responder's certificate no longer includes the target
         // address; the attempt will time out and re-query the key.
         if !vpn_addrs.contains(&vpn) {
-            inc(&self.stats.handshakes_msg2_rejected);
-            crate::rate_limited!(INFO, now.mono, vpn, "handshake answered with a certificate for other addresses", peer = %vpn, answered_by = %peer_label(&peer, &vpn_addrs), from = %via);
+            ctl.stats.handshakes_msg2_rejected += 1;
+            crate::rate_limited!(INFO, now.mono, vpn, "handshake answered with a certificate for other addresses", peer = %vpn, answered_by = %peer_label(peer), from = %via);
             return;
         }
-        if let Some(v) = vias
-            .iter()
-            .find(|v| v.relay.as_ref().is_some_and(|r| !vpn_addrs.contains(&r.1)))
-        {
+        if let Some(v) = vias.iter().find(|v| {
+            v.relay
+                .as_ref()
+                .is_some_and(|r| !vpn_addrs.contains(&r.stamp))
+        }) {
             tracing::debug!(peer = %vpn, from = %v.as_via(), "dropping handshake message 2: the relay names another peer");
             return;
         }
         if self.sync_holds(ctl, vpn_addrs[0]) {
-            inc(&self.stats.handshakes_held);
+            ctl.stats.handshakes_held += 1;
             return;
         }
-        // Checked against the book under `control` before the session is
-        // installed; a superseded or revoked answer is ignored so a newer
-        // certificate's message 2 can still complete the round. Older
-        // sessions this certificate supersedes are evicted here.
-        if !self.admit_handshake_cert(ctl, now, &checked.book, out) {
-            inc(&self.stats.handshakes_msg2_rejected);
+        // Checked against the book before the session is installed; a
+        // superseded or revoked answer is ignored so a newer certificate's
+        // message 2 can still complete the round. Older sessions this
+        // certificate supersedes are evicted here.
+        if !self.admit_handshake_cert(ctl, now, &book, out) {
+            ctl.stats.handshakes_msg2_rejected += 1;
             return;
         }
-        let roles = (completed.role, completed.peer.role);
-        let peer_epoch = completed.peer.epoch;
-        let cs = self.session_from(&pki, now.mono, completed, peer.clone(), my_cert, &vpn_addrs);
-        let Some((tries, started, rekey)) = ctl
-            .tunnels
-            .with(vpn, |st| st.peer.tunnel().attempt_progress())
-            .flatten()
-        else {
+        let Some(st) = ctl.tunnels.get(vpn) else {
             return;
         };
-        let queued = ctl
-            .tunnels
-            .pending(vpn, |p| p.packet_store.len())
-            .unwrap_or(0);
+        let Some((tries, started, rekey)) = st.peer.tunnel().attempt_progress() else {
+            return;
+        };
+        let queued = st.payload().map_or(0, |p| p.packet_store.len());
         tracing::debug!(
-            peer = %peer_label(&peer, &vpn_addrs), from = %via,
+            peer = %peer_label(peer), from = %via,
             fingerprint = %peer.fingerprint,
-            psk = %crate::logging::Opt(&cs.psk_id),
+            psk = %crate::logging::Opt(&completed.cs.psk_id),
             common_networks = any_common,
             after = %crate::logging::Dur(now.mono.duration_since(started)),
             tries,
@@ -1310,45 +1451,24 @@ impl Node {
             queued,
             "handshake completed"
         );
-        let remotes = ctl
-            .tunnels
-            .pending(vpn, |p| p.remotes.clone())
-            .flatten()
-            .unwrap_or_else(|| ctl.lighthouse.query_cache(&vpn_addrs));
-        let hi = Arc::new(Session::new(SessionInit {
-            peer: ctl.tunnels.entry(vpn_addrs[0]),
-            vpn_addrs,
-            local_index: index,
-            remote_index,
-            cs,
-            remotes,
-            reply: None,
-            expires: true,
-            remote: self.via_remote(via),
-            cands: peer_cands,
-            peer_epoch,
-            roles,
-            level,
-            epoch: out.epoch(),
-            now: now.mono,
-        }));
-        inc(&self.stats.handshakes_completed);
+        let key = vpn_addrs[0];
+        let remote = self.via_remote(via);
+        let init = completed.into_init(&vpn_addrs, level, remote, None, now.mono, out.epoch());
+        let hid = self.new_session(ctl, init);
+        ctl.stats.handshakes_completed += 1;
         // Install the session, send confirmation to the responder, and flush queued packets.
-        let key = hi.vpn_addrs[0];
         #[cfg(test)]
         {
-            let obs = crate::wiretap::PathObs::Handshake {
-                from: self.via_remote(via),
-            };
+            let obs = crate::wiretap::PathObs::Handshake { from: remote };
             crate::wiretap::path(key, obs);
         }
         if key == vpn {
-            let answer = Answer::Peer(hi.local_index);
+            let answer = Answer::Peer(hid);
             let ev = Event::Completed {
                 round: index,
                 answer,
             };
-            self.tunnel_event_on(ctl, now, vpn, ev, &hi, out);
+            self.tunnel_event_on(ctl, now, vpn, ev, hid, out);
         } else {
             let answer = Answer::Elsewhere;
             let p = self.tunnel_event(
@@ -1361,31 +1481,32 @@ impl Node {
                 },
                 out,
             );
-            let ev = Event::Install(hi.local_index);
-            self.tunnel_event_on(ctl, now, key, ev, &hi, out);
+            let ev = Event::Install(hid);
+            self.tunnel_event_on(ctl, now, key, ev, hid, out);
             if let Some(p) = p
                 && !p.packet_store.is_empty()
+                && let Some(snap) = ctl.snap_of(hid)
             {
-                self.flush_cached_packets(now, &hi, &hi.path.load(), p.packet_store, out);
+                self.flush_cached_packets(ctl, now, hid, &snap, p.packet_store, out);
             }
         }
-        hi.remotes.refresh_from_handshake(&hi.vpn_addrs);
-        if ctl.lighthouse.is_any_lighthouse_addr(&hi.vpn_addrs) {
+        ctl.lighthouse.refresh_remote(&vpn_addrs);
+        if ctl.lighthouse.is_any_lighthouse_addr(&vpn_addrs) {
             self.with_lighthouse(ctl, now, out, |lh, io| lh.keepalive(now, io));
         }
     }
 
-    /// Sends packets queued during a handshake attempt over `hi` using `snap`.
+    /// Sends packets queued during a handshake attempt over `hid` using `snap`.
     pub(crate) fn flush_cached_packets(
         &self,
+        ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
         snap: &super::path::Snapshot,
         store: Vec<CachedPacket>,
         out: &mut dyn Transmit,
     ) {
         let mut buf = vec![0u8; super::MTU + super::HEADROOM + super::TAILROOM];
-        let fw = &self.firewall;
         for cp in store {
             if cp.firewall {
                 let fp = match ParsedPacket::parse(&cp.packet, false) {
@@ -1395,48 +1516,42 @@ impl Node {
                         continue;
                     }
                 };
-                if let Err(reason) =
-                    fw.check(now.mono, &fp, false, &hi.cs.peer_info(&hi.vpn_addrs), None)
-                {
+                let Some(hi) = ctl.hostmap.get(hid) else {
+                    return;
+                };
+                let peer = hi.cs.peer_info(&hi.vpn_addrs);
+                if let Err(reason) = self.firewall.check(now.mono, &fp, false, &peer, None) {
                     tracing::debug!(fw_packet = %fp, %reason, "dropping cached packet");
                     continue;
                 }
             }
             let msg = Msg::new(cp.kind, &cp.packet);
-            if self.send_to(now, hi, snap, None, msg, &mut buf, out) {
-                inc(&self.stats.cached_packets_sent);
+            if self.send_to(ctl, now, hid, snap, None, msg, &mut buf, out) {
+                ctl.stats.cached_packets_sent += 1;
             }
         }
     }
 
     fn send_handshake_response(
         &self,
+        ctl: &mut Control,
         now: Now,
-        to: Via<'_>,
+        to: Via,
         msg: &[u8],
-        hi: &Session,
+        hid: u32,
         out: &mut dyn Transmit,
     ) {
         match to.relay {
             None => out.send_udp(to.addr, msg),
-            Some(r) => self.send_via(now, &r.hop.path.load(), r.hop, r.stamp, msg, out),
+            Some(r) => {
+                if let Some(snap) = ctl.snap_of(r.hop) {
+                    let hop = super::relay::Hop { snap, id: r.hop };
+                    self.send_via(ctl, now, &hop, r.stamp, msg, out);
+                }
+            }
         }
-        tracing::trace!(peer = %hi.peer(), to = %to, "handshake answer sent");
-    }
-
-    /// Confirms `hi` on its first authenticated inbound packet and logs the tunnel up.
-    pub(crate) fn confirm_session(
-        &self,
-        ctl: &mut Control,
-        now: Now,
-        hi: &Arc<Session>,
-        out: &mut dyn Transmit,
-    ) {
-        let ev = Event::FirstRx(hi.local_index);
-        self.tunnel_event(ctl, now, hi.vpn_addrs[0], ev, out);
-        self.settle_reply(ctl, hi);
-        if self.hostmap.read().contains(hi) {
-            self.log_tunnel_up(ctl, now, hi);
+        if let Some(hi) = ctl.hostmap.get(hid) {
+            tracing::trace!(peer = %hi.peer(), to = %to, "handshake answer sent");
         }
     }
 }

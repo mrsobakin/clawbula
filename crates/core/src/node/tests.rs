@@ -1,7 +1,6 @@
 //! Node scenario tests on the simulator and unit tests for connection/handshake managers.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::sim::{Ca, Datagram, Sim, merged, node_cfg, udp_packet};
@@ -57,13 +56,13 @@ fn local_interfaces_default_exclusion() {
         ]
     };
     let check = |extra: &str, nets: &[&str], addrs: &[&str]| {
-        let p = pair_with(extra, "");
-        let n = p.sim.node(p.a);
+        let mut p = pair_with(extra, "");
+        let n = p.sim.node_mut(p.a);
         n.set_local_interfaces(ifs());
         let want: Vec<IpNet> = nets.iter().map(|s| net(s).trunc()).collect();
-        assert_eq!(**n.local_nets.load(), want, "{extra}");
+        assert_eq!(n.ctl.local_nets, want, "{extra}");
         let want: Vec<IpAddr> = addrs.iter().map(|s| ip(s)).collect();
-        assert_eq!(n.control.lock().lighthouse.local_addrs(), want, "{extra}");
+        assert_eq!(n.ctl.lighthouse.local_addrs(), want, "{extra}");
     };
     check("", &["192.168.1.0/24"], &["192.168.1.5"]);
     check(
@@ -102,11 +101,7 @@ fn handshake_and_traffic() {
     assert!(sim.tunnel(b, a));
     assert_eq!(sim.nodes[b].take_tun(), vec![pkt.clone()]);
     assert!(sim.ping_pong(a, b, 1000, 2000));
-    let hs = sim
-        .node(a)
-        .stats
-        .handshakes_completed
-        .load(Ordering::Relaxed);
+    let hs = sim.node(a).stats().handshakes_completed;
     assert_eq!(hs, 1);
     let ha = sim.node(a).tunnel(ip("10.0.0.2")).unwrap();
     assert!(ha.message_counter >= 4);
@@ -125,7 +120,7 @@ fn status_reports_peers_and_traffic() {
     }
     sim.run();
     let now = sim.now;
-    let (sa, sb) = (sim.node(a).status(now), sim.node(b).status(now));
+    let (sa, sb) = (sim.node_mut(a).status(now), sim.node_mut(b).status(now));
     assert_eq!(sa.name, "a");
     assert_eq!(sa.now, now.unix_nanos / 1_000_000);
     assert_eq!(sa.network_id, sim.node(a).network_id());
@@ -154,12 +149,21 @@ fn status_reports_peers_and_traffic() {
     sim.advance(ms(500), ms(100));
     assert!(sim.ping_pong(a, b, 1101, 2000));
     sim.run();
-    let pa2 = sim.node(a).status(sim.now).peers.remove(0);
+    let pa2 = {
+        let now = sim.now;
+        sim.node_mut(a).status(now)
+    }
+    .peers
+    .remove(0);
     assert!(pa2.tx_packets > pa.tx_packets && pa2.rx_bytes > pa.rx_bytes);
     assert!(pa2.latest_handshake > pa.latest_handshake, "rekeyed");
     assert_eq!(pa2.up_since, pa.up_since);
 
-    let json = serde_json::to_value(sim.node(a).status(sim.now)).unwrap();
+    let json = serde_json::to_value({
+        let now = sim.now;
+        sim.node_mut(a).status(now)
+    })
+    .unwrap();
     assert_eq!(json["peers"][0]["name"], "b");
     assert_eq!(json["stats"]["handshakes_completed"].as_u64(), Some(2));
     assert_eq!(json["peers"][0]["remote"], sim.nodes[b].addr.to_string());
@@ -171,7 +175,10 @@ fn status_lists_pending_handshakes() {
     sim.drop_fn = Some(Box::new(|_| true));
     sim.send_tun(a, &udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"x"));
     sim.advance(ms(1000), ms(100));
-    let st = sim.node(a).status(sim.now);
+    let st = {
+        let now = sim.now;
+        sim.node_mut(a).status(now)
+    };
     assert!(st.peers.is_empty());
     assert_eq!(st.handshakes.len(), 1);
     let h = &st.handshakes[0];
@@ -204,43 +211,37 @@ fn cached_packets_flushed_after_handshake() {
     sim.advance(ms(300), ms(100));
     assert!(sim.tunnel(a, b));
     assert_eq!(sim.nodes[b].take_tun(), pkts);
-    assert_eq!(
-        sim.node(a)
-            .stats
-            .cached_packets_sent
-            .load(Ordering::Relaxed),
-        3
-    );
+    assert_eq!(sim.node(a).stats().cached_packets_sent, 3);
     assert!(sim.node(a).pending_handshakes().is_empty());
 }
 
 #[test]
-fn waiting_packets_join_the_attempt_without_the_control_mutex() {
+fn waiting_packets_join_the_attempt() {
     let Pair { mut sim, a, b } = pair();
     sim.drop_fn = Some(Box::new(|_| true));
     let pkt = |i: u16| udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1000 + i, 2000, b"x");
     sim.send_tun(a, &pkt(0));
-    let (node, now) = (sim.node(a).clone(), sim.now);
-    let held = std::sync::atomic::AtomicBool::new(true);
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::scope(|s| {
-        let (node, held) = (&node, &held);
-        s.spawn(move || {
-            node.with_control(|_| {
-                tx.send(()).unwrap();
-                std::thread::sleep(ms(300));
-                held.store(false, Ordering::Relaxed);
-            })
-        });
-        rx.recv().unwrap();
+    let now = sim.now;
+    {
+        let node = sim.node_mut(a);
         let cp = CachedPacket {
             kind: crate::wire::Inner::Ip,
             packet: pkt(1),
             firewall: true,
         };
-        assert!(node.join_attempt(now, ip("10.0.0.2"), vec![cp]).is_ok());
-        assert!(held.load(Ordering::Relaxed), "joined while it was held");
-    });
+        let (env, ctl) = node.parts();
+        assert!(env.join_attempt(ctl, now, ip("10.0.0.2"), vec![cp]).is_ok());
+        let cp = CachedPacket {
+            kind: crate::wire::Inner::Ip,
+            packet: pkt(2),
+            firewall: true,
+        };
+        assert!(
+            env.join_attempt(ctl, now, ip("10.9.9.9"), vec![cp])
+                .is_err(),
+            "no attempt to join"
+        );
+    }
     sim.drop_fn = None;
     sim.advance(ms(300), ms(100));
     assert_eq!(sim.nodes[b].take_tun(), vec![pkt(0), pkt(1)]);
@@ -254,13 +255,7 @@ fn cached_packet_store_is_capped() {
         let p = udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1000 + i, 2000, b"x");
         sim.send_tun(a, &p);
     }
-    assert_eq!(
-        sim.node(a)
-            .stats
-            .cached_packets_dropped
-            .load(Ordering::Relaxed),
-        10
-    );
+    assert_eq!(sim.node(a).stats().cached_packets_dropped, 10);
 }
 
 #[test]
@@ -274,7 +269,7 @@ fn simultaneous_handshakes_converge() {
             let mut buf = vec![0u8; HEADROOM + p.len() + TAILROOM];
             buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(p);
             let n = &mut sim.nodes[i];
-            n.worker
+            n.node
                 .handle_tun(now, &mut buf, HEADROOM, p.len(), &mut n.out);
         }
     }
@@ -329,13 +324,7 @@ fn handshake_retries_with_loss_and_timeout() {
     assert_eq!(sim2.node(n).pending_handshakes().len(), 1);
     sim2.advance(Duration::from_secs(2), ms(100));
     assert!(sim2.node(n).pending_handshakes().is_empty());
-    assert_eq!(
-        sim2.node(n)
-            .stats
-            .handshakes_timed_out
-            .load(Ordering::Relaxed),
-        1
-    );
+    assert_eq!(sim2.node(n).stats().handshakes_timed_out, 1);
     assert!(sim2.dropped >= 10, "sent {} handshakes", sim2.dropped);
 }
 
@@ -360,7 +349,7 @@ fn firewall_deny_and_reject() {
     sim.nodes[a].tun_rx.clear();
     sim.send_tun(a, &bad);
     assert!(sim.nodes[b].take_tun().is_empty());
-    assert_eq!(sim.node(b).stats.fw_drops_in.load(Ordering::Relaxed), 1);
+    assert_eq!(sim.node(b).stats().fw_drops_in, 1);
     let rejects = sim.nodes[a].take_tun();
     assert_eq!(rejects.len(), 1);
     assert_eq!(rejects[0][9], 1, "icmp");
@@ -402,7 +391,7 @@ fn peer_restart_recovers_within_dead_peer_timeout() {
     }
     let took = recovered.expect("traffic recovered");
     assert!(took <= Duration::from_secs(10), "recovered after {took:?}");
-    assert!(sim.node(b).stats.rx_junk.load(Ordering::Relaxed) >= 10);
+    assert!(sim.node(b).stats().rx_junk >= 10);
     assert!(sim.ping_pong(a, b, 3, 4));
 }
 
@@ -412,7 +401,7 @@ fn dead_peer_starts_handshakes() {
     assert!(sim.ping_pong(a, b, 1, 2));
     let b_addr = sim.nodes[b].addr;
     sim.drop_fn = Some(Box::new(move |d| d.dst == b_addr));
-    let rekeys = |sim: &Sim| sim.node(a).stats.rekeys_started.load(Ordering::Relaxed);
+    let rekeys = |sim: &Sim| sim.node(a).stats().rekeys_started;
     for _ in 0..2 {
         let p = udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"x");
         sim.send_tun(a, &p);
@@ -457,9 +446,9 @@ fn next_challenge(data: bool) -> Duration {
     assert!(sim.ping_pong(a, b, 1, 2));
     let challenging = |sim: &Sim| {
         sim.node(a)
-            .hostmap
+            .hostmap()
             .by_vpn_addr(ip("10.0.0.2"))
-            .and_then(|h| h.with_path(|m| m.challenging()))
+            .and_then(|h| sim.node(a).path_of(h, |m| m.challenging()))
             == Some(true)
     };
     let mut i = 0u16;
@@ -583,7 +572,7 @@ fn passive_keepalive() {
     sizes.sort();
     sizes.dedup();
     assert!(sizes.len() > 1, "keepalive sizes vary: {b_to_a:?}");
-    assert_eq!(sim.node(a).stats.rekeys_started.load(Ordering::Relaxed), 0);
+    assert_eq!(sim.node(a).stats().rekeys_started, 0);
 
     // Idle: at most one final keepalive and no challenge. Use 250 ms steps
     // (< the 500 ms `QUIET_SUSPECT - KEEPALIVE_LATEST` margin; real wheels are 50 ms).
@@ -606,40 +595,30 @@ fn passive_keepalive() {
 fn close_tunnel_and_shutdown() {
     let Pair { mut sim, a, b } = pair();
     assert!(sim.ping_pong(a, b, 1, 2));
-    let hs = sim
-        .node(b)
-        .stats
-        .handshakes_completed
-        .load(Ordering::Relaxed);
+    let hs = sim.node(b).stats().handshakes_completed;
     let old_b = sim
         .node(b)
-        .hostmap
-        .by_vpn_addr(ip("10.0.0.1"))
+        .hostmap()
+        .session_by_vpn(ip("10.0.0.1"))
         .unwrap()
         .local_index;
     assert!(sim.with_node(a, |n, now, out| n.close_tunnel(now, ip("10.0.0.2"), out)));
     assert!(!sim.tunnel(a, b));
     assert!(sim.tunnel(b, a), "the peer is not told");
     assert!(sim.ping_pong(a, b, 3, 4));
-    assert_eq!(
-        sim.node(b)
-            .stats
-            .handshakes_completed
-            .load(Ordering::Relaxed),
-        hs + 1
-    );
+    assert_eq!(sim.node(b).stats().handshakes_completed, hs + 1);
     // The old session stays as `previous` until it expires.
     sim.advance(Duration::from_secs(12), Duration::from_secs(1));
-    assert!(sim.node(b).hostmap.by_index(old_b).is_some(), "kept");
+    assert!(sim.node(b).hostmap().by_index(old_b).is_some(), "kept");
     for i in 0..10 {
         sim.advance(Duration::from_secs(20), Duration::from_secs(1));
         assert!(sim.ping_pong(a, b, 5, 6 + i));
     }
     assert!(
-        sim.node(b).hostmap.by_index(old_b).is_none(),
+        sim.node(b).hostmap().by_index(old_b).is_none(),
         "the old session went"
     );
-    assert_eq!(sim.node(a).shutdown(), 1);
+    assert_eq!(sim.node_mut(a).shutdown(), 1);
     assert!(sim.node(a).is_retired() && sim.node(a).poll_timeout().is_none());
 }
 
@@ -739,12 +718,22 @@ fn exit_node_and_the_overlay_range() {
     // Inject raw tunnel packets bypassing sender-side checks to test receiver validation.
     let inject = |sim: &mut Sim, from: usize, to: IpAddr, packet: &[u8]| {
         sim.with_node(from, |n, now, out| {
-            let hi = n.hostmap.by_vpn_addr(to).expect("tunnel");
-            let snap = hi.path.load();
-            assert!(n.send_to(now, &hi, &snap, None, send::Msg::ip(packet), &mut [], out));
+            let hi = n.hostmap().by_vpn_addr(to).expect("tunnel");
+            let snap = n.snap_of(hi).unwrap();
+            let (env, ctl) = n.parts();
+            assert!(env.send_to(
+                ctl,
+                now,
+                hi,
+                &snap,
+                None,
+                send::Msg::ip(packet),
+                &mut Vec::new(),
+                out
+            ));
         });
     };
-    let drops = |sim: &Sim, i: usize| sim.node(i).stats.fw_drops_in.load(Ordering::Relaxed);
+    let drops = |sim: &Sim, i: usize| sim.node(i).stats().fw_drops_in;
     let spoof = udp_packet(ip("10.0.0.2"), ip("10.0.0.1"), 7, 1000, b"spoof");
     let before = drops(&sim, a);
     inject(&mut sim, x, ip("10.0.0.1"), &spoof);
@@ -872,15 +861,11 @@ fn rebuild_with_renewed_cert_rehandshakes_at_once() {
     let a = sim.add_node_at("a", &ya, ma.clone(), addr_a);
     let b = sim.add_node_at("b", &yb, mb, addr_b);
     assert!(sim.ping_pong(a, b, 1, 2));
-    let hs = sim
-        .node(b)
-        .stats
-        .handshakes_completed
-        .load(Ordering::Relaxed);
+    let hs = sim.node(b).stats().handshakes_completed;
     let stale = sim
         .node(b)
-        .hostmap
-        .by_vpn_addr(ip("10.0.0.1"))
+        .hostmap()
+        .session_by_vpn(ip("10.0.0.1"))
         .unwrap()
         .local_index;
 
@@ -891,13 +876,7 @@ fn rebuild_with_renewed_cert_rehandshakes_at_once() {
     assert!(sim.ping_pong(b, a, 3, 4));
     assert!(sim.ping_pong(a, b, 5, 6));
     sim.advance(Duration::from_secs(12), Duration::from_secs(1));
-    assert_eq!(
-        sim.node(b)
-            .stats
-            .handshakes_completed
-            .load(Ordering::Relaxed),
-        hs + 1
-    );
+    assert_eq!(sim.node(b).stats().handshakes_completed, hs + 1);
     assert_eq!(
         sim.node(b)
             .cert_by_vpn_addr(ip("10.0.0.1"))
@@ -906,13 +885,13 @@ fn rebuild_with_renewed_cert_rehandshakes_at_once() {
         new_not_after
     );
     // The stale session stays as `previous` until it expires.
-    assert!(sim.node(b).hostmap.by_index(stale).is_some());
+    assert!(sim.node(b).hostmap().by_index(stale).is_some());
     for i in 0..10 {
         sim.advance(Duration::from_secs(20), Duration::from_secs(1));
         assert!(sim.ping_pong(a, b, 7, 8 + i));
     }
     assert!(
-        sim.node(b).hostmap.by_index(stale).is_none(),
+        sim.node(b).hostmap().by_index(stale).is_none(),
         "no stale session"
     );
 }
@@ -932,15 +911,15 @@ fn hosts_report_again_to_a_rebuilt_lighthouse() {
     sim.tick();
     assert!(sim.tunnel(a, l) && sim.tunnel(l, a));
     let va = sim.nodes[a].vpn;
-    let old = Arc::clone(sim.node(l));
 
     let (cfg, m) = (sim.nodes[l].cfg.clone(), sim.nodes[l].material.clone());
     sim.rebuild(l, &cfg, m).unwrap();
+    let old = sim.retired.last().expect("the replaced node");
     assert!(old.is_retired());
     assert!(old.poll_timeout().is_none());
     assert!(sim.tunnel(a, l) && sim.tunnel(l, a));
     let rl = sim.node(l).query_lighthouse(va).expect("a reported");
-    assert!(!rl.copy_addrs().is_empty());
+    assert!(!rl.is_empty());
 }
 
 #[test]
@@ -948,14 +927,15 @@ fn failed_rebuild_keeps_the_old_node() {
     let Pair { mut sim, a, b } = pair();
     assert!(sim.ping_pong(a, b, 1, 2));
     let idx = sim.node(a).tunnel(sim.nodes[b].vpn).unwrap().local_index;
-    let old = Arc::clone(sim.node(a));
+    let old = format!("{:p}", sim.node(a) as *const Node);
     let bad = merged(
         &sim.nodes[a].cfg,
         "[[firewall.inbound]]\nproto = \"tcp\"\nport = 22\n",
     );
     let m = sim.nodes[a].material.clone();
     assert!(sim.rebuild(a, &bad, m).is_err());
-    assert!(Arc::ptr_eq(&old, sim.node(a)));
+    assert!(sim.retired.is_empty(), "nothing replaced");
+    let _ = old;
     assert!(sim.tunnel(b, a), "b was not told anything");
     assert!(sim.ping_pong(a, b, 3, 4));
     assert_eq!(
@@ -988,7 +968,12 @@ fn handshake_through_the_lighthouse() {
     assert!(sim.tunnel(a, b), "a reached b through the lighthouse");
     assert!(sim.nodes[b].take_tun().contains(&p));
     assert!(sim.ping_pong(a, b, 3, 4));
-    assert!(sim.node(l).stats.get(&sim.node(l).stats.relay_forwarded) > 0);
+    assert!(
+        sim.node(l)
+            .stats()
+            .get(&sim.node(l).stats().relay_forwarded)
+            > 0
+    );
     assert!(
         sim.node(a)
             .tunnel(ip("10.0.0.2"))
@@ -1183,22 +1168,21 @@ fn unauthenticated_input_gets_no_answer() {
     probes.push(wrong);
     probes.push(wrong_tail);
 
-    let now = sim.now;
     for p in &probes {
         for src in [from, "10.0.0.5:31000".parse().unwrap()] {
+            sim.receive(b, src, &mut p.clone());
             let n = &mut sim.nodes[b];
-            n.worker.handle_udp(now, src, &mut p.clone(), &mut n.out);
             assert!(n.out.udp.is_empty(), "answered a {}-byte probe", p.len());
             assert!(n.out.tun.is_empty());
         }
     }
     assert_eq!(sim.node(b).tunnels_by_index().len(), hosts);
     assert!(sim.node(b).pending_handshakes().is_empty());
-    let st = &sim.node(b).stats;
-    assert!(st.rx_junk.load(Ordering::Relaxed) > 50);
-    assert!(st.handshakes_psk_rejected.load(Ordering::Relaxed) >= 8);
-    assert!(st.rx_auth_failed.load(Ordering::Relaxed) >= 3);
-    assert!(st.rx_invalid.load(Ordering::Relaxed) >= probes.len() as u64 - 1);
+    let st = &sim.node(b).stats();
+    assert!(st.rx_junk > 50);
+    assert!(st.handshakes_psk_rejected >= 8);
+    assert!(st.rx_auth_failed >= 3);
+    assert!(st.rx_invalid >= probes.len() as u64 - 1);
     assert_eq!(
         sim.node(b).tunnel(ip("10.0.0.1")).unwrap().current_remote,
         Some(sim.nodes[a].addr)
@@ -1273,13 +1257,7 @@ fn static_host_map_alias_is_canonical() {
     let yb = node_cfg(&[], &[], "");
     let a = sim.add_node_at("a", &ya, ma, addr_a);
     let b = sim.add_node_at("b", &yb, mb, addr_b);
-    assert!(
-        sim.node(a)
-            .control
-            .lock()
-            .lighthouse
-            .is_static_host(ip("10.0.0.2"))
-    );
+    assert!(sim.node(a).ctl.lighthouse.is_static_host(ip("10.0.0.2")));
     assert!(sim.ping_pong(a, b, 1, 2));
 }
 
@@ -1288,13 +1266,12 @@ fn static_host_map_alias_is_canonical() {
 #[test]
 fn underlay_from_an_alias_is_dropped() {
     let Pair { mut sim, b, .. } = derived_pair_with("", "");
-    let invalid = |sim: &Sim| sim.node(b).stats.rx_invalid.load(Ordering::Relaxed);
+    let invalid = |sim: &Sim| sim.node(b).stats().rx_invalid;
     let send = |sim: &mut Sim, src: &str| {
         let before = invalid(sim);
-        let now = sim.now;
-        let n = &mut sim.nodes[b];
-        n.worker
-            .handle_udp(now, src.parse().unwrap(), &mut [0x55u8; 100], &mut n.out);
+        // Of message 1 length: the only junk that is looked at further.
+        let mut d = [0x55u8; crate::wire::MSG1_MIN];
+        sim.receive(b, src.parse().unwrap(), &mut d);
         invalid(sim) - before
     };
     // Witness: an ordinary underlay address is not an overlay one.
@@ -1308,18 +1285,19 @@ mod session_helpers {
     use super::*;
     use crate::cert::CachedCertificate;
     use crate::firewall::PeerNetworks;
-    use crate::lighthouse::RemoteList;
     use crate::node::session::SessionInit;
     use std::sync::Arc;
 
+    /// Installs a session with `vpn` on node `i` (keys of our own), returning its local index.
     pub fn add_fake_tunnel(
         sim: &mut Sim,
         i: usize,
         vpn: IpAddr,
         local_index: u32,
         remote_index: u32,
-    ) -> Arc<Session> {
-        let node = sim.node(i).clone();
+    ) -> u32 {
+        let now = sim.now;
+        let node = sim.node_mut(i);
         let pki = node.pki();
         let my_cert = pki.certificate().clone();
         let peer = Arc::new(CachedCertificate {
@@ -1343,40 +1321,40 @@ mod session_helpers {
         );
         let mut cs = cs;
         cs.psk_id = Some(node.pki.credential.psks.primary().id());
-        let hi = Arc::new(Session::new(SessionInit {
-            vpn_addrs: vec![vpn],
-            local_index,
-            remote_index,
-            cs,
-            remotes: Arc::new(RemoteList::new(&[vpn])),
-            reply: None,
-            expires: false,
-            peer: node.with_control(|ctl| ctl.tunnels.entry(vpn)),
-            remote: Remote::Direct("203.0.113.9:31000".parse().unwrap()),
-            cands: Default::default(),
-            peer_epoch: 0,
-            roles: (RolePreference::Either, RolePreference::Either),
-            level: crate::config::Level::Direct,
-            epoch: 0,
-            now: sim.now.mono,
-        }));
-        let now = sim.now;
         let mut sink = crate::node::sim::Sink::default();
-        node.with_control(|ctl| {
-            let ev = crate::node::tunnel::Event::Install(hi.local_index);
-            node.tunnel_event_on(ctl, now, vpn, ev, &hi, &mut sink)
+        node.with_control(|env, ctl| {
+            let hid = env.new_session(
+                ctl,
+                SessionInit {
+                    vpn_addrs: vec![vpn],
+                    local_index,
+                    remote_index,
+                    cs,
+                    reply: None,
+                    expires: false,
+                    remote: Remote::Direct("203.0.113.9:31000".parse().unwrap()),
+                    cands: Default::default(),
+                    peer_epoch: 0,
+                    roles: (RolePreference::Either, RolePreference::Either),
+                    level: crate::config::Level::Direct,
+                    epoch: 0,
+                    now: now.mono,
+                },
+            );
+            let ev = crate::node::tunnel::Event::Install(hid);
+            env.tunnel_event_on(ctl, now, vpn, ev, hid, &mut sink);
         });
-        hi
+        local_index
     }
 
     pub fn tunnel_tick(
-        node: &crate::node::Node,
+        node: &mut crate::node::Node,
         now: Now,
         vpn: IpAddr,
         sink: &mut crate::node::sim::Sink,
     ) {
-        node.with_control(|ctl| {
-            node.tunnel_event(ctl, now, vpn, crate::node::tunnel::Event::Tick, sink)
+        node.with_control(|env, ctl| {
+            env.tunnel_event(ctl, now, vpn, crate::node::tunnel::Event::Tick, sink)
         });
     }
 }
@@ -1397,49 +1375,66 @@ fn connection_manager_timers() {
     let mut sim = single_node("");
     let vpn = ip("172.1.1.2");
     let hi = add_fake_tunnel(&mut sim, 0, vpn, 1099, 9901);
-    let node = sim.node(0).clone();
-    let mut sink = super::sim::Sink::default();
     let t0 = sim.now;
-    hi.note_rx(t0.mono);
+    let node = sim.node_mut(0);
+    let mut sink = super::sim::Sink::default();
+    node.hostmap_mut().get_mut(hi).unwrap().rx.note_rx(t0.mono);
 
     let t0 = t0.advance(Duration::from_secs(1));
-    hi.timers.on_receive(t0.mono, true, true);
+    node.timers_mut(vpn)
+        .unwrap()
+        .on_receive(t0.mono, true, true);
     let t7 = t0.advance(Duration::from_secs(7));
-    tunnel_tick(&node, t7, vpn, &mut sink);
+    tunnel_tick(node, t7, vpn, &mut sink);
     assert!(sink.udp.is_empty());
     let t13 = t0.advance(Duration::from_secs(13));
-    tunnel_tick(&node, t13, vpn, &mut sink);
+    tunnel_tick(node, t13, vpn, &mut sink);
     assert_eq!(sink.udp.len(), 1, "keepalive");
-    assert!(hi.timers.keepalive_since().is_none(), "answered");
+    assert!(
+        node.timers(vpn).unwrap().keepalive_since().is_none(),
+        "answered"
+    );
     sink.udp.clear();
-    hi.timers.on_receive(t13.mono, false, true);
+    node.timers_mut(vpn)
+        .unwrap()
+        .on_receive(t13.mono, false, true);
     let t30 = t0.advance(Duration::from_secs(30));
-    tunnel_tick(&node, t30, vpn, &mut sink);
+    tunnel_tick(node, t30, vpn, &mut sink);
     assert!(sink.udp.is_empty());
 
     // The dead-peer timer (`DEAD_PEER_TIMEOUT`, 20 s) runs from the first
     // unanswered send: not yet past 19 s, and an answer disarms it.
-    hi.timers.on_send(t30.mono, true);
+    node.timers_mut(vpn).unwrap().on_send(t30.mono, true);
     let t49 = t30.advance(Duration::from_secs(19));
-    tunnel_tick(&node, t49, vpn, &mut sink);
+    tunnel_tick(node, t49, vpn, &mut sink);
     assert!(node.pending_handshake(vpn).is_none());
-    hi.timers.on_receive(t49.mono, false, true);
+    node.timers_mut(vpn)
+        .unwrap()
+        .on_receive(t49.mono, false, true);
     let t51 = t30.advance(Duration::from_secs(21));
-    tunnel_tick(&node, t51, vpn, &mut sink);
+    tunnel_tick(node, t51, vpn, &mut sink);
     assert!(node.pending_handshake(vpn).is_none(), "disarmed");
     // Later sends do not push it back.
-    hi.timers.on_send(t51.mono, true);
-    hi.timers.on_send(t51.mono + Duration::from_secs(5), true);
+    node.timers_mut(vpn).unwrap().on_send(t51.mono, true);
+    node.timers_mut(vpn)
+        .unwrap()
+        .on_send(t51.mono + Duration::from_secs(5), true);
     let t70 = t51.advance(Duration::from_secs(19));
-    tunnel_tick(&node, t70, vpn, &mut sink);
+    tunnel_tick(node, t70, vpn, &mut sink);
     assert!(node.pending_handshake(vpn).is_none(), "not yet");
+    let dead_since = node.timers(vpn).unwrap().dead_since();
+    assert!(dead_since.is_some(), "witness: armed");
     let t72 = t51.advance(Duration::from_secs(21));
-    tunnel_tick(&node, t72, vpn, &mut sink);
+    tunnel_tick(node, t72, vpn, &mut sink);
     assert!(
         node.pending_handshake(vpn).is_some(),
         "dead peer: handshake"
     );
-    assert!(hi.timers.dead_since().is_none(), "one shot");
+    let hi = node.ctl.hostmap.shared(vpn);
+    assert!(
+        hi.is_some_and(|sh| sh.timers.dead_since().is_none()),
+        "one shot"
+    );
 }
 
 /// A displaced `previous` session stays, silent or not, until it expires
@@ -1450,23 +1445,31 @@ fn connection_manager_old_sessions() {
     let vpn = ip("172.1.1.2");
     let old = add_fake_tunnel(&mut sim, 0, vpn, 1099, 9901);
     let new = add_fake_tunnel(&mut sim, 0, vpn, 2099, 9902);
-    let node = sim.node(0).clone();
-    let mut sink = super::sim::Sink::default();
     let t0 = sim.now;
-    assert!(Arc::ptr_eq(&node.hostmap.by_vpn_addr(vpn).unwrap(), &new));
+    let node = sim.node_mut(0);
+    let mut sink = super::sim::Sink::default();
+    assert_eq!(node.hostmap().by_vpn_addr(vpn), Some(new));
 
     let t30 = t0.advance(Duration::from_secs(30));
-    tunnel_tick(&node, t30, vpn, &mut sink);
-    assert!(node.hostmap.by_index(1099).is_some());
+    tunnel_tick(node, t30, vpn, &mut sink);
+    assert!(node.hostmap().by_index(1099).is_some());
 
-    new.note_rx(t30.mono);
-    old.note_rx(t30.mono);
+    node.hostmap_mut()
+        .get_mut(new)
+        .unwrap()
+        .rx
+        .note_rx(t30.mono);
+    node.hostmap_mut()
+        .get_mut(old)
+        .unwrap()
+        .rx
+        .note_rx(t30.mono);
     for secs in [5, 11, 60] {
         let t = t30.advance(Duration::from_secs(secs));
-        tunnel_tick(&node, t, vpn, &mut sink);
-        assert!(node.hostmap.by_index(1099).is_some(), "silent {secs} s");
+        tunnel_tick(node, t, vpn, &mut sink);
+        assert!(node.hostmap().by_index(1099).is_some(), "silent {secs} s");
     }
-    assert!(node.hostmap.by_index(2099).is_some());
+    assert!(node.hostmap().by_index(2099).is_some());
 }
 
 #[test]
@@ -1474,25 +1477,33 @@ fn connection_manager_counter_limits() {
     let mut sim = single_node("");
     let vpn = ip("172.1.1.2");
     let hi = add_fake_tunnel(&mut sim, 0, vpn, 1099, 9901);
-    let node = sim.node(0).clone();
-    let mut sink = super::sim::Sink::default();
     let t0 = sim.now;
-    hi.note_rx(t0.mono);
+    let node = sim.node_mut(0);
+    let mut sink = super::sim::Sink::default();
+    node.hostmap_mut().get_mut(hi).unwrap().rx.note_rx(t0.mono);
 
     // No soft counter threshold: traffic alone starts no rehandshake.
-    hi.cs.set_message_counter(REJECT_AFTER - 1);
-    hi.timers.on_send(t0.mono, false);
+    node.hostmap_mut()
+        .get_mut(hi)
+        .unwrap()
+        .cs
+        .set_message_counter(REJECT_AFTER - 1);
+    node.timers_mut(vpn).unwrap().on_send(t0.mono, false);
     let t5 = t0.advance(Duration::from_secs(6));
-    tunnel_tick(&node, t5, vpn, &mut sink);
+    tunnel_tick(node, t5, vpn, &mut sink);
     assert!(node.pending_handshake(vpn).is_none());
-    assert!(node.hostmap.by_index(1099).is_some());
+    assert!(node.hostmap().by_index(1099).is_some());
 
     // The hard stop drops the session.
-    hi.cs.set_message_counter(REJECT_AFTER);
+    node.hostmap_mut()
+        .get_mut(hi)
+        .unwrap()
+        .cs
+        .set_message_counter(REJECT_AFTER);
     let t11 = t5;
     let t17 = t11.advance(Duration::from_secs(6));
-    tunnel_tick(&node, t17, vpn, &mut sink);
-    assert!(node.hostmap.by_index(1099).is_none());
+    tunnel_tick(node, t17, vpn, &mut sink);
+    assert!(node.hostmap().by_index(1099).is_none());
 }
 
 #[test]
@@ -1509,14 +1520,15 @@ fn connection_manager_disconnect_invalid() {
     );
     let y = node_cfg(&[], &[], "");
     let i = sim.add_node("a", &y, ma);
-    let node = sim.node(i).clone();
     let cached = std::sync::Arc::new(
-        node.pki()
+        sim.node(i)
+            .pki()
             .ca_pool()
             .verify_certificate(sim.now.unix_secs(), peer)
             .unwrap(),
     );
-    let hi = add_fake_tunnel(&mut sim, i, ip("172.1.1.2"), 1, 2);
+    add_fake_tunnel(&mut sim, i, ip("172.1.1.2"), 1, 2);
+    let node = sim.node(i);
     let cs = ConnectionState::with_keys(
         &[1; 32],
         &[2; 32],
@@ -1525,15 +1537,13 @@ fn connection_manager_disconnect_invalid() {
         crate::firewall::PeerNetworks::new(&[], &crate::overlay::Overlay::EMPTY, &[], &[]),
         true,
     );
-    let hi2 = std::sync::Arc::new(Session::new(session::SessionInit {
-        vpn_addrs: hi.vpn_addrs.clone(),
+    let init = session::SessionInit {
+        vpn_addrs: vec![ip("172.1.1.2")],
         local_index: 3,
         remote_index: 4,
         cs,
-        remotes: hi.remotes.clone(),
         reply: None,
         expires: false,
-        peer: node.with_control(|ctl| ctl.tunnels.entry(hi.vpn_addrs[0])),
         remote: Remote::None,
         cands: Default::default(),
         peer_epoch: 0,
@@ -1541,13 +1551,17 @@ fn connection_manager_disconnect_invalid() {
         level: crate::config::Level::Direct,
         epoch: 0,
         now: sim.now.mono,
-    }));
+    };
+    let sh = session::PeerShared::new(sim.now.mono, 0);
+    let hi2 = Session::new(init, &sh, 0);
     assert!(
-        node.is_invalid_certificate(sim.now.advance(Duration::from_secs(45)), &hi2)
+        node.env
+            .is_invalid_certificate(&node.ctl, sim.now.advance(Duration::from_secs(45)), &hi2)
             .is_none()
     );
     assert!(
-        node.is_invalid_certificate(sim.now.advance(Duration::from_secs(61)), &hi2)
+        node.env
+            .is_invalid_certificate(&node.ctl, sim.now.advance(Duration::from_secs(61)), &hi2)
             .is_some()
     );
 }
@@ -1595,22 +1609,31 @@ fn refuses_handshake_with_self_address() {
 fn connection_state_seeds_counters() {
     let Pair { mut sim, a, b } = pair();
     sim.with_node(a, |n, now, out| n.create_tunnel(now, ip("10.0.0.2"), out));
-    let ha = sim.node(a).hostmap.by_vpn_addr(ip("10.0.0.2")).unwrap();
-    let hb = sim.node(b).hostmap.by_vpn_addr(ip("10.0.0.1")).unwrap();
+    let ha = sim
+        .node(a)
+        .hostmap()
+        .session_by_vpn(ip("10.0.0.2"))
+        .unwrap();
+    let hb = sim
+        .node(b)
+        .hostmap()
+        .session_by_vpn(ip("10.0.0.1"))
+        .unwrap();
     assert!(ha.cs.initiator);
     assert!(!hb.cs.initiator);
     // Counters 1 and 2 are used by the handshake; 3 is the confirmation exchange.
     assert_eq!(ha.cs.message_counter(), 3);
     assert_eq!(hb.cs.message_counter(), 3);
-    for cs in [&ha.cs, &hb.cs] {
-        assert!(!cs.window_check(1));
-        assert!(!cs.window_check(2));
-        assert!(!cs.window_check(3));
-        assert!(cs.window_check(4));
-    }
     assert!(ha.rx_seen() && hb.rx_seen(), "both ends confirmed");
     assert_eq!(ha.remote_index, hb.local_index);
     assert_eq!(hb.remote_index, ha.local_index);
+    for (i, vpn) in [(a, ip("10.0.0.2")), (b, ip("10.0.0.1"))] {
+        let cs = &mut sim.node_mut(i).session_mut(vpn).unwrap().cs;
+        assert!(cs.accept(1).is_none());
+        assert!(cs.accept(2).is_none());
+        assert!(cs.accept(3).is_none());
+        assert!(cs.accept(4).is_some());
+    }
 }
 
 #[test]
@@ -1627,22 +1650,22 @@ fn settings_for_driver() {
     assert_eq!(l.port, 4242);
 }
 
+/// Data-path work that defers to the timeout (a rekey request, a relay
+/// connect, a path tick) brings the next deadline to now.
 #[test]
-fn timer_waker_fires_for_data_path_work() {
+fn data_path_work_moves_the_deadline_up() {
     let Pair { mut sim, a, b } = pair();
-    let woke = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let w = woke.clone();
-    sim.node(a).set_timer_waker(Box::new(move || {
-        w.fetch_add(1, Ordering::Relaxed);
-    }));
     assert!(sim.ping_pong(a, b, 1, 2));
     sim.tick();
     let armed = sim.node(a).poll_timeout().unwrap();
     assert!(armed > sim.now.mono, "nothing due right now");
-    sim.drop_fn = Some(Box::new(|_| true));
-    let p = udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"x");
-    sim.send_tun(a, &p);
-    assert!(woke.load(Ordering::Relaxed) >= 1);
+    let now = sim.now;
+    let hid = sim.node(a).hostmap().by_vpn_addr(ip("10.0.0.2")).unwrap();
+    let (env, ctl) = sim.node_mut(a).parts();
+    env.queue_path(ctl, now, hid);
+    assert_eq!(sim.node(a).poll_timeout(), Some(now.mono), "due at once");
+    sim.tick();
+    assert!(sim.node(a).poll_timeout().unwrap() > now.mono, "done");
 }
 
 pub(super) struct Bounce {
@@ -1672,66 +1695,38 @@ impl Transmit for Bounce {
     }
 }
 
-/// Round trips through two in-memory nodes for 1400-byte packets on 1 and 4
-/// threads. Run with `cargo test -p clawbula-core --release --lib -- --ignored --nocapture bench_`.
+/// Round trips through two in-memory nodes for 1400-byte packets. Run with
+/// `cargo test -p clawbula-core --release --lib -- --ignored --nocapture bench_`.
 #[test]
 #[ignore]
 fn bench_round_trip() {
     use crate::time::Instant;
-    for threads in [1usize, 4] {
-        let extra = format!("routines = {threads}\n");
-        let Pair { mut sim, a, b } = pair_with(&extra, &extra);
-        assert!(sim.ping_pong(a, b, 1, 2));
-        let na = sim.node(a).clone();
-        let nb = sim.node(b).clone();
-        let addr_a = sim.nodes[a].addr;
-        let now = sim.now;
-        let iters = 200_000usize;
-        let start = Instant::now();
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                let na = na.clone();
-                let nb = nb.clone();
-                let payload = vec![0xabu8; 1400 - 28];
-                let pkt = udp_packet(
-                    ip("10.0.0.1"),
-                    ip("10.0.0.2"),
-                    1000 + t as u16,
-                    2000,
-                    &payload,
-                );
-                std::thread::spawn(move || {
-                    let mut wa = na.new_worker();
-                    let mut wb = nb.new_worker();
-                    let mut out = Bounce::new();
-                    let mut buf = vec![0u8; HEADROOM + pkt.len() + TAILROOM];
-                    for _ in 0..iters {
-                        buf[HEADROOM..HEADROOM + pkt.len()].copy_from_slice(&pkt);
-                        wa.handle_tun(now, &mut buf, HEADROOM, pkt.len(), &mut out);
-                        let mut d = std::mem::take(&mut out.datagram);
-                        wb.handle_udp(now, addr_a, &mut d, &mut out);
-                        out.datagram = d;
-                    }
-                    (out.tun_bytes, pkt.len())
-                })
-            })
-            .collect();
-        let res: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
-        let elapsed = start.elapsed().as_secs_f64();
-        let total_bytes: usize = res.iter().map(|r| r.0).sum();
-        let pkts = iters * threads;
-        // Allow tiny replay-window drops when worker threads race on counters.
-        assert!(
-            total_bytes * 1000 >= pkts * res[0].1 * 999,
-            "packets lost: {} of {pkts}",
-            pkts - total_bytes / res[0].1
-        );
-        println!(
-            "{threads} thread(s): {:>10.0} pkt/s round trips, {:.2} GB/s plaintext",
-            pkts as f64 / elapsed,
-            total_bytes as f64 / elapsed / 1e9
-        );
+    let Pair { mut sim, a, b } = pair();
+    assert!(sim.ping_pong(a, b, 1, 2));
+    let addr_a = sim.nodes[a].addr;
+    let now = sim.now;
+    let iters = 200_000usize;
+    let payload = vec![0xabu8; 1400 - 28];
+    let pkt = udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1000, 2000, &payload);
+    let mut out = Bounce::new();
+    let mut buf = vec![0u8; HEADROOM + pkt.len() + TAILROOM];
+    let start = Instant::now();
+    for _ in 0..iters {
+        buf[HEADROOM..HEADROOM + pkt.len()].copy_from_slice(&pkt);
+        sim.nodes[a]
+            .node
+            .handle_tun(now, &mut buf, HEADROOM, pkt.len(), &mut out);
+        let mut d = std::mem::take(&mut out.datagram);
+        sim.nodes[b].node.handle_udp(now, addr_a, &mut d, &mut out);
+        out.datagram = d;
     }
+    let elapsed = start.elapsed().as_secs_f64();
+    assert_eq!(out.tun_bytes, iters * pkt.len(), "packets lost");
+    println!(
+        "{:>10.0} pkt/s round trips, {:.2} GB/s plaintext",
+        iters as f64 / elapsed,
+        out.tun_bytes as f64 / elapsed / 1e9
+    );
 }
 
 #[test]
@@ -1749,8 +1744,8 @@ fn a_newer_certificate_for_an_address_supersedes_the_old_key() {
     let a = sim.add_node("a", &yh, ma.clone());
     sim.tick();
     assert!(sim.tunnel(a, l) && sim.tunnel(l, a));
-    let stat = |sim: &Sim, f: fn(&super::Stats) -> &std::sync::atomic::AtomicU64| {
-        let s = &sim.node(l).stats;
+    let stat = |sim: &Sim, f: fn(&super::Stats) -> &u64| {
+        let s = &sim.node(l).stats();
         s.get(f(s))
     };
 
@@ -1759,7 +1754,7 @@ fn a_newer_certificate_for_an_address_supersedes_the_old_key() {
         assert!(sim.ping_pong(a, l, 100 + i, 200), "round {i}");
         sim.advance(Duration::from_secs(1), ms(500));
     }
-    let s = &sim.node(a).stats;
+    let s = &sim.node(a).stats();
     assert!(s.get(&s.rekeys_started) > 0);
     let renewed = ca.reissue(&ma, sim.now.unix_secs() + 90 * 86400);
     let before = sim.node(l).tunnel(sim.nodes[a].vpn).unwrap().local_index;
@@ -1844,7 +1839,7 @@ fn peer_key(sim: &Sim, a: usize, vpn: IpAddr) -> Option<Vec<u8>> {
 }
 
 fn lh_refused(sim: &Sim, i: usize) -> u64 {
-    let s = &sim.node(i).stats;
+    let s = &sim.node(i).stats();
     s.get(&s.handshakes_superseded)
 }
 
@@ -1876,7 +1871,7 @@ fn lighthouse_address_is_kept_from_another_key() {
         Some(t.lh_cert.public_key())
     );
     assert!(t.sim.ping_pong(a, l, 100, 200));
-    let s = &t.sim.node(a).stats;
+    let s = &t.sim.node(a).stats();
     assert_eq!(s.get(&s.book_evictions), 0);
 
     let addr_x = t.sim.nodes[x].addr;
@@ -1885,7 +1880,7 @@ fn lighthouse_address_is_kept_from_another_key() {
         assert!(t.sim.ping_pong(a, l, 300 + i, 200), "round {i}");
         t.sim.advance(Duration::from_secs(1), ms(500));
     }
-    let s = &t.sim.node(a).stats;
+    let s = &t.sim.node(a).stats();
     assert!(s.get(&s.rekeys_started) > 0);
     assert_eq!(lh_refused(&t.sim, a), refused);
 
@@ -1902,7 +1897,7 @@ fn lighthouse_address_is_kept_from_another_key() {
     let cert = t.sim.node(a).tunnel(lh).and_then(|h| h.cert).unwrap();
     assert_eq!(cert.fingerprint(), renewed_cert.fingerprint());
     assert_eq!(lh_refused(&t.sim, a), refused);
-    let s = &t.sim.node(a).stats;
+    let s = &t.sim.node(a).stats();
     assert_eq!(
         s.get(&s.book_evictions),
         0,
@@ -1919,7 +1914,7 @@ fn a_newer_lighthouse_certificate_evicts_the_live_session() {
     t.sim.advance(Duration::from_secs(5), ms(100));
     assert!(t.sim.tunnel(x, a));
     assert_eq!(peer_key(&t.sim, a, lh).as_deref(), Some(cx.public_key()));
-    let s = &t.sim.node(a).stats;
+    let s = &t.sim.node(a).stats();
     assert_eq!(s.get(&s.book_evictions), 1);
     assert_eq!(lh_refused(&t.sim, a), 0);
 }
@@ -1957,7 +1952,7 @@ fn lighthouse_key_from_a_certificate_request() {
     }));
     sim.tick();
     assert!(sim.tunnel(a, l) && sim.tunnel(l, a));
-    let st = &sim.node(l).stats;
+    let st = &sim.node(l).stats();
     assert!(st.get(&st.cert_requests_answered) >= 1);
     let sent = sent.borrow();
     let (req, reply) = (&sent[0], &sent[1]);
@@ -1997,16 +1992,15 @@ fn certificate_requests_answered_by_public_nodes_and_lighthouses() {
         let src: SocketAddr = "203.0.113.9:1234".parse().unwrap();
         let now = sim.now;
         let own = ip(&format!("10.0.0.{}", i + 1));
-        let node = &mut sim.nodes[n];
         let stale = now.unix_secs() - 2 * PERIOD.as_secs();
         for (asked, made) in [(ip("10.0.0.200"), now.unix_secs()), (own, stale)] {
             let (_, mut req) = request(&psk, asked, made, 600);
-            node.worker.handle_udp(now, src, &mut req, &mut node.out);
-            assert!(node.out.udp.is_empty(), "{name}");
+            sim.receive(n, src, &mut req);
+            assert!(sim.nodes[n].out.udp.is_empty(), "{name}");
         }
         let (pending, req) = request(&psk, own, now.unix_secs(), 600);
-        node.worker
-            .handle_udp(now, src, &mut req.clone(), &mut node.out);
+        sim.receive(n, src, &mut req.clone());
+        let node = &mut sim.nodes[n];
         let sent = std::mem::take(&mut node.out.udp);
         assert_eq!(sent.len(), usize::from(answers), "{name}");
         if let Some((to, reply)) = sent.first() {
@@ -2014,7 +2008,7 @@ fn certificate_requests_answered_by_public_nodes_and_lighthouses() {
             assert!(reply.len() <= req.len());
             assert_eq!(pending.read(reply), Some(c.marshal()), "{name}");
         }
-        let st = &sim.node(n).stats;
+        let st = &sim.node(n).stats();
         assert_eq!(st.get(&st.cert_requests_answered), u64::from(answers));
     }
 }
@@ -2042,7 +2036,7 @@ fn lighthouse_less_static_pair_with_one_public_side() {
     sim.advance(Duration::from_secs(1), ms(100));
     assert!(sim.nodes[b].take_tun().contains(&p));
     assert!(sim.ping_pong(a, b, 3, 4) && sim.ping_pong(b, a, 5, 6));
-    let st = &sim.node(b).stats;
+    let st = &sim.node(b).stats();
     assert!(st.get(&st.cert_requests_answered) >= 1);
     sim.restart(a);
     sim.advance(Duration::from_secs(1), ms(100));
@@ -2107,7 +2101,7 @@ fn private_and_public_pair() -> (Sim, usize, usize) {
 }
 
 fn timed_out(sim: &Sim, n: usize) -> u64 {
-    let st = &sim.node(n).stats;
+    let st = &sim.node(n).stats();
     st.get(&st.handshakes_timed_out)
 }
 
@@ -2337,10 +2331,7 @@ fn old_cert_reply_cannot_pin_key_rotation() {
     // Deliver the attacker's forged old-cert replies first.
     for rep in forged_replies.borrow_mut().drain(..) {
         let mut buf = rep;
-        let now = sim.now;
-        let na = &mut sim.nodes[a];
-        na.worker
-            .handle_udp(now, attacker_addr, &mut buf, &mut na.out);
+        sim.receive(a, attacker_addr, &mut buf);
     }
     let key1: [u8; 32] = cb1.public_key().try_into().unwrap();
     assert_eq!(sim.node(a).book_key(vb, sim.now.unix_secs()), Some(key1));
@@ -2359,7 +2350,7 @@ fn old_cert_reply_cannot_pin_key_rotation() {
         let pki = sim.node(a).pki.clone();
         let v = crate::book::verify_for_book(pki.state.ca_pool(), cb1.clone()).unwrap();
         let outcome = sim.with_node(a, |n, now, out| {
-            n.with_control(|c| n.merge_offered(c, now, v, out))
+            n.with_control(|e, c| e.merge_offered(c, now, v, out))
         });
         assert_eq!(outcome, crate::book::MergeOutcome::Unchanged);
     }
@@ -2445,7 +2436,7 @@ fn lighthouse_records_reflexive_and_relays() {
     assert!(sim.tunnel(a, l) && sim.tunnel(b, l));
 
     // A must have recorded its NAT-mapped reflexive address from L's TestReply.
-    let cands = sim.node(a).with_control(|c| c.lighthouse.own_candidates());
+    let cands = sim.node(a).ctl.lighthouse.own_candidates();
     assert!(
         cands.contains(&nat_a),
         "reflexive {nat_a} missing from {cands:?}"
@@ -2454,7 +2445,11 @@ fn lighthouse_records_reflexive_and_relays() {
     // A <-> B: the lighthouse is the tunnel's one relay path, and never a
     // relay path of its own tunnel.
     assert!(sim.ping_pong(a, b, 1, 2));
-    let hi_b = sim.node(a).hostmap.by_vpn_addr(ip("10.0.0.2")).unwrap();
+    let hi_b = sim
+        .node(a)
+        .hostmap()
+        .session_by_vpn(ip("10.0.0.2"))
+        .unwrap();
     assert_eq!(sim.node(a).relays_for(&hi_b.vpn_addrs), vec![lh]);
     assert!(sim.node(a).relays_for(&[lh]).is_empty());
 }

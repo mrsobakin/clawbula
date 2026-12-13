@@ -1075,12 +1075,9 @@ mod tests {
         assert_eq!(set_local_addrs(h, None, true), Ok(()));
         let protected = seen.lock()[protected.len()..].to_vec();
         assert_eq!(protected, udp_fds(h));
-        let node = with_instance(h, Instance::node).unwrap();
+        let node = with_instance(h, Instance::node_generation).unwrap();
         assert_eq!(reload(h, &toml), Ok(Reloaded::Applied));
-        assert!(!std::sync::Arc::ptr_eq(
-            &with_instance(h, Instance::node).unwrap(),
-            &node
-        ));
+        assert_ne!(with_instance(h, Instance::node_generation).unwrap(), node);
         assert_eq!(udp_fds(h), protected);
         let moved = toml.replace("127.0.0.1", "127.0.0.2");
         let before = seen.lock().len();

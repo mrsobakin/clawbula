@@ -1747,4 +1747,52 @@ proof fn witness_rotation_merge(
     assert(b2.contains_key(1) && b2[1nat] == b1[1nat]);
 }
 
+// ---------------------------------------------------------------------------
+// Session ordinals: the data-path seam
+// ---------------------------------------------------------------------------
+//
+// `clawbula-core` splits the node into a control lock and one lock per peer
+// (`node::cells`). A worker opens a session packet without any lock and
+// gets a verdict naming the session by its local index and its *ordinal*
+// (`Ordinals::take`, one process-wide allocator behind a mutex); the commit,
+// under the peer cell's mutex, takes the packet only if the cell is live
+// and still holds a live session with that index and that ordinal, and
+// drops it otherwise. Proved here: ordinals never repeat, so an ordinal
+// names one session and one set of keys. Assumed, not modelled: mutex
+// mutual exclusion and `Arc` liveness make the check and the commit one
+// atomic step against the control side's installs and removals (which
+// mutate the cell before republishing the table).
+
+use crate::ordinal::{Ordinals, keys_follow_ordinals, ordinals_never_repeat, taken};
+
+/// Ordinals never repeat, and keys are a function of the ordinal.
+proof fn session_ordinals<K>(seen: Seq<u64>, keys: Seq<K>, start: u64, next: u64)
+    requires
+        taken(seen, start, next),
+        keys.len() == seen.len(),
+    ensures
+        forall|i: int, j: int|
+            0 <= i < seen.len() && 0 <= j < seen.len() && i != j ==> seen[i] != seen[j],
+        forall|i: int, j: int|
+            #![trigger keys[i], keys[j]]
+            0 <= i < seen.len() && 0 <= j < seen.len() && seen[i] == seen[j] ==> keys[i]
+                == keys[j],
+{
+    ordinals_never_repeat(seen, start, next);
+    keys_follow_ordinals(seen, keys, start, next);
+}
+
+/// Witness: three takes from a fresh allocator (1, 2, 3) meet the premise,
+/// and the theorem tells their ordinals apart.
+proof fn witness_session_ordinals(a: Ordinals)
+    requires
+        a.next_spec() == 1,
+{
+    let seen = seq![1u64, 2u64, 3u64];
+    let keys = seq![10int, 20int, 30int];
+    assert(taken(seen, a.next_spec(), 4));
+    session_ordinals(seen, keys, 1, 4);
+    assert(seen[0] != seen[2]);
+}
+
 } // verus!

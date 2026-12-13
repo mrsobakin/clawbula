@@ -1,17 +1,17 @@
 //! Outbound packet handling from the TUN device.
 
 use std::net::IpAddr;
-use std::sync::Arc;
 
-use arc_swap::Guard;
 use clawbula_machines::node::App;
 
 use super::handshake_mgr::CachedPacket;
 use super::path::Snapshot;
 use super::routes::balance_packet;
-use super::settings::RuntimeSettings;
-use super::worker::{HostCache, WorkerState};
-use super::{Node, Transmit, inc};
+use super::send::Clear;
+use super::send::TunJob;
+use super::session::Session;
+use super::WorkerState;
+use super::{Control, Env, Transmit};
 use crate::firewall::{ConntrackCache, DropReason};
 use crate::packet::ParsedPacket;
 use crate::packet::gso::Segmenter;
@@ -19,55 +19,55 @@ use crate::time::Now;
 use crate::wire::Inner;
 
 enum Route {
-    /// Active tunnel snapshot with a sending session ([`Snapshot::sending`]).
-    Ready(Guard<Arc<Snapshot>>),
+    /// Active tunnel snapshot with a sending session ([`Snapshot::sending`]),
+    /// its send's wants run ([`Env::on_tunnel_send`]).
+    Ready(Snapshot, u32, Clear),
     /// Handshake in progress; packet cached if requested.
     Pending,
     /// Destination is outside our VPN networks and matches no unsafe route.
     Unroutable,
 }
 
-struct Cx<'a> {
-    now: Now,
-    settings: &'a RuntimeSettings,
+/// The peer an outbound packet goes to ([`Env::target`]).
+pub(crate) enum Target<'a> {
+    Peer(IpAddr),
+    Unroutable,
+    Gateways(&'a [super::Gateway]),
 }
 
 /// Where an outbound packet goes.
 #[derive(Clone, Copy)]
-struct Dest {
+pub(crate) struct Dest {
     /// The destination with a derived IPv6 alias mapped to its IPv4 host,
     /// which is how the hostmap knows it.
-    addr: IpAddr,
+    pub addr: IpAddr,
     /// In our vpn networks.
-    in_vpn: bool,
+    pub in_vpn: bool,
 }
 
 /// Output of a TUN read: either a single packet or a GSO superpacket to segment.
-#[derive(Clone, Copy)]
-pub(crate) enum Payload<'a> {
-    Packet(&'a [u8]),
-    Segments(&'a Segmenter<'a>),
+pub(super) enum Payload<'a> {
+    Packet(&'a mut [u8], std::ops::Range<usize>),
+    Segments(Segmenter<'a>),
 }
 
 impl Payload<'_> {
-    /// Header bytes inspected by routing, the firewall, and reject generation
-    /// (a superpacket's headers apply to every segment).
-    fn bytes(&self) -> &[u8] {
+    pub(super) fn bytes(&self) -> Option<&[u8]> {
         match self {
-            Payload::Packet(p) => p,
-            Payload::Segments(s) => s.packet(),
+            Self::Packet(buf, range) => buf.get(range.clone()),
+            Self::Segments(s) => Some(s.packet()),
         }
     }
 
-    /// Materializes packets to queue behind an in-progress handshake.
-    fn to_cached(self) -> Vec<CachedPacket> {
+    /// Materialize only when a handshake must queue this input.
+    fn to_cached(&self) -> Vec<CachedPacket> {
         let cached = |packet: Vec<u8>| CachedPacket {
             kind: Inner::Ip,
             packet,
             firewall: true,
         };
         match self {
-            Payload::Packet(p) => vec![cached(p.to_vec())],
+            Self::Packet(buf, range) => vec![cached(buf[range.clone()].to_vec())],
             Payload::Segments(s) => (0..s.count())
                 .filter_map(|i| {
                     let mut v = vec![0u8; s.segment_len(i)];
@@ -78,20 +78,21 @@ impl Payload<'_> {
     }
 }
 
-impl Node {
+impl Env {
     /// Parses an outbound TUN packet and drops local broadcast, self-addressed,
     /// and multicast traffic. Returns the parsed headers and the destination.
     #[inline]
-    fn inside_prelude(
+    pub(crate) fn inside_prelude(
         &self,
-        settings: &RuntimeSettings,
+        stats: &mut super::Stats,
         packet: &[u8],
     ) -> Option<(ParsedPacket, Dest)> {
+        let settings = &self.settings;
         let fw = match ParsedPacket::parse(packet, false) {
             Ok(p) => p,
             Err(e) => {
                 tracing::trace!(error = %e, "dropping an invalid outbound packet");
-                inc(&self.stats.tun_drops);
+                stats.tun_drops += 1;
                 return None;
             }
         };
@@ -112,124 +113,108 @@ impl Node {
         Some((fw, Dest { addr, in_vpn }))
     }
 
-    /// Routes, filters, encrypts, and sends one TUN packet located at `buf[off..off + len]`.
-    #[inline]
-    pub(crate) fn handle_tun(
+    /// The control path for either TUN input, including ECMP and pending handshakes.
+    pub(super) fn handle_tun<'a>(
         &self,
-        st: &mut WorkerState,
+        ctl: &mut Control,
+        ws: &mut WorkerState,
         now: Now,
-        buf: &mut [u8],
-        off: usize,
-        len: usize,
-        out: &mut impl Transmit,
-    ) {
-        let out: &mut dyn Transmit = out;
-        let Some(packet) = buf.get(off..off + len) else {
-            inc(&self.stats.tun_drops);
-            return;
-        };
-        let settings = &self.settings;
-        let Some((fw, dest)) = self.inside_prelude(settings, packet) else {
-            return;
-        };
-        let cx = Cx { now, settings };
-        let WorkerState {
-            cache,
-            relays,
-            bufs,
-        } = st;
-        let ct = bufs.conntrack.as_mut();
-        let payload = Payload::Packet(packet);
-        let Some(snap) =
-            self.route_and_filter(cache, &mut bufs.reject, ct, &cx, dest, &fw, payload, out)
-        else {
-            return;
-        };
-        let Some(hi) = snap.sending(now.mono) else {
-            return;
-        };
-        self.send_inside(now, &snap, hi, relays, buf, off..off + len, out);
-    }
-
-    /// [`Self::handle_tun`] for a TSO/USO superpacket. Routing and firewall
-    /// checks run once on the superpacket header before segmenting and encrypting.
-    pub(crate) fn handle_tun_segments(
-        &self,
-        st: &mut WorkerState,
-        now: Now,
-        segs: &Segmenter<'_>,
-        out: &mut impl Transmit,
-    ) {
-        let out: &mut dyn Transmit = out;
-        let settings = &self.settings;
-        let Some((fw, dest)) = self.inside_prelude(settings, segs.packet()) else {
-            return;
-        };
-        let cx = Cx { now, settings };
-        let WorkerState {
-            cache,
-            relays,
-            bufs,
-        } = st;
-        let ct = bufs.conntrack.as_mut();
-        let payload = Payload::Segments(segs);
-        let Some(snap) =
-            self.route_and_filter(cache, &mut bufs.reject, ct, &cx, dest, &fw, payload, out)
-        else {
-            return;
-        };
-        let Some(hi) = snap.sending(now.mono) else {
-            return;
-        };
-        self.send_inside_segments(now, &snap, hi, relays, &mut bufs.scratch, segs, out);
-    }
-
-    /// Resolves the target tunnel (initiating a handshake if needed), checks the
-    /// outbound firewall, and emits reject packets on refusal.
-    #[allow(clippy::too_many_arguments)] // split borrows of worker state
-    #[inline]
-    fn route_and_filter(
-        &self,
-        cache: &mut HostCache,
-        reject: &mut [u8],
-        conntrack: Option<&mut ConntrackCache>,
-        cx: &Cx<'_>,
-        dest: Dest,
-        fw: &ParsedPacket,
-        payload: Payload<'_>,
+        payload: Payload<'a>,
         out: &mut dyn Transmit,
-    ) -> Option<Guard<Arc<Snapshot>>> {
-        let snap = match self.route_inside(cache, cx, dest, fw, payload, out) {
-            Route::Ready(snap) => snap,
+    ) -> Option<TunJob<'a>> {
+        let Some(packet) = payload.bytes() else {
+            ctl.stats.tun_drops += 1;
+            return None;
+        };
+        let (fw, dest) = self.inside_prelude(&mut ctl.stats, packet)?;
+        let bufs = &mut ws.bufs;
+        let reject = &mut bufs.reject;
+        let (snap, hid, clear) = match self.route_inside(ctl, now, dest, &fw, &payload, out) {
+            Route::Ready(snap, hid, clear) => (snap, hid, clear),
             Route::Pending => return None,
             Route::Unroutable => {
-                self.reject_inside(payload.bytes(), reject, out);
-                crate::rate_limited!(DEBUG, cx.now.mono, fw.remote_addr, "dropping outbound packets: destination not in our vpn networks or unsafe routes", packet = %fw);
+                self.reject_inside(packet, reject, out);
+                crate::rate_limited!(DEBUG, now.mono, fw.remote_addr, "dropping outbound packets: destination not in our vpn networks or unsafe routes", packet = %fw);
                 return None;
             }
         };
-        let hi = snap.sending(cx.now.mono)?;
-        let firewall = &self.firewall;
-        match firewall.check(
-            cx.now.mono,
-            fw,
-            false,
-            &hi.cs.peer_info(&hi.vpn_addrs),
-            conntrack,
+        let Control { hostmap, stats, .. } = &mut *ctl;
+        let hi = hostmap.get(hid)?;
+        if !self.filter_out(
+            hi,
+            bufs.conntrack.as_mut(),
+            stats,
+            now,
+            &fw,
+            dest,
+            packet,
+            reject,
+            out,
         ) {
-            Ok(()) => Some(snap),
-            Err(reason) => {
-                inc(&self.stats.fw_drops_out);
-                if !dest.in_vpn && reason == DropReason::InvalidRemoteIp {
-                    // Reject immediately when an unsafe-route gateway's cert does not
-                    // cover the destination, so applications fail fast instead of timing out.
-                    self.reject_unroutable(payload.bytes(), reject, out);
-                } else {
-                    self.reject_inside(payload.bytes(), reject, out);
-                }
-                crate::rate_limited!(DEBUG, cx.now.mono, hi.vpn_addr(), "firewall dropped outbound packets", peer = %hi.peer(), packet = %fw, %reason);
-                None
+            return None;
+        }
+        let padded = self.pad_inside(payload, now, stats)?;
+        let Control { hostmap, stats, .. } = ctl;
+        let (hi, sh) = hostmap.sp(hid)?;
+        let rekey = self.rekey_on_send(hi, sh, now);
+        if let Some(dst) = snap.direct() {
+            let job = self.send_direct(clear, hi, sh, &snap, dst, padded, now, stats, out);
+            if rekey {
+                self.push_rekey(ctl, hid, super::tunnel::Why::Age);
             }
+            return job;
+        }
+        sh.timers.on_send(now.mono, true);
+        if rekey {
+            self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+        }
+        self.send_relayed(ctl, now, &snap, hid, padded, &mut bufs.scratch, out);
+        None
+    }
+
+    /// The outbound firewall for a packet to session `hi`'s peer, shared by
+    /// both sides of the locks: true if it may go;
+    /// else counted, and rejected back to the TUN as configured.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn filter_out(
+        &self,
+        hi: &Session,
+        cache: Option<&mut ConntrackCache>,
+        stats: &mut super::Stats,
+        now: Now,
+        fw: &ParsedPacket,
+        dest: Dest,
+        bytes: &[u8],
+        reject: &mut [u8],
+        out: &mut dyn Transmit,
+    ) -> bool {
+        let peer = hi.cs.peer_info(&hi.vpn_addrs);
+        let Err(reason) = self.firewall.check(now.mono, fw, false, &peer, cache) else {
+            return true;
+        };
+        stats.fw_drops_out += 1;
+        crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "firewall dropped outbound packets", peer = %hi.peer(), packet = %fw, %reason);
+        if !dest.in_vpn && reason == DropReason::InvalidRemoteIp {
+            // Reject immediately when an unsafe-route gateway's cert does not
+            // cover the destination, so applications fail fast instead of timing out.
+            self.reject_unroutable(bytes, reject, out);
+        } else {
+            self.reject_inside(bytes, reject, out);
+        }
+        false
+    }
+
+    /// The peer an outbound packet to `dest` goes to: the destination in
+    /// our VPN networks, its unsafe route's one gateway, or several
+    /// gateways (ECMP) or none.
+    pub(crate) fn target(&self, dest: Dest) -> Target<'_> {
+        if dest.in_vpn {
+            return Target::Peer(dest.addr);
+        }
+        match self.routes.routes_for(dest.addr) {
+            [] => Target::Unroutable,
+            [g] => Target::Peer(g.addr()),
+            gateways => Target::Gateways(gateways),
         }
     }
 
@@ -238,52 +223,46 @@ impl Node {
     #[inline]
     fn route_inside(
         &self,
-        cache: &mut HostCache,
-        cx: &Cx<'_>,
+        ctl: &mut Control,
+        now: Now,
         dest: Dest,
         fw: &ParsedPacket,
-        packet: Payload<'_>,
+        packet: &Payload<'_>,
         out: &mut dyn Transmit,
     ) -> Route {
-        let Dest { addr: dest, in_vpn } = dest;
-        if in_vpn {
-            return self.get_or_handshake(cache, cx, dest, Some(packet), out);
+        let gateways = match self.target(dest) {
+            Target::Peer(vpn) => return self.get_or_handshake(ctl, now, vpn, Some(packet), out),
+            Target::Unroutable => return Route::Unroutable,
+            Target::Gateways(g) => g,
+        };
+        let dest = dest.addr;
+        let (chosen, ok) = balance_packet(fw, gateways);
+        if !ok {
+            crate::rate_limited!(
+                ERROR,
+                now.mono,
+                "",
+                "gateway buckets not calculated, falling back from ECMP to random routing; please report this bug"
+            );
         }
-        let routes = &self.routes;
-        let gateways = routes.routes_for(dest);
-        match gateways.len() {
-            0 => Route::Unroutable,
-            1 => self.get_or_handshake(cache, cx, gateways[0].addr(), Some(packet), out),
-            _ => {
-                let (chosen, ok) = balance_packet(fw, gateways);
-                if !ok {
-                    crate::rate_limited!(
-                        ERROR,
-                        cx.now.mono,
-                        "",
-                        "gateway buckets not calculated, falling back from ECMP to random routing; please report this bug"
-                    );
-                }
-                // Trigger a handshake with the chosen gateway, but only cache the
-                // packet there if no fallback ECMP gateway has a live tunnel.
-                let ready = self.get_or_handshake(cache, cx, chosen, None, out);
-                if matches!(ready, Route::Ready(_)) {
-                    return ready;
-                }
-                crate::rate_limited!(DEBUG, cx.now.mono, chosen, "ECMP gateway not available, trying the others", destination = %dest, gateway = %chosen);
-                for g in gateways {
-                    if g.addr() == chosen {
-                        continue;
-                    }
-                    let ready = self.get_or_handshake(cache, cx, g.addr(), None, out);
-                    if matches!(ready, Route::Ready(_)) {
-                        return ready;
-                    }
-                }
-                self.cache_for_handshake(cx.now, chosen, packet, out);
-                Route::Pending
+        // Trigger a handshake with the chosen gateway, but only cache the
+        // packet there if no fallback ECMP gateway has a live tunnel.
+        let ready = self.get_or_handshake(ctl, now, chosen, None, out);
+        if matches!(ready, Route::Ready(..)) {
+            return ready;
+        }
+        crate::rate_limited!(DEBUG, now.mono, chosen, "ECMP gateway not available, trying the others", destination = %dest, gateway = %chosen);
+        for g in gateways {
+            if g.addr() == chosen {
+                continue;
+            }
+            let ready = self.get_or_handshake(ctl, now, g.addr(), None, out);
+            if matches!(ready, Route::Ready(..)) {
+                return ready;
             }
         }
+        self.cache_for_handshake(ctl, now, chosen, packet, out);
+        Route::Pending
     }
 
     /// Returns a ready snapshot for `vpn`, or starts/joins a handshake (caching
@@ -291,25 +270,24 @@ impl Node {
     #[inline]
     fn get_or_handshake(
         &self,
-        cache: &mut HostCache,
-        cx: &Cx<'_>,
+        ctl: &mut Control,
+        now: Now,
         vpn: IpAddr,
-        packet: Option<Payload<'_>>,
+        packet: Option<&Payload<'_>>,
         out: &mut dyn Transmit,
     ) -> Route {
-        if let Some(found) = cache.by_vpn(&self.hostmap, vpn) {
-            let snap = found.path.load();
-            if let Some(hi) = snap.sending(cx.now.mono) {
-                self.on_tunnel_send(cx.now, cx.settings, hi, &snap);
-                return Route::Ready(snap);
-            }
+        if let Some(found) = ctl.hostmap.by_vpn_addr(vpn)
+            && let Some(snap) = ctl.snap_of(found)
+            && let Some(hid) = snap.sending(now.mono)
+        {
+            let clear = self.on_tunnel_send(ctl, now, hid, &snap, out);
+            return Route::Ready(snap, hid, clear);
         }
         match packet {
-            Some(p) => self.cache_for_handshake(cx.now, vpn, p, out),
+            Some(p) => self.cache_for_handshake(ctl, now, vpn, p, out),
             None => {
-                if self.join_attempt(cx.now, vpn, Vec::new()).is_err() {
-                    let mut ctl = self.control.lock();
-                    self.start_handshake(&mut ctl, cx.now, vpn, out, |_| {});
+                if self.join_attempt(ctl, now, vpn, Vec::new()).is_err() {
+                    self.start_handshake(ctl, now, vpn, out, |_, _| {});
                 }
             }
         }
@@ -317,58 +295,60 @@ impl Node {
     }
 
     /// Appends `cps` to an in-progress handshake attempt for `vpn` while it has
-    /// no sending session ([`clawbula_machines::node::app`]). Runs under only the
-    /// peer lock (the same lock under which attempts finish) so packets are never
-    /// queued into a completed attempt. Returns `Err(cps)` if a new attempt must
-    /// be started under the control mutex.
+    /// no sending session ([`clawbula_machines::node::app`]). Returns
+    /// `Err(cps)` if a new attempt must be started.
     pub(crate) fn join_attempt(
         &self,
+        ctl: &mut Control,
         now: Now,
         vpn: IpAddr,
         cps: Vec<CachedPacket>,
     ) -> Result<(), Vec<CachedPacket>> {
-        let Some(entry) = self.peers.read().get(&vpn).cloned() else {
+        let Some(st) = ctl.tunnels.get_mut(vpn) else {
             return Err(cps);
         };
-        entry.with(|st| {
-            let sending = st.sends(now.mono).then_some(());
-            match clawbula_machines::node::app(sending, st.pending()) {
-                App::Wait(p) => {
-                    for cp in cps {
-                        p.cache_packet(cp, &self.stats);
-                    }
-                    Ok(())
+        let sending = st
+            .peer
+            .tunnel()
+            .published()
+            .and_then(|id| ctl.hostmap.get(id))
+            .filter(|s| !s.expired(now.mono))
+            .map(|_| ());
+        match clawbula_machines::node::app(sending, st.pending()) {
+            App::Wait(p) => {
+                for cp in cps {
+                    p.cache_packet(cp, &mut ctl.stats);
                 }
-                App::Send(()) | App::Want => Err(cps),
+                Ok(())
             }
-        })
+            App::Send(()) | App::Want => Err(cps),
+        }
     }
 
     /// Joins or starts a handshake to `vpn` and queues `packet`. If another
-    /// live session is still available after acquiring the control lock, flushes
-    /// the packets over it immediately.
+    /// live session is still available, flushes the packets over it immediately.
     fn cache_for_handshake(
         &self,
+        ctl: &mut Control,
         now: Now,
         vpn: IpAddr,
-        packet: Payload<'_>,
+        packet: &Payload<'_>,
         out: &mut dyn Transmit,
     ) {
-        let stats = &self.stats;
-        let Err(cps) = self.join_attempt(now, vpn, packet.to_cached()) else {
+        let Err(cps) = self.join_attempt(ctl, now, vpn, packet.to_cached()) else {
             return;
         };
-        self.note_now(now);
-        let mut ctl = self.control.lock();
+        self.note_now(ctl, now);
         let mut cps = Some(cps);
-        let live = self.start_handshake(&mut ctl, now, vpn, out, |p| {
+        let live = self.start_handshake(ctl, now, vpn, out, |p, stats| {
             for cp in cps.take().into_iter().flatten() {
                 p.cache_packet(cp, stats);
             }
         });
-        drop(ctl);
-        if let (Some(hi), Some(cps)) = (live, cps) {
-            self.flush_cached_packets(now, &hi, &hi.path.load(), cps, out);
+        if let (Some(hid), Some(cps)) = (live, cps)
+            && let Some(snap) = ctl.snap_of(hid)
+        {
+            self.flush_cached_packets(ctl, now, hid, &snap, cps, out);
         }
     }
 }

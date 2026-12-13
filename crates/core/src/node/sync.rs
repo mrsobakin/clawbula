@@ -14,7 +14,7 @@
 //! # Responder
 //!
 //! `BookList` and `BookGet` are answered from the published [`BookSnapshot`]
-//! and the node's [`Advert`] without `control`, for any peer with a session,
+//! and the node's [`Advert`] under the control lock, for any peer with a session,
 //! about any CA in the pool, expired or not (resolved by its full
 //! fingerprint; an unknown or untrusted `ca_id` is dropped silently). Both share
 //! the per-peer [`BOOK_RATE`] bucket.
@@ -43,10 +43,9 @@
 //!
 //! `BookCerts` is accepted only as the answer to the walk's in-flight
 //! `BookGet` (same peer, `req_id`, and CA; anything else is dropped before
-//! any signature check), and taking it clears the in-flight flag, so at
-//! most one batch per request is verified (Ed25519 and
-//! [`verify_for_book`]) outside `control`, at the walk's [`BOOK_RATE`]
-//! pace; a batch merges under `control` and publishes the book once.
+//! any signature check). The control lock covers validation and merge.
+//! Each accepted reply advances to a fresh request or ends the walk
+//! before another answer can run.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
@@ -58,7 +57,7 @@ use serde::Serialize;
 
 use super::send::Msg;
 use super::session::Session;
-use super::{Control, Node, Transmit, inc};
+use super::{Control, Env, Node, Transmit};
 use crate::book::{
     BookSnapshot, CaId, Cursor, MAX_CLOCK_SKEW, MergeOutcome, VerifiedBookCert, unix_i64,
     verify_for_book,
@@ -210,13 +209,12 @@ impl Advert {
     }
 }
 
-/// Where the last page of a walk ended.
+/// Pacing delays either a first send or a resend. Only a request that
+/// has already been sent may accept an answer while waiting for a token.
 #[derive(Debug, Clone, Copy)]
-struct PageEnd {
-    /// The page's last entry (`None` for an empty page).
-    last: Option<Cursor>,
-    more: bool,
-    rest: Digest,
+enum NextRequest {
+    Send(Instant),
+    Retry(Instant),
 }
 
 /// The running walk.
@@ -230,29 +228,35 @@ pub(crate) struct ActiveSync {
     ca: Arc<Certificate>,
     pub target: Digest,
     pub req_id: u32,
-    /// The listing position the current page was requested after.
-    pub cursor: Cursor,
-    /// Addresses to fetch from the current page, in listing order.
+    /// List after this cursor once the current page has been fetched.
+    cursor: Cursor,
+    /// Digest following this page, absent on the last page.
+    rest: Option<Digest>,
+    /// A nonempty queue requests its first MAX_GET entries. An empty
+    /// queue requests a listing. Replies consume only the returned prefix.
     pub want: VecDeque<IpAddr>,
-    /// The addresses of the `BookGet` in flight (empty: a `BookList`).
-    pub in_flight: Vec<IpAddr>,
-    page: Option<PageEnd>,
     pub started: Instant,
     pub deadline: Instant,
-    /// When the in-flight request is resent (`None`: nothing in flight, or
-    /// a resend is held back by pacing).
-    pub retry_at: Option<Instant>,
-    /// When a request held back by pacing is sent.
-    send_at: Option<Instant>,
-    /// The current request (`req_id`) went out and its answer is still
-    /// welcome (also while its resend waits on pacing).
-    awaiting: bool,
+    next: NextRequest,
     pub retries: u32,
     pub pages: u32,
     pub changed: bool,
     /// The peer's sessions are gone: abandon the walk on the next tick.
     gone: bool,
     pace: Bucket,
+}
+
+impl ActiveSync {
+    fn accepts(&self, peer: IpAddr, req_id: u32, ca_id: CaId) -> bool {
+        self.peer == peer
+            && self.req_id == req_id
+            && self.ca_id == ca_id
+            && (self.retries > 0 || matches!(self.next, NextRequest::Retry(_)))
+    }
+
+    pub(super) fn requested(&self) -> impl ExactSizeIterator<Item = IpAddr> + '_ {
+        self.want.iter().copied().take(MAX_GET)
+    }
 }
 
 /// The requester's state, in [`Control`].
@@ -339,7 +343,7 @@ fn outranks(e: &crate::codec::book::SummaryEntry, local: Option<&crate::book::Bo
 }
 
 /// Book status for `clawbula book status`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct BookStatus {
     /// The book file, `None` for RAM only.
     pub path: Option<String>,
@@ -421,42 +425,67 @@ fn outcome_name(o: MergeOutcome) -> &'static str {
 }
 
 impl Node {
-    /// Recomputes the advert from the published snapshot (under `control`,
-    /// after every publish).
-    pub(crate) fn refresh_advert(&self) {
-        let snap = self.book.load();
-        self.advert
-            .store(Arc::new(Advert::of(self.pki.state.ca_pool(), &snap)));
+    /// Whether every trusted CA counts as synced.
+    pub fn book_synced(&self) -> bool {
+        self.ctl.synced_all
+    }
+
+    /// `clawbula book import` ([`Env::book_import`]).
+    pub fn book_import(
+        &mut self,
+        now: Now,
+        ders: &[Vec<u8>],
+        force: bool,
+        out: &mut impl Transmit,
+    ) -> Result<ImportReport, String> {
+        let r = self.env.book_import(&mut self.ctl, now, ders, force, out);
+        self.publish();
+        r
+    }
+
+    /// `clawbula book status`.
+    pub fn book_status(&self, now: Now) -> BookStatus {
+        self.env.book_status(&self.ctl, now)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_sync<R>(&mut self, f: impl FnOnce(&mut SyncState) -> R) -> R {
+        f(&mut self.ctl.sync)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn read_sync<R>(&self, f: impl FnOnce(&SyncState) -> R) -> R {
+        f(&self.ctl.sync)
+    }
+}
+
+impl Env {
+    /// Recomputes the advert from the published snapshot (after every publish).
+    pub(crate) fn refresh_advert(&self, ctl: &mut Control) {
+        ctl.advert = Arc::new(Advert::of(self.pki.state.ca_pool(), &ctl.book_snap));
     }
 
     /// Our `book_block`: the body of a `TestRequest`, and the tail of every
     /// `TestReply`.
-    pub(crate) fn book_block(&self) -> Vec<u8> {
-        self.advert.load().block()
+    pub(crate) fn book_block(&self, ctl: &Control) -> Vec<u8> {
+        ctl.advert.block()
     }
 
-    /// Whether every trusted CA counts as synced (lock-free).
-    pub fn book_synced(&self) -> bool {
-        self.synced_all.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Mirrors `ctl.book_sync` into the lock-free flag.
-    pub(crate) fn refresh_synced_flag(&self, ctl: &Control) {
-        let all = ctl.book_sync.all_synced(&self.ca_ids);
-        self.synced_all
-            .store(all, std::sync::atomic::Ordering::Release);
+    /// Mirrors `ctl.book_sync` into the flag.
+    pub(crate) fn refresh_synced_flag(&self, ctl: &mut Control) {
+        let pki = &self.pki;
+        ctl.synced_all = ctl.book_sync.all_synced(pki.state.ca_pool());
     }
 
     /// Whether `hi` is a session with a configured lighthouse whose
     /// certificate is not superseded or revoked in our book.
-    fn standing_lighthouse(&self, hi: &Session) -> bool {
+    fn standing_lighthouse(&self, ctl: &Control, hi: &Session) -> bool {
         let peer = hi.vpn_addrs[0];
         if !self.settings.relays.contains(&peer) {
             return false;
         }
         let pki = &self.pki;
-        let snap = self.book.load();
-        super::book_io::superseded(snap.resolve(pki.state.ca_pool(), peer), hi).is_none()
+        super::book_io::superseded(ctl.book_snap.resolve(pki.state.ca_pool(), peer), hi).is_none()
     }
 
     /// Handles a `book_block` a peer advertised (in a `TestRequest` or
@@ -465,13 +494,17 @@ impl Node {
     /// Takes `control` only if there is something to do.
     pub(crate) fn on_book_block(
         &self,
+        ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
         block: &[(CaId, Digest)],
         out: &mut dyn Transmit,
     ) {
+        let Some(hi) = ctl.hostmap.get(hid) else {
+            return;
+        };
         let peer = hi.vpn_addrs[0];
-        let adv = self.advert.load_full();
+        let adv = ctl.advert.clone();
         let mut matched = Vec::new();
         let mut differ = Vec::new();
         for (id, d) in block {
@@ -483,23 +516,23 @@ impl Node {
                 }
             }
         }
-        let lh = self.standing_lighthouse(hi);
-        if differ.is_empty() && (!lh || self.book_synced()) {
+        let lh = self.standing_lighthouse(ctl, hi);
+        if differ.is_empty() && (!lh || ctl.synced_all) {
             return;
         }
-        self.note_now(now);
-        let mut ctl = self.control.lock();
+        self.note_now(ctl, now);
+        let ctl = &mut *ctl;
         if lh {
             ctl.sync
                 .lh_cas
                 .insert(peer, block.iter().map(|(id, _)| *id).collect());
             for id in matched {
-                self.mark_synced_locked(&mut ctl, id, now, out);
+                self.mark_synced_locked(ctl, id, now, out);
             }
-            self.untrusted_by_lighthouses(&mut ctl, now, out);
+            self.untrusted_by_lighthouses(ctl, now, out);
         }
         for (id, d) in differ {
-            self.sync_trigger(&mut ctl, now, peer, lh, id, d, out);
+            self.sync_trigger(ctl, now, peer, lh, id, d, out);
         }
     }
 
@@ -510,9 +543,8 @@ impl Node {
         if lhs.is_empty() || !lhs.iter().all(|l| ctl.sync.lh_cas.contains_key(l)) {
             return;
         }
-        let ids: Vec<CaId> = self
+        let ids: Vec<CaId> = ctl
             .advert
-            .load()
             .cas
             .iter()
             .map(|c| c.id)
@@ -537,7 +569,7 @@ impl Node {
         target: Digest,
         out: &mut dyn Transmit,
     ) {
-        let adv = self.advert.load_full();
+        let adv = ctl.advert.clone();
         let Some(ca) = adv.ca(ca_id) else {
             return;
         };
@@ -601,9 +633,9 @@ impl Node {
         target: Digest,
         out: &mut dyn Transmit,
     ) -> bool {
-        if self
+        if ctl
             .hostmap
-            .by_vpn_addr(peer)
+            .session_by_vpn(peer)
             .is_none_or(|h| h.expired(now.mono))
         {
             return false;
@@ -623,13 +655,10 @@ impl Node {
             req_id: fresh_req_id(),
             cursor: Cursor::START,
             want: VecDeque::new(),
-            in_flight: Vec::new(),
-            page: None,
+            rest: None,
             started: now.mono,
             deadline: now.mono + time,
-            retry_at: None,
-            send_at: None,
-            awaiting: false,
+            next: NextRequest::Send(now.mono),
             retries: 0,
             pages: 0,
             changed: false,
@@ -651,18 +680,12 @@ impl Node {
             return;
         };
         if !a.pace.check(now.mono, BOOK_RATE) {
-            // A resend held back leaves `awaiting` set: a late answer to
-            // the request already out is still taken.
-            let t = now.mono + token_wait(&a.pace, now.mono, BOOK_RATE);
-            a.send_at = Some(t);
-            a.retry_at = None;
-            self.wake_at(t);
+            a.next = NextRequest::Send(now.mono + token_wait(&a.pace, now.mono, BOOK_RATE));
             return;
         }
-        a.send_at = None;
-        a.awaiting = true;
+        a.next = NextRequest::Retry(now.mono + RETRY_AFTER);
         let mut body = Vec::with_capacity(160);
-        let kind = if a.in_flight.is_empty() {
+        let kind = if a.want.is_empty() {
             BookList {
                 req_id: a.req_id,
                 ca_id: a.ca_id,
@@ -674,30 +697,29 @@ impl Node {
             BookGet {
                 req_id: a.req_id,
                 ca_id: a.ca_id,
-                addrs: a.in_flight.clone(),
+                addrs: a.requested().collect(),
             }
             .encode(&mut body);
             Inner::BookGet
         };
-        let retry = now.mono + RETRY_AFTER;
-        a.retry_at = Some(retry);
         let peer = a.peer;
-        match self
+        match ctl
             .hostmap
-            .by_vpn_addr(peer)
+            .session_by_vpn(peer)
             .filter(|h| !h.expired(now.mono))
+            .map(|h| h.local_index)
         {
-            Some(hi) => {
+            Some(hid) => {
                 // Anti-amplification: nothing of ours beyond the unconfirmed
                 // bound to a remote that has not answered since we moved to
                 // it (it may be a victim's address); the retry asks again.
-                let snap = hi.path.load();
-                if snap.gates.confirmed {
+                if let Some(snap) = ctl.snap_of(hid)
+                    && snap.gates.confirmed
+                {
                     let msg = Msg::new(kind, &body);
                     let mut buf = vec![0u8; msg.buf_len()];
-                    self.send_to(now, &hi, &snap, None, msg, &mut buf, out);
+                    self.send_to(ctl, now, hid, &snap, None, msg, &mut buf, out);
                 }
-                self.wake_at(retry);
             }
             None => self.abort_walk(ctl, now, false, "the peer has no session", out),
         }
@@ -743,7 +765,7 @@ impl Node {
         };
         ctl.sync.walks_done += 1;
         self.keep_pace(ctl, now, &a);
-        let snap = self.book.load();
+        let snap = ctl.book_snap.clone();
         let mine = snap.digest_for(&a.ca);
         if a.changed {
             ctl.sync.backoff.remove(&a.peer);
@@ -757,8 +779,8 @@ impl Node {
         }
         tracing::debug!(peer = %a.peer, ca_id = %hex::encode(a.ca_id), pages = a.pages, changed = a.changed, matched = mine == a.target, took = ?(now.mono - a.started), "book sync walk finished");
         if a.is_lh
-            && let Some(hi) = self.hostmap.by_vpn_addr(a.peer)
-            && self.standing_lighthouse(&hi)
+            && let Some(hi) = ctl.hostmap.session_by_vpn(a.peer)
+            && self.standing_lighthouse(ctl, hi)
         {
             self.mark_synced_locked(ctl, a.ca_id, now, out);
         }
@@ -778,8 +800,8 @@ impl Node {
     /// peer that is not a configured lighthouse (a lighthouse's wait for
     /// its backoff to end).
     fn drain_pending(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        let adv = self.advert.load_full();
-        let relays = self.settings.relays.clone();
+        let adv = ctl.advert.clone();
+        let relays = &self.settings.relays;
         let mut i = 0;
         while ctl.sync.active.is_none() && i < ctl.sync.pending.len() {
             let (peer, ca_id, target) = ctl.sync.pending[i];
@@ -798,10 +820,10 @@ impl Node {
             if ca.digest == target || ctl.sync.no_news(peer, ca_id, &target, now.mono) {
                 continue;
             }
-            let is_lh = self
+            let is_lh = ctl
                 .hostmap
-                .by_vpn_addr(peer)
-                .is_some_and(|h| self.standing_lighthouse(&h));
+                .session_by_vpn(peer)
+                .is_some_and(|h| self.standing_lighthouse(ctl, h));
             self.start_walk(ctl, now, peer, is_lh, ca, target, out);
         }
     }
@@ -816,9 +838,9 @@ impl Node {
                 self.abort_walk(ctl, now, false, "the peer's sessions closed", out);
             } else if now.mono >= a.deadline {
                 self.abort_walk(ctl, now, stuck, "timed out", out);
-            } else if a.send_at.is_some_and(|t| t <= now.mono) {
+            } else if matches!(a.next, NextRequest::Send(t) if t <= now.mono) {
                 self.send_request(ctl, now, out);
-            } else if a.retry_at.is_some_and(|t| t <= now.mono) {
+            } else if matches!(a.next, NextRequest::Retry(t) if t <= now.mono) {
                 if a.retries >= MAX_RETRIES {
                     self.abort_walk(ctl, now, stuck, "no answer", out);
                 } else {
@@ -832,15 +854,15 @@ impl Node {
         }
     }
 
-    /// The next instant [`Node::sync_tick`] has work.
+    /// The next instant [`Env::sync_tick`] has work.
     pub(crate) fn sync_deadline(&self, ctl: &Control) -> Option<Instant> {
         match &ctl.sync.active {
-            Some(a) => [Some(a.deadline), a.send_at, a.retry_at]
-                .into_iter()
-                .flatten()
-                .min(),
+            Some(a) => {
+                let (NextRequest::Send(t) | NextRequest::Retry(t)) = a.next;
+                Some(a.deadline.min(t))
+            }
             None => {
-                let now = (*self.last_now.lock())?;
+                let now = ctl.last_now?;
                 ctl.sync
                     .pending
                     .iter()
@@ -852,7 +874,7 @@ impl Node {
 
     /// The peer `peer` has no session left: forget its `no_news` and
     /// lighthouse report, its pending walks, and abandon a walk against it.
-    pub(crate) fn sync_peer_gone(&self, ctl: &mut Control, now: Now, peer: IpAddr) {
+    pub(crate) fn sync_peer_gone(&self, ctl: &mut Control, peer: IpAddr) {
         ctl.sync.no_news.retain(|(p, _), _| *p != peer);
         ctl.sync.lh_cas.remove(&peer);
         ctl.sync.pending.retain(|p| p.0 != peer);
@@ -860,7 +882,6 @@ impl Node {
             && a.peer == peer
         {
             a.gone = true;
-            self.wake_at(now.mono);
         }
     }
 
@@ -870,273 +891,198 @@ impl Node {
     /// fetches them or moves on.
     pub(crate) fn on_book_summary(
         &self,
+        ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
         body: &[u8],
         out: &mut dyn Transmit,
     ) {
         let Ok(s) = BookSummary::decode(body) else {
-            inc(&self.stats.rx_invalid);
+            ctl.stats.rx_invalid += 1;
             return;
         };
-        let peer = hi.vpn_addrs[0];
-        self.note_now(now);
-        let mut ctl = self.control.lock();
+        let Some(peer) = ctl.hostmap.get(hid).map(|h| h.vpn_addrs[0]) else {
+            return;
+        };
+        self.note_now(ctl, now);
         let Some(a) = ctl.sync.active.as_mut() else {
             return;
         };
-        if a.peer != peer
-            || a.req_id != s.req_id
-            || a.ca_id != s.ca_id
-            || !a.in_flight.is_empty()
-            || !a.awaiting
-        {
+        if !a.accepts(peer, s.req_id, s.ca_id) || !a.want.is_empty() {
             return;
         }
         let mut prev = a.cursor;
         for e in &s.entries {
             let c = e.cursor();
             if c >= prev {
-                return self.abort_walk(&mut ctl, now, true, "a listing out of order", out);
+                return self.abort_walk(ctl, now, true, "a listing out of order", out);
             }
             prev = c;
         }
         if s.entries.is_empty() && s.more {
-            return self.abort_walk(&mut ctl, now, true, "an empty listing page", out);
+            return self.abort_walk(ctl, now, true, "an empty listing page", out);
         }
         a.pages += 1;
         if a.pages > MAX_WALK_PAGES {
             let stuck = !a.changed;
-            return self.abort_walk(&mut ctl, now, stuck, "too many listing pages", out);
+            return self.abort_walk(ctl, now, stuck, "too many listing pages", out);
         }
-        let ca_id = a.ca_id;
-        let want: Vec<IpAddr> = s
-            .entries
-            .iter()
-            .filter(|e| outranks(e, ctl.book.get(ca_id, e.addr)))
-            .map(|e| e.addr)
-            .collect();
-        let a = ctl.sync.active.as_mut().expect("checked");
-        a.want.extend(want);
-        a.page = Some(PageEnd {
-            last: s.entries.last().map(|e| e.cursor()),
-            more: s.more,
-            rest: s.rest_digest,
-        });
-        a.retry_at = None;
-        a.awaiting = false;
-        a.retries = 0;
-        self.advance_walk(&mut ctl, now, out);
+        a.cursor = prev;
+        a.rest = s.more.then_some(s.rest_digest);
+        a.want.extend(
+            s.entries
+                .iter()
+                .filter(|e| outranks(e, ctl.book.get(s.ca_id, e.addr)))
+                .map(|e| e.addr),
+        );
+        self.advance_walk(ctl, now, out);
     }
 
-    /// Sends the next `BookGet` of the page, or (the page drained) stops or
-    /// lists the next page.
+    /// Drain the page before checking whether the remaining listing matches.
     fn advance_walk(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        let snap = self.book.load_full();
         let Some(a) = ctl.sync.active.as_mut() else {
             return;
         };
         a.req_id = fresh_req_id();
-        if !a.want.is_empty() {
-            a.in_flight = a.want.iter().take(MAX_GET).copied().collect();
-            return self.send_request(ctl, now, out);
-        }
-        a.in_flight.clear();
-        let Some(page) = a.page.take() else {
-            return self.send_request(ctl, now, out);
-        };
-        let done = snap.digest_for(&a.ca) == a.target
-            || !page.more
-            || page
-                .last
-                .is_some_and(|c| snap.suffix_digest_for(&a.ca, &c) == page.rest);
-        match page.last {
-            Some(last) if !done => {
-                a.cursor = last;
-                self.send_request(ctl, now, out);
-            }
-            _ => self.finish_walk(ctl, now, out),
+        a.retries = 0;
+        let snap = &ctl.book_snap;
+        if a.want.is_empty()
+            && (snap.digest_for(&a.ca) == a.target
+                || a.rest
+                    .is_none_or(|rest| snap.suffix_digest_for(&a.ca, &a.cursor) == rest))
+        {
+            self.finish_walk(ctl, now, out);
+        } else {
+            self.send_request(ctl, now, out);
         }
     }
 
     /// Handles `BookCerts`, accepted only as the answer to the walk's
-    /// in-flight `BookGet`. Verification runs outside `control`.
+    /// in-flight `BookGet`. Verify the whole response before merging anything.
     pub(crate) fn on_book_certs(
         &self,
+        ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
         body: &[u8],
         out: &mut dyn Transmit,
     ) {
         let Ok(m) = BookCerts::decode(body) else {
-            inc(&self.stats.rx_invalid);
+            ctl.stats.rx_invalid += 1;
             return;
         };
-        let peer = hi.vpn_addrs[0];
-        let pki = self.pki.clone();
-        let pool = pki.state.ca_pool();
-        let (batch, ca_fp) = {
-            self.note_now(now);
-            let mut ctl = self.control.lock();
-            let Some(a) = ctl.sync.active.as_mut() else {
-                return;
-            };
-            if a.peer != peer
-                || a.req_id != m.req_id
-                || a.ca_id != m.ca_id
-                || a.in_flight.is_empty()
-                || !a.awaiting
-            {
-                return;
-            }
-            if m.certs.len() > a.in_flight.len() {
-                return self.abort_walk(&mut ctl, now, true, "too many certificates", out);
-            }
-            // Taken: a duplicate or replayed answer finds `awaiting` clear
-            // and is dropped before any signature check, and no resend goes
-            // out while this one is verified. Below, the walk either aborts
-            // or advances with a fresh request.
-            a.awaiting = false;
-            a.retry_at = None;
-            a.send_at = None;
-            (a.in_flight.clone(), a.ca.fingerprint_bytes())
+        let Some(peer) = ctl.hostmap.get(hid).map(|h| h.vpn_addrs[0]) else {
+            return;
         };
+        self.note_now(ctl, now);
+        let Some(a) = &ctl.sync.active else { return };
+        if !a.accepts(peer, m.req_id, m.ca_id) || a.want.is_empty() {
+            return;
+        }
+        if m.certs.len() > a.requested().len() {
+            return self.abort_walk(ctl, now, true, "too many certificates", out);
+        }
+
+        let pool = self.pki.state.ca_pool();
+        let ca_fp = a.ca.fingerprint_bytes();
         let mut verified = Vec::new();
-        let mut bad: Option<String> = None;
         for (i, der) in m.certs.iter().enumerate() {
             if der.is_empty() {
                 continue;
             }
+            let expected = a.want[i];
             match Certificate::unmarshal(der).and_then(|c| verify_for_book(pool, c)) {
-                Ok(v) if v.ca().fingerprint_bytes() == ca_fp && v.addr() == batch[i] => {
-                    verified.push(v)
+                Ok(v) if v.ca().fingerprint_bytes() == ca_fp && v.addr() == expected => {
+                    verified.push(v);
+                    continue;
                 }
                 Ok(v) => {
-                    bad = Some(format!(
-                        "a certificate for {} where {} was asked",
-                        v.addr(),
-                        batch[i]
-                    ));
-                    break;
+                    tracing::debug!(%peer, %expected, actual = %v.addr(), "unexpected book certificate")
                 }
-                Err(e) => {
-                    bad = Some(e.to_string());
-                    break;
-                }
+                Err(e) => tracing::debug!(%peer, reason = %e, "a book sync answer is invalid"),
             }
+            ctl.stats.rx_invalid += 1;
+            return self.abort_walk(ctl, now, true, "an invalid certificate", out);
         }
-        self.note_now(now);
-        let mut ctl = self.control.lock();
-        let same = ctl
-            .sync
-            .active
-            .as_ref()
-            .is_some_and(|a| a.peer == peer && a.req_id == m.req_id && a.ca_id == m.ca_id);
-        if let Some(why) = bad {
-            inc(&self.stats.rx_invalid);
-            tracing::debug!(%peer, reason = %why, "a book sync answer is invalid");
-            if same {
-                self.abort_walk(&mut ctl, now, true, "an invalid certificate", out);
-            }
-            return;
-        }
-        let outcomes = self.merge_batch(&mut ctl, now, verified, out);
-        let changed = outcomes.iter().any(|(_, o)| o.changed());
-        if !same {
-            return;
-        }
-        let a = ctl.sync.active.as_mut().expect("checked");
-        a.changed |= changed;
-        for _ in 0..m.certs.len() {
-            a.want.pop_front();
-        }
-        a.retry_at = None;
-        a.awaiting = false;
-        a.retries = 0;
-        self.advance_walk(&mut ctl, now, out);
+        // A merge can close sessions, which marks the walk gone for the
+        // next tick. Only this control step can advance or replace it.
+        let outcomes = self.merge_batch(ctl, now, verified, out);
+        let a = ctl.sync.active.as_mut().expect("active walk under control");
+        a.changed |= outcomes.iter().any(|(_, o)| o.changed());
+        a.want.drain(..m.certs.len());
+        self.advance_walk(ctl, now, out);
     }
 
     // ---- responder ---------------------------------------------------------
 
-    /// Answers a `BookList` from the published snapshot (no `control`).
-    pub(crate) fn answer_book_list(
+    /// List and Get share the same admission budget. Charge before
+    /// decoding and never send a large reply on an unconfirmed path.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn answer_book(
         &self,
+        ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
+        kind: Inner,
         body: &[u8],
-        buf: &mut [u8],
+        buf: &mut Vec<u8>,
         out: &mut dyn Transmit,
     ) {
-        if !hi.book_allowed(now.mono) {
-            inc(&self.stats.replies_limited);
+        if !ctl
+            .shared_of_mut(hid)
+            .is_some_and(|sh| sh.book_allowed(now.mono))
+        {
+            ctl.stats.replies_limited += 1;
             return;
         }
-        let Ok(req) = BookList::decode(body) else {
-            inc(&self.stats.rx_invalid);
-            return;
-        };
-        let adv = self.advert.load();
-        let Some(ca) = adv.ca(req.ca_id) else {
-            return;
-        };
-        // Anti-amplification: no answer to a remote that has not answered
-        // since we moved to it (the asker asks again).
-        let path = hi.path.load();
-        if !path.gates.confirmed {
-            inc(&self.stats.replies_limited);
-            return;
+        enum Query {
+            List(Cursor),
+            Get(Vec<IpAddr>),
         }
-        let snap = self.book.load();
-        let page = snap.page_for(&ca.ca, &req.after, MAX_BOOK_BODY);
-        let mut b = Vec::with_capacity(MAX_BOOK_BODY);
-        BookSummary::encode_page(&mut b, req.req_id, req.ca_id, &page);
-        let msg = Msg::new(Inner::BookSummary, &b);
-        self.send_to(now, hi, &path, None, msg, buf, out);
-    }
-
-    /// Answers a `BookGet` from the published snapshot (no `control`): the
-    /// longest prefix of the asked addresses that fits one message.
-    pub(crate) fn answer_book_get(
-        &self,
-        now: Now,
-        hi: &Session,
-        body: &[u8],
-        buf: &mut [u8],
-        out: &mut dyn Transmit,
-    ) {
-        if !hi.book_allowed(now.mono) {
-            inc(&self.stats.replies_limited);
-            return;
-        }
-        let Ok(req) = BookGet::decode(body) else {
-            inc(&self.stats.rx_invalid);
-            return;
-        };
-        let adv = self.advert.load();
-        let Some(ca) = adv.ca(req.ca_id) else {
-            return;
-        };
-        // Anti-amplification: no answer to a remote that has not answered
-        // since we moved to it (the asker asks again).
-        let path = hi.path.load();
-        if !path.gates.confirmed {
-            inc(&self.stats.replies_limited);
-            return;
-        }
-        let snap = self.book.load();
-        let ours = snap
-            .ca(req.ca_id)
-            .is_some_and(|c| Arc::ptr_eq(c, &ca.ca) || c.fingerprint_bytes() == ca.fp32);
-        let ders = req.addrs.iter().map(|a| {
-            if !ours {
-                return &[][..];
+        let decoded = match kind {
+            Inner::BookList => {
+                BookList::decode(body).map(|r| (r.req_id, r.ca_id, Query::List(r.after)))
             }
-            snap.get(req.ca_id, *a).map_or(&[][..], |e| e.der())
-        });
+            Inner::BookGet => {
+                BookGet::decode(body).map(|r| (r.req_id, r.ca_id, Query::Get(r.addrs)))
+            }
+            _ => unreachable!("book request"),
+        };
+        let Ok((id, ca_id, query)) = decoded else {
+            ctl.stats.rx_invalid += 1;
+            return;
+        };
+        let Some(ca) = ctl.advert.ca(ca_id) else {
+            return;
+        };
+        let Some(path) = ctl.snap_of(hid) else { return };
+        if !path.gates.confirmed {
+            ctl.stats.replies_limited += 1;
+            return;
+        }
+        let snap = &ctl.book_snap;
         let mut b = Vec::with_capacity(MAX_BOOK_BODY);
-        encode_certs(&mut b, req.req_id, req.ca_id, ders);
-        let msg = Msg::new(Inner::BookCerts, &b);
-        self.send_to(now, hi, &path, None, msg, buf, out);
+        let reply = match query {
+            Query::List(after) => {
+                let page = snap.page_for(&ca.ca, &after, MAX_BOOK_BODY);
+                BookSummary::encode_page(&mut b, id, ca_id, &page);
+                Inner::BookSummary
+            }
+            Query::Get(addrs) => {
+                let ours = snap
+                    .ca(ca_id)
+                    .is_some_and(|c| Arc::ptr_eq(c, &ca.ca) || c.fingerprint_bytes() == ca.fp32);
+                let ders = addrs.iter().map(|addr| {
+                    if !ours {
+                        return &[][..];
+                    }
+                    snap.get(ca_id, *addr).map_or(&[][..], |e| e.der())
+                });
+                encode_certs(&mut b, id, ca_id, ders);
+                Inner::BookCerts
+            }
+        };
+        self.send_to(ctl, now, hid, &path, None, Msg::new(reply, &b), buf, out);
     }
 
     // ---- admin -------------------------------------------------------------
@@ -1153,14 +1099,16 @@ impl Node {
     /// it outranks the address's current certificate everywhere at once (the
     /// book is timeless), so the host would be unreachable until then. A
     /// revocation dated ahead is accepted: it takes effect at once.
-    pub fn book_import(
+    pub(crate) fn book_import(
         &self,
+        ctl: &mut Control,
         now: Now,
         ders: &[Vec<u8>],
         force: bool,
         out: &mut impl Transmit,
     ) -> Result<ImportReport, String> {
-        if self.is_retired() {
+        let out: &mut dyn Transmit = out;
+        if ctl.retired {
             return Err("the node is shutting down".into());
         }
         if ders.is_empty() {
@@ -1202,14 +1150,11 @@ impl Node {
                 )
             })
             .collect();
-        self.note_now(now);
-        let outcomes = {
-            let mut ctl = self.control.lock();
-            self.merge_batch(&mut ctl, now, verified, out)
-        };
+        self.note_now(ctl, now);
+        let outcomes = self.merge_batch(ctl, now, verified, out);
         let evicted = outcomes.iter().filter(|(_, o)| o.evicts()).count() as u64;
         let notified = if outcomes.iter().any(|(_, o)| o.changed()) {
-            self.announce_advert(now, out)
+            self.announce_advert(ctl, now, out)
         } else {
             0
         };
@@ -1238,19 +1183,21 @@ impl Node {
     /// Sends a passive keepalive (`TestReply`: no candidates, our current
     /// `book_block`) to the connected configured lighthouses, or to every
     /// peer with a session if none is connected; returns how many went out.
-    fn announce_advert(&self, now: Now, out: &mut dyn Transmit) -> usize {
-        let lhs: Vec<Arc<Session>> = self
+    fn announce_advert(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) -> usize {
+        let live =
+            |ctl: &Control, id: &u32| ctl.hostmap.get(*id).is_some_and(|h| !h.expired(now.mono));
+        let lhs: Vec<u32> = self
             .settings
             .relays
             .iter()
-            .filter_map(|l| self.hostmap.by_vpn_addr(*l))
-            .filter(|h| !h.expired(now.mono))
+            .filter_map(|l| ctl.hostmap.by_vpn_addr(*l))
+            .filter(|h| live(ctl, h))
             .collect();
-        let targets = if lhs.is_empty() {
-            self.hostmap
+        let targets: Vec<u32> = if lhs.is_empty() {
+            ctl.hostmap
                 .primaries()
                 .into_iter()
-                .filter(|h| !h.expired(now.mono))
+                .filter(|h| live(ctl, h))
                 .collect()
         } else {
             lhs
@@ -1259,12 +1206,14 @@ impl Node {
         // answered since we moved to it (anti-amplification); it learns of
         // the change from a later keepalive.
         let mut body = Vec::new();
-        crate::codec::book::encode_test_reply(&mut body, &[], &self.book_block());
+        crate::codec::book::encode_test_reply(&mut body, &[], &self.book_block(ctl));
         let mut buf = vec![0u8; Msg::new(Inner::TestReply, &body).buf_len()];
         let mut sent = 0;
-        for hi in &targets {
-            let snap = hi.path.load();
-            if self.send_test(now, hi, &snap, Inner::TestReply, None, &mut buf, out) {
+        for hid in targets {
+            let Some(snap) = ctl.snap_of(hid) else {
+                continue;
+            };
+            if self.send_test(ctl, now, hid, &snap, Inner::TestReply, None, &mut buf, out) {
                 sent += 1;
             }
         }
@@ -1272,12 +1221,10 @@ impl Node {
     }
 
     /// `clawbula book status`.
-    pub fn book_status(&self, now: Now) -> BookStatus {
+    pub(crate) fn book_status(&self, ctl: &Control, now: Now) -> BookStatus {
         let (synced_cas, require, walk) = {
-            let ctl = self.control.lock();
-            let synced: Vec<CaId> = self
+            let synced: Vec<CaId> = ctl
                 .advert
-                .load()
                 .cas
                 .iter()
                 .map(|c| c.id)
@@ -1293,8 +1240,8 @@ impl Node {
         };
         let pki = &self.pki;
         let pool = pki.state.ca_pool();
-        let snap = self.book.load();
-        let adv = self.advert.load();
+        let snap = ctl.book_snap.clone();
+        let adv = ctl.advert.clone();
         let unix = unix_i64(now.unix_secs());
         let cas = adv
             .cas
@@ -1346,24 +1293,17 @@ impl Node {
             .collect();
         entries.sort_by(|a, b| (a.addr, &a.ca_id).cmp(&(b.addr, &b.ca_id)));
         BookStatus {
-            path: self.book_path().map(|p| p.display().to_string()),
+            path: ctl.book_store.path().map(|p| p.display().to_string()),
             require_sync: require,
-            synced: self.book_synced(),
+            synced: ctl.synced_all,
             cas,
             entries,
             walk,
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_sync<R>(&self, f: impl FnOnce(&mut SyncState) -> R) -> R {
-        f(&mut self.control.lock().sync)
-    }
-}
-
-impl Node {
-    /// Merges a batch of admitted entries under `control`: one publish if
-    /// any changed, then the session work each outcome needs.
+    /// Merges a batch of admitted entries: one publish if any changed,
+    /// then the session work each outcome needs.
     pub(crate) fn merge_batch(
         &self,
         ctl: &mut Control,

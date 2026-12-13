@@ -16,8 +16,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use clawbula_core::config::{DNS_PORT, DnsConfig};
-use clawbula_core::dns::{Handled, NodeDns, Transport};
-use clawbula_core::node::Node;
+use clawbula_core::dns::{DnsSource, Handled, NodeDns, Transport};
 use clawbula_core::time::Now;
 use parking_lot::{Mutex, RwLock};
 use tracing::{debug, error, info, warn};
@@ -37,7 +36,8 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) type Resolver = Arc<RwLock<Arc<NodeDns>>>;
 
 pub(crate) struct DnsService {
-    node: Mutex<Arc<Node>>,
+    /// The active node's overlay addresses (the default listen address).
+    vpn_addrs: Mutex<Vec<std::net::IpAddr>>,
     resolver: Resolver,
     state: Mutex<State>,
 }
@@ -51,10 +51,10 @@ struct State {
 }
 
 impl DnsService {
-    pub fn new(node: &Arc<Node>, cfg: &DnsConfig) -> DnsService {
+    pub fn new(source: DnsSource, vpn_addrs: Vec<std::net::IpAddr>, cfg: &DnsConfig) -> DnsService {
         DnsService {
-            node: Mutex::new(node.clone()),
-            resolver: Arc::new(RwLock::new(Arc::new(NodeDns::new(node.clone(), cfg)))),
+            vpn_addrs: Mutex::new(vpn_addrs),
+            resolver: Arc::new(RwLock::new(Arc::new(NodeDns::new(source, cfg)))),
             state: Mutex::new(State {
                 cfg: cfg.clone(),
                 server: None,
@@ -103,9 +103,9 @@ impl DnsService {
 
     /// Swaps in the reloaded node and `[dns]` config, restarting sockets only
     /// if `[dns]` changed.
-    pub fn replace(&self, node: &Arc<Node>, cfg: &DnsConfig) {
-        *self.node.lock() = node.clone();
-        *self.resolver.write() = Arc::new(NodeDns::new(node.clone(), cfg));
+    pub fn replace(&self, source: DnsSource, vpn_addrs: Vec<std::net::IpAddr>, cfg: &DnsConfig) {
+        *self.vpn_addrs.lock() = vpn_addrs;
+        *self.resolver.write() = Arc::new(NodeDns::new(source, cfg));
         {
             let mut st = self.state.lock();
             if st.cfg != *cfg {
@@ -129,13 +129,18 @@ impl DnsService {
         }
     }
 
+    /// Queries the resolver refused ([`clawbula_core::dns::QUERY_RATE`]).
+    pub fn limited(&self) -> u64 {
+        self.resolver.read().limited()
+    }
+
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.state.lock().server.as_ref().map(|s| s.addr)
     }
 
     fn listen_addr(&self, cfg: &DnsConfig) -> Option<SocketAddr> {
         cfg.listen.or_else(|| {
-            let ip = *self.node.lock().vpn_addrs().first()?;
+            let ip = *self.vpn_addrs.lock().first()?;
             Some(SocketAddr::new(ip, DNS_PORT))
         })
     }
@@ -310,7 +315,7 @@ mod tests {
     use super::*;
     use clawbula_core::cert::test_helpers::{new_test_ca, new_test_cert};
     use clawbula_core::config::Config;
-    use clawbula_core::node::Transmit;
+    use clawbula_core::node::{Node, Transmit};
     use clawbula_core::pki::PkiMaterial;
     use std::time::Instant;
 
@@ -359,7 +364,7 @@ mod tests {
     /// `now`; with `sync`, exchanges their datagrams in memory until `me`
     /// has synced its book with the lighthouse (without, `me` is left
     /// unsynced, as on a cold boot).
-    fn node(now: Now, sync: bool) -> Arc<Node> {
+    fn node(now: Now, sync: bool) -> DnsSource {
         let s = now.unix_secs();
         let ca = new_test_ca(s - 60, s + 3600, &[], &[], &[]);
         let material = |name: &str, ip: &str| {
@@ -391,39 +396,39 @@ mod tests {
             "[lighthouse]\nam_lighthouse = true\n[listen]\nport = 9\npublic = true\n{psk}"
         ))
         .unwrap_or_else(|e| panic!("{e}"));
-        let me = Arc::new(Node::new(&cfg, &material("me", "10.0.0.1"), now).unwrap());
-        let lh = Arc::new(Node::new(&lh_cfg, &material("lh", "10.0.0.100"), now).unwrap());
+        let mut me = Node::new(&cfg, &material("me", "10.0.0.1"), now).unwrap();
+        let mut lh = Node::new(&lh_cfg, &material("lh", "10.0.0.100"), now).unwrap();
         me.set_listen_port(me_addr.port());
         lh.set_listen_port(lh_addr.port());
+        let source = DnsSource::of(&mut me);
         if !sync {
             assert!(!me.book_synced());
-            return me;
+            return source;
         }
-        let (mut wm, mut wl) = (me.new_worker(), lh.new_worker());
+        let (wm, wl) = (&mut me, &mut lh);
         let mut t = now;
         for _ in 0..200 {
-            if me.book_synced() {
-                return me;
+            if wm.book_synced() {
+                return source;
             }
             let (mut om, mut ol) = (Out::default(), Out::default());
-            me.handle_timeout(t, &mut om);
-            lh.handle_timeout(t, &mut ol);
+            wm.handle_timeout(t, &mut om);
+            wl.handle_timeout(t, &mut ol);
+            wm.finish_released(t, &mut om);
             while !om.0.is_empty() || !ol.0.is_empty() {
                 let (mut nm, mut nl) = (Out::default(), Out::default());
-                wl.handle_udp_batch(t, &mut nl, |f| {
-                    for (dst, d) in &mut om.0 {
-                        if *dst == lh_addr {
-                            f(me_addr, d);
-                        }
+                for (dst, d) in &mut om.0 {
+                    if *dst == lh_addr {
+                        wl.handle_udp(t, me_addr, d, &mut nl);
+                        wl.finish_released(t, &mut nl);
                     }
-                });
-                wm.handle_udp_batch(t, &mut nm, |f| {
-                    for (dst, d) in &mut ol.0 {
-                        if *dst == me_addr {
-                            f(lh_addr, d);
-                        }
+                }
+                for (dst, d) in &mut ol.0 {
+                    if *dst == me_addr {
+                        wm.handle_udp(t, lh_addr, d, &mut nm);
+                        wm.finish_released(t, &mut nm);
                     }
-                });
+                }
                 (om, ol) = (nm, nl);
             }
             t = t.advance(Duration::from_millis(50));
@@ -431,7 +436,7 @@ mod tests {
         panic!("the node never synced with its lighthouse");
     }
 
-    fn serve(node: Arc<Node>) -> (Server, SocketAddr) {
+    fn serve(node: DnsSource) -> (Server, SocketAddr) {
         let cfg = Config::default();
         let resolver = Arc::new(RwLock::new(Arc::new(NodeDns::new(node, &cfg.dns))));
         let port = UdpSocket::bind("127.0.0.1:0")

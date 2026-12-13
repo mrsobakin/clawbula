@@ -1,26 +1,53 @@
-//! Runtime driver: owns the TUN device, UDP sockets, and OS worker threads
-//! (per-routine TUN and UDP readers, plus timer, aux, netlink watcher, and
-//! route-reconciliation threads).
+//! Runtime driver: owns the TUN device, UDP sockets, and OS threads.
 //!
-//! Config reloads build a complete replacement [`Node`]; if construction fails
-//! or a restart-only setting changed, the running node stays untouched.
-//! Otherwise the old node is retired, the new node initiates handshakes with
-//! its peers, and worker threads switch to the new [`Plane`] when `generation`
-//! advances. The TUN device stays open and routes are reconciled in place; on
-//! route error the new node still runs while the route thread retries.
+//! # Threads
+//!
+//! The [`Node`] sits behind the core's [`ControlLock`], which also runs
+//! the data path: symmetric data threads hand it what they read, one call
+//! per batch, and write out what it emitted ([`workers`]). Every lock, and
+//! the order of the steps under them, is the core's; what runs here is I/O,
+//! always outside the locks (the core records into an [`outbox::Rec`] and
+//! says when it holds none).
+//!
+//! - **udp-rx-N**, one per `SO_REUSEPORT` socket: receive a batch, hand it
+//!   to [`ControlLock::udp`], then write to the TUN and send what it
+//!   emitted.
+//! - **tun-rx-N**, one per TUN queue: read a burst of packets and
+//!   superpackets, hand it to [`ControlLock::tun`], and send.
+//! - **timer**: sleeps until the node's next deadline (the core wakes it
+//!   when a step brings it earlier or the data path leaves it work), runs
+//!   [`ControlLock::timer`], sends afterwards.
+//! - **aux** (DNS for static hosts, local address checks), **route-watch**
+//!   and **addr-watch** threads wait on their own sources and lock the node
+//!   for commands like any other caller ([`Shared::call`]).
+//!
+//! Every thread blocks in a syscall or on a condition variable when idle;
+//! nothing spins.
+//!
+//! Config reloads build a complete replacement [`Node`] on the caller's
+//! thread (PKI, book seed, sockets), so the workers keep forwarding
+//! meanwhile; the new node then takes the old one's place under the lock
+//! (inheriting its book, replay table and peers). If construction fails or
+//! a restart-only setting changed, the running node stays untouched. The
+//! TUN device stays open and routes are reconciled in place; on route error
+//! the new node still runs while the route thread retries.
 
 mod dns;
 mod dnstap;
+mod outbox;
 mod resolve;
 mod status;
 mod summary;
+mod workers;
 
 pub use dnstap::{ADDRS as DNS_TAP_ADDRS, DnsTap};
 pub use status::{Status, StatusSource};
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
+#[cfg(test)]
+use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,26 +55,27 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use clawbula_core::book::store::{self as book_store, OpenError};
 use clawbula_core::config::{BookLocation, Config};
+use clawbula_core::dns::DnsSource;
+use clawbula_core::lighthouse::ResolveNetwork;
 use clawbula_core::logging::List;
 use clawbula_core::node::{
-    HEADROOM, ListenSettings, LocalInterface, Node, NodeError, SortKey, TAILROOM, Transmit,
-    TunSettings, Worker,
+    ControlLock, HEADROOM, ListenSettings, LocalInterface, Node, NodeError, TAILROOM, TunSettings,
 };
-use clawbula_core::packet::create_icmp_echo_response;
-use clawbula_core::packet::gso::Segmenter;
 use clawbula_core::pki::PkiMaterial;
 use clawbula_core::time::Now;
 use ipnet::IpNet;
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex};
 use tracing::{debug, error, info, warn};
 
 use crate::linux::is_closed;
 use crate::linux::localaddrs::{self, AddrWatcher};
-use crate::linux::tun::coalesce::{Coalescer, MAX_SEGMENTS};
-use crate::linux::tun::{self, Policy, RouteWatcher, Tun, TunConfig, TunError, TunQueue, TunRead};
-use crate::linux::udp::{self, SendBatch, SocketOptions, UdpError, UdpSettings, UdpSocket};
+use crate::linux::tun::{self, Policy, RouteWatcher, Tun, TunConfig, TunError, TunQueue};
+use crate::linux::udp::{self, SocketOptions, UdpError, UdpSettings, UdpSocket};
+
+use outbox::{Outbox, Rec};
 
 /// Fallback local-address refresh interval while the netlink watcher is active.
 const LOCAL_ADDR_REFRESH: Duration = Duration::from_secs(60);
@@ -71,8 +99,8 @@ const ROUTE_RETRY_MAX: Duration = Duration::from_secs(300);
 /// dumps under churn.
 const ROUTE_CHECK_MIN: Duration = Duration::from_millis(500);
 
-/// Segment threshold at which an offload TUN reader flushes its UDP send batch
-/// (roughly one full-size superpacket).
+/// Segment threshold at which a TUN worker flushes its UDP send batch while
+/// reading superpackets (roughly one full-size superpacket).
 const FLUSH_SEGMENTS: usize = 32;
 
 #[derive(Debug, thiserror::Error)]
@@ -172,6 +200,7 @@ impl Default for StartOptions {
     }
 }
 
+/// Blocking wake-up for the timer and aux threads.
 #[derive(Default)]
 struct Wake {
     flag: Mutex<bool>,
@@ -200,50 +229,73 @@ impl Wake {
     }
 }
 
-/// Active node and per-routine UDP sockets, swapped atomically on reload or
-/// socket replacement.
-struct Plane {
-    node: Arc<Node>,
-    socks: Vec<Arc<UdpSocket>>,
+type Interfaces = Vec<LocalInterface>;
+
+/// The UDP sockets (index `i` is udp worker `i`'s) and the flow epoch
+/// ([`clawbula_core::node::Transmit::epoch`]): an immutable snapshot,
+/// replaced as a whole on a socket swap or network change.
+pub(crate) struct Plane {
+    pub epoch: u64,
+    pub socks: Vec<Arc<UdpSocket>>,
 }
 
-/// Thread-local snapshot of the active [`Plane`] and its `generation`, passed
-/// to the node as [`Transmit::epoch`].
-struct View {
-    generation: u64,
+/// A thread's copy of the current [`Plane`].
+pub(crate) struct View {
     plane: Arc<Plane>,
+    /// The [`Shared::plane_gen`] it was loaded at.
+    seen: u64,
+    pub epoch: u64,
 }
 
 impl View {
-    fn new(sh: &Shared) -> View {
-        // Read `plane` and `generation` under the same lock held by `Shared::replace`.
-        let plane = sh.plane.read();
+    pub fn new(sh: &Shared) -> View {
+        // The generation first: a plane stored after it is caught by the
+        // next refresh.
+        let seen = sh.plane_gen.load(Ordering::Acquire);
+        let plane = sh.plane.load_full();
         View {
-            generation: sh.generation.load(Ordering::Acquire),
-            plane: plane.clone(),
+            epoch: plane.epoch,
+            plane,
+            seen,
         }
     }
 
-    fn refresh(&mut self, sh: &Shared) -> bool {
-        if sh.generation.load(Ordering::Acquire) == self.generation {
+    /// Reloads the plane if it was replaced; true if so.
+    #[inline]
+    pub fn refresh(&mut self, sh: &Shared) -> bool {
+        if sh.plane_gen.load(Ordering::Acquire) == self.seen {
             return false;
         }
         *self = View::new(sh);
         true
     }
+
+    pub fn sock(&self, i: usize) -> Arc<UdpSocket> {
+        self.plane.socks[i % self.plane.socks.len()].clone()
+    }
 }
 
-type Interfaces = Vec<LocalInterface>;
-
-struct Shared {
-    plane: RwLock<Arc<Plane>>,
-    /// Incremented on every plane swap or network change ([`Shared::replace`]).
-    generation: AtomicU64,
+/// What every runtime thread shares: the node behind its lock, devices and
+/// sockets.
+///
+/// Lock order: `swap` and `Instance::cfg` come before the node's lock and
+/// are never taken while holding it.
+pub(crate) struct Shared {
+    node: ControlLock,
+    /// The current sockets and flow epoch. Replaced only under `swap`.
+    plane: ArcSwap<Plane>,
+    /// Bumped (`Release`) after every store to `plane`: a cheap hint for
+    /// workers to reload it ([`View::refresh`]); the epoch they use is the
+    /// one inside the snapshot.
+    plane_gen: AtomicU64,
     tun: Option<Arc<Tun>>,
+    /// The TUN queues (index `i` is tun worker `i`'s).
     queues: Vec<Arc<TunQueue>>,
     stop: AtomicBool,
     timer: Arc<Wake>,
     aux: Wake,
+    /// Bumped by every reload (a new node).
+    node_gen: AtomicU64,
     batch: usize,
     slot_size: usize,
     watch_local_addrs: bool,
@@ -255,65 +307,111 @@ struct Shared {
     local_ifs: Mutex<Option<Interfaces>>,
     dns_tap: Option<Arc<DnsTap>>,
     protect: Mutex<Option<Protect>>,
-    /// Serializes plane and socket swaps.
+    /// Serializes plane swaps and reloads (taken before the node lock).
     swap: Mutex<()>,
 }
 
 impl Shared {
-    fn plane(&self) -> Arc<Plane> {
-        self.plane.read().clone()
+    pub(crate) fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
     }
 
-    fn node(&self) -> Arc<Node> {
-        self.plane.read().node.clone()
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.timer.wake();
+    }
+
+    pub(crate) fn sockets(&self) -> Vec<Arc<UdpSocket>> {
+        self.plane.load().socks.clone()
+    }
+
+    #[cfg(test)]
+    fn epoch(&self) -> u64 {
+        self.plane.load().epoch
     }
 
     fn own_tun(&self) -> Option<&str> {
         self.tun.as_deref().map(Tun::name)
     }
 
+    /// Runs `f` on the node under the lock with a sink on socket 0, then
+    /// writes and sends what it emitted; `None` once the instance stopped.
+    pub(crate) fn call<R>(&self, f: impl FnOnce(&mut Node, &mut Rec<'_>) -> R) -> Option<R> {
+        if self.stopped() {
+            return None;
+        }
+        Some(self.command(f))
+    }
+
+    fn command<R>(&self, f: impl FnOnce(&mut Node, &mut Rec<'_>) -> R) -> R {
+        let plane = self.plane.load_full();
+        let (sock, q) = (&plane.socks[0], self.queues.first().map(|q| &**q));
+        let mut out = Outbox::new(4, self.slot_size);
+        let r = {
+            let mut rec = out.rec(sock, q, plane.epoch, self.tun.is_none());
+            f(&mut self.node.lock(), &mut rec)
+        };
+        // Commands are rare and may change anything: the timer re-arms.
+        self.timer.wake();
+        out.write_tun(q);
+        out.send(sock);
+        r
+    }
+
     fn set_local_interfaces(&self, ifs: Interfaces) {
         let mut saved = self.local_ifs.lock();
-        self.node().set_local_interfaces(ifs.clone());
+        let v = ifs.clone();
+        self.call(move |n, _| n.set_local_interfaces(v));
         *saved = Some(ifs);
     }
 
-    /// Swaps `plane` (if `Some`) and bumps `generation`. Every socket swap or
-    /// network change goes through here so [`Tx`] reports a new epoch and each
-    /// tunnel prefixes its first datagram with obfuscation junk.
-    fn replace(&self, plane: Option<Plane>) {
-        let mut p = self.plane.write();
-        if let Some(new) = plane {
-            *p = Arc::new(new);
-        }
-        self.generation.fetch_add(1, Ordering::AcqRel);
+    /// Stores `plane`, then bumps the hint.
+    fn store_plane(&self, plane: Plane) {
+        self.plane.store(Arc::new(plane));
+        self.plane_gen.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Handles a network change or socket replacement (`new`), bumping the
-    /// generation and running [`Node::rebind`]. Callers passing `Some` must
-    /// hold `self.swap`.
+    /// A network change, or new sockets (`new`): a new flow epoch, and the
+    /// node told ([`Node::rebind`]). Callers passing `Some` hold `swap`.
     fn new_flows(&self, new: Option<(Vec<Arc<UdpSocket>>, u16)>) {
-        match new {
+        let old = self.plane.load_full();
+        let socks = match &new {
             Some((socks, port)) => {
-                let old = self.plane();
-                old.node.set_listen_port(port);
-                self.replace(Some(Plane {
-                    node: old.node.clone(),
-                    socks,
-                }));
-                // Wake UDP readers so they switch to the new sockets.
-                for s in &old.socks {
-                    s.shutdown();
-                }
+                let port = *port;
+                self.call(move |n, _| n.set_listen_port(port));
+                socks.clone()
             }
-            None => self.replace(None),
+            None => old.socks.clone(),
+        };
+        self.store_plane(Plane {
+            epoch: old.epoch + 1,
+            socks,
+        });
+        if new.is_some() {
+            // Wake udp workers so they switch to the new sockets.
+            for s in &old.socks {
+                s.shutdown();
+            }
         }
-        let view = View::new(self);
-        let mut tx = AuxTx::new(self);
-        view.plane
-            .node
-            .rebind(Now::system(), &mut tx.tx(self, &view));
-        tx.flush(&view);
+        let now = Now::system();
+        self.call(|n, tx| n.rebind(now, tx));
+    }
+}
+
+/// Names to resolve and how, as the node reports them.
+struct NameQuery {
+    names: Vec<(String, Duration)>,
+    timeout: Duration,
+    network: ResolveNetwork,
+}
+
+impl NameQuery {
+    fn of(node: &Node) -> NameQuery {
+        NameQuery {
+            names: node.hostnames_to_resolve(),
+            timeout: node.static_map_lookup_timeout(),
+            network: node.static_map_network(),
+        }
     }
 }
 
@@ -446,12 +544,6 @@ fn read_seed(cfg: &Config, node: &Node, now: Now) -> Result<Option<book_store::O
     .map(Some)
 }
 
-fn open_sockets_for(sh: &Shared, plane: &Plane) -> Result<(Vec<Arc<UdpSocket>>, u16), UdpError> {
-    let routed = sh.tun.as_ref().is_some_and(|t| !t.is_adopted());
-    let ls = plane.node.listen_settings();
-    open_sockets(&ls, plane.socks.len(), routed, &sh.protect)
-}
-
 fn open_sockets(
     ls: &ListenSettings,
     routines: usize,
@@ -477,13 +569,24 @@ fn open_sockets(
     Ok((socks, port))
 }
 
+/// New sockets as many as the current ones, for listen settings `ls`
+/// (opened without the node lock).
+fn open_sockets_for(
+    sh: &Shared,
+    ls: &ListenSettings,
+) -> Result<(Vec<Arc<UdpSocket>>, u16), UdpError> {
+    let routed = sh.tun.as_ref().is_some_and(|t| !t.is_adopted());
+    let n = sh.plane.load().socks.len();
+    open_sockets(ls, n, routed, &sh.protect)
+}
+
 impl Instance {
     pub fn start(
         cfg: &Config,
         material: &PkiMaterial,
         mut opts: StartOptions,
     ) -> Result<Instance, StartError> {
-        let node = Arc::new(Node::new(cfg, material, Now::system())?);
+        let mut node = Node::new(cfg, material, Now::system())?;
         let ts = node.tun_settings();
         let ls = node.listen_settings();
         let routines = ts.routines.max(1);
@@ -541,10 +644,6 @@ impl Instance {
             }
         }
 
-        let timer = Arc::new(Wake::default());
-        let w = timer.clone();
-        node.set_timer_waker(Box::new(move || w.wake()));
-
         let addr_watcher = if opts.watch_local_addrs {
             match AddrWatcher::new() {
                 Ok(w) => Some(w),
@@ -569,7 +668,10 @@ impl Instance {
             None
         };
 
-        let dns = Arc::new(dns::DnsService::new(&node, &cfg.dns));
+        let lock = ControlLock::new(node);
+        let node = lock.lock();
+        let source = DnsSource::running(&lock);
+        let dns = Arc::new(dns::DnsService::new(source, node.vpn_addrs(), &cfg.dns));
         let dns_tap = match queues.first().filter(|_| opts.dns_tap) {
             Some(q) => {
                 let q = q.clone();
@@ -585,18 +687,21 @@ impl Instance {
             None => None,
         };
 
+        drop(node);
         let slot_size = udp::MTU.max(ts.mtu as usize + HEADROOM + TAILROOM);
+        let timer = Arc::new(Wake::default());
+        let t = timer.clone();
+        lock.set_timer_waker(move || t.wake());
         let sh = Arc::new(Shared {
-            plane: RwLock::new(Arc::new(Plane {
-                node: node.clone(),
-                socks,
-            })),
-            generation: AtomicU64::new(0),
+            node: lock,
+            plane: ArcSwap::from_pointee(Plane { epoch: 0, socks }),
+            plane_gen: AtomicU64::new(0),
             tun,
             queues,
             stop: AtomicBool::new(false),
             timer,
             aux: Wake::default(),
+            node_gen: AtomicU64::new(0),
             batch: ls.batch.clamp(1, udp::MAX_WRITE_BATCH),
             slot_size,
             watch_local_addrs: opts.watch_local_addrs,
@@ -614,13 +719,20 @@ impl Instance {
         // not capture DNS queries before tunnels are up.
         let mut names = Names::new();
         if let Some(t) = sh.tun.as_ref().filter(|_| routed) {
-            let plane = sh.plane();
-            names.resolve_due(&plane.node, STARTUP_LOOKUP_TIMEOUT, |name, addrs| {
-                plane.node.set_resolved(name, addrs);
+            let q = sh.command(|n, _| NameQuery::of(n));
+            let mut resolved = Vec::new();
+            names.resolve_due(&q, STARTUP_LOOKUP_TIMEOUT, |name, addrs| {
+                resolved.push((name.to_string(), addrs));
+            });
+            sh.command(|n, _| {
+                for (name, addrs) in resolved {
+                    n.set_resolved(&name, addrs);
+                }
             });
             t.install_routes()?;
         }
 
+        let summary = sh.command(|n, _| summary::Summary::new(cfg, n, &ts));
         let mut inst = Instance {
             sh: sh.clone(),
             threads: Vec::new(),
@@ -647,7 +759,7 @@ impl Instance {
             spawn(
                 &mut inst,
                 format!("udp-rx-{i}"),
-                Box::new(move || udp_reader(s, i)),
+                Box::new(move || workers::udp_worker(s, i)),
             )?;
         }
         for i in 0..sh.queues.len() {
@@ -655,11 +767,15 @@ impl Instance {
             spawn(
                 &mut inst,
                 format!("tun-rx-{i}"),
-                Box::new(move || tun_reader(s, i)),
+                Box::new(move || workers::tun_worker(s, i)),
             )?;
         }
         let s = sh.clone();
-        spawn(&mut inst, "timer".into(), Box::new(move || timer_loop(s)))?;
+        spawn(
+            &mut inst,
+            "timer".into(),
+            Box::new(move || workers::timer_loop(s)),
+        )?;
         let s = sh.clone();
         spawn(
             &mut inst,
@@ -683,7 +799,7 @@ impl Instance {
             )?;
         }
 
-        let s = summary::Summary::new(cfg, &node, &ts);
+        let s = summary;
         info!(
             name = %s.name,
             vpn = %s.vpn,
@@ -694,6 +810,7 @@ impl Instance {
             static_hosts = s.static_hosts,
             routes = %s.routes,
             network_id = %s.network_id,
+            routines,
             version = %env!("CARGO_PKG_VERSION"),
             "started"
         );
@@ -702,8 +819,15 @@ impl Instance {
         Ok(inst)
     }
 
-    pub fn node(&self) -> Arc<Node> {
-        self.sh.node()
+    /// Runs `f` on the active node under its lock and returns its result;
+    /// `None` once the instance stopped.
+    pub fn with_node<R>(&self, f: impl FnOnce(&Node) -> R) -> Option<R> {
+        self.sh.call(move |n, _| f(n))
+    }
+
+    /// Counts reloads: a different value means a different node.
+    pub fn node_generation(&self) -> u64 {
+        self.sh.node_gen.load(Ordering::Acquire)
     }
 
     /// TUN device name, or `"disabled"` if running without a TUN device.
@@ -713,17 +837,12 @@ impl Instance {
 
     /// Active UDP socket fds (e.g. for Android `VpnService.protect`).
     pub fn udp_fds(&self) -> Vec<RawFd> {
-        self.sh
-            .plane()
-            .socks
-            .iter()
-            .map(|s| s.as_raw_fd())
-            .collect()
+        self.sh.sockets().iter().map(|s| s.as_raw_fd()).collect()
     }
 
     #[cfg(test)]
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.sh.plane().socks[0].local_addr()
+        self.sh.sockets()[0].local_addr()
     }
 
     /// Handle for non-overlay DNS queries when [`StartOptions::dns_tap`] is enabled.
@@ -741,17 +860,23 @@ impl Instance {
     }
 
     /// Applies a new config and freshly read PKI material by building a new
-    /// [`Node`]. On error nothing changes, except for [`ReloadError::Routes`]
-    /// where the new node is active and route reconciliation retries.
+    /// [`Node`] on this thread (the workers keep forwarding meanwhile) and
+    /// swapping it in under the node lock. On error nothing changes, except for
+    /// [`ReloadError::Routes`] where the new node is active and route
+    /// reconciliation retries.
     pub fn reload(&self, cfg: &Config, material: &PkiMaterial) -> Result<(), ReloadError> {
         let mut cur = self.cfg.lock();
         let _swap = self.sh.swap.lock();
-        let old = self.sh.plane();
-        let old_node = old.node.clone();
         let now = Now::system();
-        let node = Arc::new(Node::new(cfg, material, now)?);
-        let (old_ts, new_ts) = (old.node.tun_settings(), node.tun_settings());
-        let (old_ls, new_ls) = (old.node.listen_settings(), node.listen_settings());
+        let mut node = Node::new(cfg, material, now)?;
+        let (old_ts, old_ls) = self
+            .sh
+            .call(|n, _| (n.tun_settings(), n.listen_settings()))
+            .ok_or(ReloadError::Io {
+                op: "reach the node",
+                source: io::Error::other("the instance stopped"),
+            })?;
+        let (new_ts, new_ls) = (node.tun_settings(), node.listen_settings());
         let own_tun = self.sh.tun.as_ref().is_some_and(|t| !t.is_adopted());
         let restart = restart_required(
             &Side {
@@ -773,54 +898,72 @@ impl Instance {
 
         // Bind new sockets before retiring old ones so a bind failure leaves
         // the running instance untouched.
+        let old_socks = self.sh.sockets();
         let moved = listen_moved(&old_ls, &new_ls);
-        let (socks, port) = if moved {
-            open_sockets(&new_ls, old.socks.len(), own_tun, &self.sh.protect)?
+        let new_socks = if moved {
+            Some(open_sockets(
+                &new_ls,
+                old_socks.len(),
+                own_tun,
+                &self.sh.protect,
+            )?)
         } else {
             let so = SocketOptions::from_listen(&new_ls, own_tun);
             if so != SocketOptions::from_listen(&old_ls, own_tun) {
-                for s in &old.socks {
+                for s in &old_socks {
                     s.apply_options(&so);
                 }
             }
-            let port = old.socks[0]
+            None
+        };
+        let port = match &new_socks {
+            Some((_, p)) => *p,
+            None => old_socks[0]
                 .local_addr()
                 .map_err(|source| ReloadError::Io {
                     op: "get udp listen address",
                     source,
-                })?;
-            (old.socks.clone(), port.port())
+                })?
+                .port(),
         };
         node.set_listen_port(port);
-        let w = self.sh.timer.clone();
-        node.set_timer_waker(Box::new(move || w.wake()));
-
-        // Retire the old node before inheriting state and swapping the plane so
-        // late packets cannot add keys, replay entries, or timestamps after inherit.
-        let tunnels = old.node.shutdown();
-        node.inherit(&old_node, Now::system());
-        if let Some(seed) = seed {
-            node.attach_book(seed, Now::system());
+        if let Some(ifs) = self.sh.local_ifs.lock().as_ref() {
+            node.set_local_interfaces(ifs.clone());
         }
+        let s = summary::Summary::new(cfg, &node, &new_ts);
+        let dns_source = DnsSource::running(&self.sh.node);
+        let vpn_addrs = node.vpn_addrs();
+        let (old_cfg, new_cfg) = (cur.clone(), cfg.clone());
 
-        {
-            let ifs = self.sh.local_ifs.lock();
-            if let Some(ifs) = ifs.as_ref() {
-                node.set_local_interfaces(ifs.clone());
+        // Swap under the lock: retire the old node before inheriting state
+        // so late packets cannot add keys, replay entries, or timestamps
+        // after inherit.
+        let swap = self.sh.call(move |old, _| {
+            let tunnels = old.shutdown();
+            let now = Now::system();
+            node.inherit(old, now);
+            if let Some(seed) = seed {
+                node.attach_book(seed, now);
             }
-            self.sh.replace(Some(Plane {
-                node: node.clone(),
-                socks,
-            }));
+            let changed = summary::changed(&old_cfg, &new_cfg, old, &node);
+            (tunnels, changed, std::mem::replace(old, node))
+        });
+        let Some((tunnels, changed, old)) = swap else {
+            return Err(ReloadError::Io {
+                op: "reach the node",
+                source: io::Error::other("the instance stopped"),
+            });
+        };
+        // The retired node is dropped without the lock.
+        drop(old);
+        self.sh.node_gen.fetch_add(1, Ordering::AcqRel);
+        self.sh.timer.wake();
+        if let Some(socks) = new_socks {
+            self.sh.new_flows(Some(socks));
         }
         if moved {
-            // Wake UDP readers so they switch to the new sockets.
-            for s in &old.socks {
-                s.shutdown();
-            }
             info!(port, "listening on the new udp address");
         }
-        drop(old);
 
         // Reconcile routes and MTU even if unchanged to repair kernel drift.
         let routes = match &self.sh.tun {
@@ -835,12 +978,9 @@ impl Instance {
         if let Some(w) = &self.sh.route_watcher {
             w.kick();
         }
-        // Update DNS after the plane swap so its default address tracks the new node.
-        self.dns.replace(&node, &cfg.dns);
-        self.sh.timer.wake();
+        // Update DNS after the swap so its default address tracks the new node.
+        self.dns.replace(dns_source, vpn_addrs, &cfg.dns);
         self.sh.aux.wake();
-        let changed = summary::changed(&cur, cfg, &old_node, &node);
-        let s = summary::Summary::new(cfg, &node, &new_ts);
         info!(
             changed = %List(&changed),
             tunnels,
@@ -878,7 +1018,7 @@ impl Instance {
     }
 
     /// Signals a network change while keeping existing UDP sockets: bumps the
-    /// generation epoch and calls [`clawbula_core::node::Node::rebind`].
+    /// flow epoch and calls [`clawbula_core::node::Node::rebind`].
     pub fn rebind(&self) {
         self.sh.new_flows(None);
     }
@@ -890,7 +1030,10 @@ impl Instance {
     /// sockets and falls back to a rebind.
     pub fn new_sockets(&self) -> Result<(), UdpError> {
         let _swap = self.sh.swap.lock();
-        match open_sockets_for(&self.sh, &self.sh.plane()) {
+        let Some(ls) = self.sh.call(|n, _| n.listen_settings()) else {
+            return Ok(());
+        };
+        match open_sockets_for(&self.sh, &ls) {
             Ok(new) => {
                 info!(port = new.1, "network changed: new udp sockets");
                 self.sh.new_flows(Some(new));
@@ -906,7 +1049,7 @@ impl Instance {
 
     /// True if shutdown was requested or a data thread exited on a fatal error.
     pub fn is_stopped(&self) -> bool {
-        self.sh.stop.load(Ordering::Acquire)
+        self.sh.stopped()
     }
 
     /// Shuts down the instance: retires the node, joins all threads, and
@@ -926,10 +1069,8 @@ impl Instance {
         }
         debug!("shutting down");
         self.dns.stop();
-        let plane = self.sh.plane();
-        plane.node.shutdown();
-        self.sh.stop.store(true, Ordering::Release);
-        self.sh.timer.wake();
+        self.sh.command(|n, _| n.shutdown());
+        self.sh.stop();
         self.sh.aux.wake();
         if let Some(w) = &self.sh.addr_watcher {
             w.shutdown();
@@ -940,14 +1081,14 @@ impl Instance {
         if let Some(t) = &self.sh.tun {
             t.shutdown();
         }
-        for s in &plane.socks {
+        for s in self.sh.sockets() {
             s.shutdown();
         }
         for h in self.threads.drain(..) {
             let _ = h.join();
         }
         // The last unwritten change of the book, with every thread stopped.
-        if let Some(Err(e)) = self.sh.plane().node.flush_book() {
+        if let Some(Err(e)) = self.sh.command(|n, _| n.flush_book()) {
             warn!(error = %e, "failed to write the address book at shutdown");
         }
         if let Some(t) = &self.sh.tun {
@@ -960,403 +1101,6 @@ impl Drop for Instance {
     fn drop(&mut self) {
         self.shutdown();
     }
-}
-
-// ---- transmit ---------------------------------------------------------
-
-/// Per-thread [`Transmit`]: batches UDP sends for `sendmmsg`/GSO and writes
-/// TUN packets directly or into `gro` when pointing inside the receive buffer.
-/// With TUN disabled, ICMP echo requests are answered locally via `echo`.
-struct Tx<'a> {
-    sock: &'a UdpSocket,
-    epoch: u64,
-    batch: &'a mut SendBatch,
-    tun: Option<&'a TunQueue>,
-    disabled_tun: bool,
-    echo: Option<&'a mut Vec<Vec<u8>>>,
-    gro: Option<Gro<'a>>,
-}
-
-/// TUN write coalescer paired with the `[base, base + len)` receive-buffer
-/// range that staged offsets reference.
-struct Gro<'a> {
-    co: &'a mut Coalescer,
-    base: usize,
-    len: usize,
-}
-
-impl<'a> Tx<'a> {
-    fn new(
-        sock: &'a UdpSocket,
-        epoch: u64,
-        batch: &'a mut SendBatch,
-        tun: Option<&'a TunQueue>,
-    ) -> Tx<'a> {
-        Tx {
-            sock,
-            epoch,
-            batch,
-            tun,
-            disabled_tun: false,
-            echo: None,
-            gro: None,
-        }
-    }
-}
-
-fn flush(sock: &UdpSocket, batch: &mut SendBatch) {
-    if batch.is_empty() {
-        return;
-    }
-    if let Err(e) = sock.send_batch(batch)
-        && !is_closed(&e)
-    {
-        clawbula_core::rate_limited!(INFO, clawbula_core::time::Instant::now(), "", "failed to send udp packets", error = %e);
-    }
-}
-
-impl Transmit for Tx<'_> {
-    #[inline]
-    fn send_udp(&mut self, dst: SocketAddr, data: &[u8]) {
-        if data.len() > self.batch.slot_size() {
-            if let Err(e) = self.sock.send_to(data, dst) {
-                clawbula_core::rate_limited!(INFO, clawbula_core::time::Instant::now(), dst.ip(), "failed to send udp packets", to = %dst, error = %e);
-            }
-            return;
-        }
-        if self.batch.is_full() {
-            flush(self.sock, self.batch);
-        }
-        self.batch.push(dst, data);
-    }
-
-    #[inline]
-    fn udp_buffer(&mut self) -> Option<&mut [u8]> {
-        if self.batch.is_full() {
-            flush(self.sock, self.batch);
-        }
-        self.batch.next_slot()
-    }
-
-    #[inline]
-    fn commit_udp_buffer(&mut self, dst: SocketAddr, start: usize, len: usize) {
-        self.batch.commit(dst, start, len);
-    }
-
-    #[inline]
-    fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
-    fn flush(&mut self) {
-        flush(self.sock, self.batch);
-    }
-
-    #[inline]
-    fn write_tun_ordered(&mut self, packet: &[u8], key: SortKey) {
-        self.tun_out(packet, Some(key));
-    }
-
-    #[inline]
-    fn write_tun(&mut self, packet: &[u8]) {
-        self.tun_out(packet, None);
-    }
-}
-
-impl Tx<'_> {
-    #[inline]
-    fn tun_out(&mut self, packet: &[u8], key: Option<SortKey>) {
-        if let Some(g) = self.gro.as_mut() {
-            let p = packet.as_ptr() as usize;
-            if p >= g.base && p + packet.len() <= g.base + g.len {
-                g.co.commit(p - g.base, packet.len(), key);
-                return;
-            }
-        }
-        if let Some(q) = self.tun {
-            if let Err(e) = q.write(packet)
-                && !is_closed(&e)
-            {
-                clawbula_core::rate_limited!(ERROR, clawbula_core::time::Instant::now(), "", "failed to write to the tun device", error = %e);
-            }
-            return;
-        }
-        if !self.disabled_tun {
-            return;
-        }
-        let mut out = vec![0u8; packet.len()];
-        match create_icmp_echo_response(packet, &mut out) {
-            Some(n) => {
-                out.truncate(n);
-                tracing::trace!("disabled tun answered an ICMP echo request");
-                if let Some(q) = self.echo.as_mut()
-                    && q.len() < 64
-                {
-                    q.push(out);
-                }
-            }
-            None => {
-                tracing::trace!("disabled tun dropped a packet that is not an ICMP echo request")
-            }
-        }
-    }
-}
-
-/// Small-batch [`Tx`] on socket 0 for control-path callers (timer, rebind).
-struct AuxTx {
-    batch: SendBatch,
-}
-
-impl AuxTx {
-    fn new(sh: &Shared) -> AuxTx {
-        AuxTx {
-            batch: SendBatch::new(16, sh.slot_size),
-        }
-    }
-
-    fn tx<'a>(&'a mut self, sh: &'a Shared, view: &'a View) -> Tx<'a> {
-        Tx::new(
-            &view.plane.socks[0],
-            view.generation,
-            &mut self.batch,
-            sh.queues.first().map(|q| &**q),
-        )
-    }
-
-    fn flush(&mut self, view: &View) {
-        flush(&view.plane.socks[0], &mut self.batch);
-    }
-}
-
-// ---- threads ----------------------------------------------------------
-
-fn fatal(sh: &Shared, what: &str, e: &io::Error) {
-    error!(error = %e, "{what}");
-    sh.stop.store(true, Ordering::Release);
-}
-
-fn tun_reader(sh: Arc<Shared>, i: usize) {
-    let q = &*sh.queues[i];
-    let mut view = View::new(&sh);
-    let mut worker: Worker = view.plane.node.new_worker();
-    let mut sock = view.plane.socks[i % view.plane.socks.len()].clone();
-    // Size offload batches for at least two superpackets so a superpacket's
-    // segments always flush together in a single GSO send.
-    let slots = if q.capabilities().tso {
-        sh.batch.max(2 * MAX_SEGMENTS)
-    } else {
-        sh.batch
-    };
-    // Size slots for one encrypted TUN packet to keep the batch cache-resident;
-    // oversized control messages fall back to `send_to`.
-    let slot_size = sh
-        .tun
-        .as_ref()
-        .map_or(sh.slot_size, |t| {
-            (t.max_mtu() as usize + HEADROOM + TAILROOM).next_multiple_of(64)
-        })
-        .min(sh.slot_size);
-    let mut batch = SendBatch::new(slots, slot_size);
-    let max = tun::MAX_PACKET;
-    let mut buf = vec![0u8; HEADROOM + max + TAILROOM];
-    let mut burst = 0usize;
-    let mut now = Now::system();
-    let dns_tap = sh.dns_tap.clone();
-    loop {
-        if view.refresh(&sh) {
-            flush(&sock, &mut batch);
-            burst = 0;
-            worker = view.plane.node.new_worker();
-            sock = view.plane.socks[i % view.plane.socks.len()].clone();
-        }
-        match q.try_recv(&mut buf[HEADROOM..HEADROOM + max]) {
-            Ok(Some(TunRead::Packet(0))) => {}
-            Ok(Some(TunRead::Packet(n))) => {
-                if burst.is_multiple_of(16) {
-                    now = Now::system();
-                }
-                burst += 1;
-                if let Some(tap) = &dns_tap
-                    && tap.take(&buf[HEADROOM..HEADROOM + n], now)
-                {
-                    continue;
-                }
-                let mut tx = Tx::new(&sock, view.generation, &mut batch, Some(q));
-                worker.handle_tun(now, &mut buf, HEADROOM, n, &mut tx);
-                if batch.is_full() || burst >= sh.batch {
-                    flush(&sock, &mut batch);
-                    burst = 0;
-                }
-            }
-            Ok(Some(TunRead::Super(n, sp))) => {
-                if burst.is_multiple_of(16) {
-                    now = Now::system();
-                }
-                burst += 1;
-                match Segmenter::new(&buf[HEADROOM..HEADROOM + n], sp) {
-                    Ok(segs) => {
-                        if batch.capacity() - batch.len() < segs.count() {
-                            flush(&sock, &mut batch);
-                        }
-                        let mut tx = Tx::new(&sock, view.generation, &mut batch, Some(q));
-                        worker.handle_tun_segments(now, &segs, &mut tx);
-                    }
-                    Err(e) => {
-                        clawbula_core::rate_limited!(DEBUG, clawbula_core::time::Instant::now(), "", "dropping bad tun superpackets", error = %e)
-                    }
-                }
-                // Flush after ~1 superpacket so multiple 64 KiB GSO sends in
-                // one sendmmsg do not overrun the peer's default receive buffer.
-                if batch.len() >= FLUSH_SEGMENTS || burst >= sh.batch {
-                    flush(&sock, &mut batch);
-                    burst = 0;
-                }
-            }
-            Ok(None) => {
-                flush(&sock, &mut batch);
-                burst = 0;
-                if let Err(e) = q.wait_readable() {
-                    if !is_closed(&e) {
-                        fatal(&sh, "Error while waiting for outbound packets", &e);
-                    }
-                    return;
-                }
-            }
-            Err(e) => {
-                if !is_closed(&e) {
-                    fatal(&sh, "Error while reading outbound packet, closing", &e);
-                }
-                return;
-            }
-        }
-    }
-}
-
-fn udp_reader(sh: Arc<Shared>, i: usize) {
-    let mut view = View::new(&sh);
-    let mut worker: Worker = view.plane.node.new_worker();
-    let mut sock = view.plane.socks[i].clone();
-    let q = (!sh.queues.is_empty()).then(|| &*sh.queues[i % sh.queues.len()]);
-    let disabled_tun = sh.tun.is_none();
-    let caps = q.map(|q| q.capabilities()).unwrap_or_default();
-    let mut coalescer = caps.tso.then(|| Coalescer::new(caps.tso, caps.uso));
-    let mut rb = sock.new_recv_batch();
-    let mut batch = SendBatch::new(sh.batch, sh.slot_size);
-    let mut echo: Vec<Vec<u8>> = Vec::new();
-    let mut echo_buf = vec![0u8; HEADROOM + udp::MTU + TAILROOM];
-    loop {
-        match sock.recv_batch(&mut rb) {
-            Ok(_) => {}
-            Err(e) if is_closed(&e) => {
-                // Socket shutdown either signals instance stop or a socket swap.
-                if sh.stop.load(Ordering::Acquire) || !view.refresh(&sh) {
-                    return;
-                }
-                worker = view.plane.node.new_worker();
-                if !Arc::ptr_eq(&sock, &view.plane.socks[i]) {
-                    sock = view.plane.socks[i].clone();
-                    rb = sock.new_recv_batch();
-                }
-                continue;
-            }
-            Err(e) => {
-                if sh.stop.load(Ordering::Acquire) {
-                    return;
-                }
-                clawbula_core::rate_limited!(ERROR, clawbula_core::time::Instant::now(), "", "udp receive failed, retrying", error = %e);
-                std::thread::sleep(Duration::from_millis(10));
-                continue;
-            }
-        }
-        let mut new_sock = false;
-        if view.refresh(&sh) {
-            worker = view.plane.node.new_worker();
-            if !Arc::ptr_eq(&sock, &view.plane.socks[i]) {
-                sock = view.plane.socks[i].clone();
-                new_sock = true;
-            }
-        }
-        let now = Now::system();
-        {
-            let rbuf = rb.buffer();
-            let (base, len) = (rbuf.as_ptr() as usize, rbuf.len());
-            let mut tx = Tx {
-                sock: &sock,
-                epoch: view.generation,
-                batch: &mut batch,
-                tun: q,
-                disabled_tun,
-                echo: Some(&mut echo),
-                gro: coalescer.as_mut().map(|co| Gro { co, base, len }),
-            };
-            worker.handle_udp_batch(now, &mut tx, |f| rb.for_each_mut(f));
-        }
-        // Flush coalesced plaintext slices before the next recvmmsg overwrites `rb`.
-        if let (Some(co), Some(q)) = (coalescer.as_mut(), q)
-            && !co.is_empty()
-            && let Err(e) = co.flush(rb.buffer(), q)
-            && !is_closed(&e)
-        {
-            clawbula_core::rate_limited!(ERROR, clawbula_core::time::Instant::now(), "", "failed to write to the tun device", error = %e);
-        }
-        for p in echo.drain(..) {
-            if p.len() > udp::MTU {
-                continue;
-            }
-            echo_buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(&p);
-            let mut tx = Tx::new(&sock, view.generation, &mut batch, None);
-            worker.handle_tun(now, &mut echo_buf, HEADROOM, p.len(), &mut tx);
-        }
-        flush(&sock, &mut batch);
-        if new_sock {
-            rb = sock.new_recv_batch();
-        }
-    }
-}
-
-fn timer_loop(sh: Arc<Shared>) {
-    let mut view = View::new(&sh);
-    let mut tx = AuxTx::new(&sh);
-    while !sh.stop.load(Ordering::Acquire) {
-        view.refresh(&sh);
-        let deadline = view.plane.node.poll_timeout().map(|d| d.to_std());
-        if deadline.is_none_or(|d| d > Instant::now()) {
-            sh.timer.wait(deadline, &sh.stop);
-            continue;
-        }
-        let node = &view.plane.node;
-        node.handle_timeout(Now::system(), &mut tx.tx(&sh, &view));
-        tx.flush(&view);
-        if node.take_deaf() {
-            new_sockets(&sh);
-        }
-    }
-}
-
-/// Replaces UDP sockets on a new ephemeral port when the node detects a deaf
-/// port ([`Node::take_deaf`]). Skipped if `listen.port` is fixed or a reload
-/// is already holding `sh.swap`.
-fn new_sockets(sh: &Shared) -> bool {
-    let Some(_swap) = sh.swap.try_lock() else {
-        return false;
-    };
-    let old = sh.plane();
-    if old.node.listen_settings().port != 0 {
-        return false;
-    }
-    let new = match open_sockets_for(sh, &old) {
-        Ok(v) => v,
-        Err(e) => {
-            warn!(error = %e, "nothing is heard on the udp port, and no new sockets");
-            return false;
-        }
-    };
-    info!(
-        port = new.1,
-        "nothing is heard on the udp port: listening on a new one"
-    );
-    sh.new_flows(Some(new));
-    true
 }
 
 fn addr_watch_loop(sh: Arc<Shared>) {
@@ -1375,7 +1119,7 @@ fn addr_watch_loop(sh: Arc<Shared>) {
                 std::thread::sleep(Duration::from_secs(1));
             }
         }
-        if sh.stop.load(Ordering::Acquire) {
+        if sh.stopped() {
             return;
         }
     }
@@ -1531,32 +1275,29 @@ impl Names {
         }
     }
 
-    fn new_node(&mut self, node: &Node, mut set: impl FnMut(&str, Vec<IpAddr>)) {
+    fn new_node(&mut self, q: &NameQuery, mut set: impl FnMut(&str, Vec<IpAddr>)) {
         self.next.clear();
-        for (name, _) in node.hostnames_to_resolve() {
-            if let Some(addrs) = self.last.get(&name) {
-                set(&name, addrs.clone());
+        for (name, _) in &q.names {
+            if let Some(addrs) = self.last.get(name) {
+                set(name, addrs.clone());
             }
         }
     }
 
     fn resolve_due(
         &mut self,
-        node: &Node,
+        q: &NameQuery,
         min_timeout: Duration,
         mut set: impl FnMut(&str, Vec<IpAddr>),
     ) {
-        let names = node.hostnames_to_resolve();
+        let names = q.names.clone();
         self.next.retain(|n, _| names.iter().any(|(m, _)| m == n));
         self.last.retain(|n, _| names.iter().any(|(m, _)| m == n));
         if names.is_empty() {
             return;
         }
-        let timeout = node
-            .static_map_lookup_timeout()
-            .max(min_timeout)
-            .max(Duration::from_millis(1));
-        let network = node.static_map_network();
+        let timeout = q.timeout.max(min_timeout).max(Duration::from_millis(1));
+        let network = q.network;
         for (name, cadence) in names {
             if self.next.get(&name).is_some_and(|t| *t > Instant::now()) {
                 continue;
@@ -1595,7 +1336,7 @@ impl Names {
 }
 
 fn aux_loop(sh: Arc<Shared>, mut names: Names) {
-    let mut view = View::new(&sh);
+    let mut node_gen = sh.node_gen.load(Ordering::Acquire);
     let mut last_ifs: Option<Interfaces> = None;
     let refresh = if sh.addr_watcher.is_some() {
         LOCAL_ADDR_REFRESH
@@ -1604,12 +1345,20 @@ fn aux_loop(sh: Arc<Shared>, mut names: Names) {
     };
     // First read establishes the baseline; subsequent changes trigger rebind.
     let mut next_ifs = Instant::now();
-    while !sh.stop.load(Ordering::Acquire) {
-        let renewed = view.refresh(&sh);
-        let plane = view.plane.clone();
-        let node = &plane.node;
-        if renewed {
-            names.new_node(node, |name, addrs| node.set_resolved(name, addrs));
+    while !sh.stopped() {
+        let Some(q) = sh.call(|n, _| NameQuery::of(n)) else {
+            return;
+        };
+        let g = sh.node_gen.load(Ordering::Acquire);
+        if g != node_gen {
+            node_gen = g;
+            let mut seeded = Vec::new();
+            names.new_node(&q, |name, addrs| seeded.push((name.to_string(), addrs)));
+            sh.call(move |n, _| {
+                for (name, addrs) in seeded {
+                    n.set_resolved(&name, addrs);
+                }
+            });
         }
         let now = Instant::now();
         if sh.local_addrs_changed.swap(false, Ordering::AcqRel) {
@@ -1633,9 +1382,17 @@ fn aux_loop(sh: Arc<Shared>, mut names: Names) {
             }
         }
 
-        names.resolve_due(node, Duration::ZERO, |name, addrs| {
-            node.set_resolved(name, addrs)
+        let mut resolved = Vec::new();
+        names.resolve_due(&q, Duration::ZERO, |name, addrs| {
+            resolved.push((name.to_string(), addrs))
         });
+        if !resolved.is_empty() {
+            sh.call(move |n, _| {
+                for (name, addrs) in resolved {
+                    n.set_resolved(&name, addrs);
+                }
+            });
+        }
 
         let mut wake = names.next_wake();
         if sh.watch_local_addrs {
@@ -1831,18 +1588,21 @@ mod tests {
         // An explicit file: written at the latest when the instance stops.
         let file = dir.join("node.book");
         let inst = start(&format!("{base}[book]\npath = \"{d}/node.book\"\n"));
-        assert_eq!(inst.node().book_path().as_deref(), Some(file.as_path()));
+        assert_eq!(
+            inst.with_node(|n| n.book_path()).unwrap().as_deref(),
+            Some(file.as_path())
+        );
         inst.stop();
         assert_eq!(book_entries(&dir, &file), 1, "our own certificate");
         // Loaded again at the next start.
         let inst = start(&format!("{base}[book]\npath = \"{d}/node.book\"\n"));
-        assert_eq!(inst.node().book_snapshot().len(), 1);
+        assert_eq!(inst.with_node(|n| n.book_snapshot().len()).unwrap(), 1);
         inst.stop();
 
         // Disabled: no file at all.
         let before = std::fs::read_dir(&dir).unwrap().count();
         let inst = start(&format!("{base}[book]\npath = \"\"\n"));
-        assert_eq!(inst.node().book_path(), None);
+        assert_eq!(inst.with_node(|n| n.book_path()).unwrap(), None);
         inst.stop();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before);
 
@@ -1854,7 +1614,10 @@ mod tests {
         };
         let inst = start_with(&base, opts).unwrap();
         let default = dir.join("app").join("clawbula.book");
-        assert_eq!(inst.node().book_path().as_deref(), Some(default.as_path()));
+        assert_eq!(
+            inst.with_node(|n| n.book_path()).unwrap().as_deref(),
+            Some(default.as_path())
+        );
         inst.stop();
         assert_eq!(book_entries(&dir, &default), 1);
         // An unwritable default falls back to RAM only.
@@ -1864,7 +1627,7 @@ mod tests {
             ..quiet()
         };
         let inst = start_with(&base, opts).unwrap();
-        assert_eq!(inst.node().book_path(), None);
+        assert_eq!(inst.with_node(|n| n.book_path()).unwrap(), None);
         inst.stop();
         // An unwritable explicit file is a startup error.
         let e = start_with(
@@ -1882,7 +1645,7 @@ mod tests {
         let inst = start(&format!(
             "{base}[book]\npath = \"\"\nseed = \"{d}/peer.crt\"\n"
         ));
-        assert_eq!(inst.node().book_snapshot().len(), 2);
+        assert_eq!(inst.with_node(|n| n.book_snapshot().len()).unwrap(), 2);
         inst.stop();
         let e = start_with(
             &format!("{base}[book]\npath = \"\"\nseed = \"{d}/none.pem\"\n"),
@@ -1892,7 +1655,7 @@ mod tests {
 
         // A reload carries the book over and merges the seed into it.
         let inst = start(&format!("{base}[book]\npath = \"\"\n"));
-        assert_eq!(inst.node().book_snapshot().len(), 1);
+        assert_eq!(inst.with_node(|n| n.book_snapshot().len()).unwrap(), 1);
         let e = reload(
             &inst,
             &format!("{base}[book]\npath = \"\"\nseed = \"{d}/none.pem\"\n"),
@@ -1903,9 +1666,13 @@ mod tests {
             &format!("{base}[book]\npath = \"\"\nseed = \"{d}/peer.crt\"\n"),
         )
         .unwrap();
-        assert_eq!(inst.node().book_snapshot().len(), 2);
+        assert_eq!(inst.with_node(|n| n.book_snapshot().len()).unwrap(), 2);
         reload(&inst, &format!("{base}[book]\npath = \"\"\n")).unwrap();
-        assert_eq!(inst.node().book_snapshot().len(), 2, "inherited");
+        assert_eq!(
+            inst.with_node(|n| n.book_snapshot().len()).unwrap(),
+            2,
+            "inherited"
+        );
         let e = reload(&inst, &format!("{base}[book]\npath = \"{d}/moved.book\"\n"));
         assert!(e.as_ref().is_err_and(|e| e.restart_required()), "{e:?}");
         inst.stop();
@@ -1960,29 +1727,29 @@ mod tests {
     fn reload_rebuilds_the_node_or_keeps_the_old_one() {
         let (dir, base) = node_dir("reload");
         let inst = start(&base);
-        let first = inst.node();
+        let first = inst.node_generation();
         let addr = inst.local_addr().unwrap();
 
         let bad = format!("{base}[[firewall.inbound]]\nproto = \"tcp\"\nport = 22\n");
         let e = reload(&inst, &bad).unwrap_err();
         assert!(matches!(e, ReloadError::Node(_)), "{e}");
-        assert!(Arc::ptr_eq(&inst.node(), &first));
+        assert_eq!(inst.node_generation(), first);
         let e = reload(&inst, &format!("routines = 2\n{base}")).unwrap_err();
         assert!(e.restart_required(), "{e}");
         assert!(e.to_string().contains("routines"), "{e}");
-        assert!(Arc::ptr_eq(&inst.node(), &first));
+        assert_eq!(inst.node_generation(), first);
 
         let fw =
             format!("{base}[[firewall.inbound]]\nproto = \"tcp\"\nport = 22\nhost = \"any\"\n");
         reload(&inst, &fw).unwrap();
-        let second = inst.node();
-        assert!(!Arc::ptr_eq(&second, &first));
+        let second = inst.node_generation();
+        assert_ne!(second, first);
         assert_eq!(inst.local_addr().unwrap(), addr);
         assert!(!inst.is_stopped());
 
         let moved = fw.replace("host = \"127.0.0.1\"", "host = \"127.0.0.2\"");
         reload(&inst, &moved).unwrap();
-        assert!(!Arc::ptr_eq(&inst.node(), &second));
+        assert_ne!(inst.node_generation(), second);
         let ip: std::net::IpAddr = "127.0.0.2".parse().unwrap();
         assert_eq!(inst.local_addr().unwrap().ip(), ip);
         assert_eq!(inst.udp_fds().len(), 1);
@@ -1993,8 +1760,15 @@ mod tests {
     }
 
     fn epoch(inst: &Instance) -> u64 {
-        let view = View::new(&inst.sh);
-        AuxTx::new(&inst.sh).tx(&inst.sh, &view).epoch()
+        inst.sh.epoch()
+    }
+
+    /// Replaces a deaf node's sockets, as the timer does on `take_deaf`.
+    fn new_sockets(sh: &Shared) -> bool {
+        let before = sh.sockets();
+        workers::new_sockets(sh);
+        let after = sh.sockets();
+        !before.iter().zip(&after).all(|(a, b)| Arc::ptr_eq(a, b))
     }
 
     #[test]
@@ -2012,12 +1786,12 @@ mod tests {
             ..StartOptions::default()
         };
         let inst = Instance::start(&cfg, &material, opts).unwrap();
-        let (node, addr) = (inst.node(), inst.local_addr().unwrap());
+        let (node, addr) = (inst.node_generation(), inst.local_addr().unwrap());
         assert_eq!(*seen.lock(), inst.udp_fds());
 
         let e = epoch(&inst);
         assert!(new_sockets(&inst.sh));
-        assert!(Arc::ptr_eq(&inst.node(), &node));
+        assert_eq!(inst.node_generation(), node);
         assert_ne!(inst.local_addr().unwrap().port(), addr.port());
         assert_eq!(seen.lock()[1..], inst.udp_fds());
         assert!(epoch(&inst) > e);
@@ -2040,7 +1814,7 @@ mod tests {
     fn a_network_change_gives_a_new_epoch() {
         let (dir, base) = node_dir("netchange");
         let inst = start(&base);
-        let (node, fds) = (inst.node(), inst.udp_fds());
+        let (node, fds) = (inst.node_generation(), inst.udp_fds());
         let e = epoch(&inst);
         inst.rebind();
         assert!(epoch(&inst) > e);
@@ -2049,7 +1823,7 @@ mod tests {
         let e = epoch(&inst);
         inst.new_sockets().unwrap();
         assert!(epoch(&inst) > e);
-        assert!(Arc::ptr_eq(&inst.node(), &node));
+        assert_eq!(inst.node_generation(), node);
         assert_ne!(inst.udp_fds(), fds);
         let port = inst.local_addr().unwrap().port();
         inst.stop();

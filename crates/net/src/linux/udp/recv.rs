@@ -173,6 +173,19 @@ impl RecvBatch {
         })
     }
 
+    /// Every received datagram as `(source, bytes)`, GRO runs split, with
+    /// mutable payloads for in-place decryption, all at once (disjoint
+    /// slices of the slots), appended to `out` in receive order.
+    pub fn datagrams_mut<'a>(&'a mut self, out: &mut Vec<(SocketAddr, &'a mut [u8])>) {
+        let slot_size = self.slot_size;
+        let (bufs, srcs, msgs, segs) = (&mut self.bufs, &self.srcs, &self.msgs, &self.seg_sizes);
+        for (i, slot) in bufs.chunks_mut(slot_size).take(self.len).enumerate() {
+            let n = (msgs[i].msg_len as usize).min(slot_size);
+            let chunk = segment_len(n, segs[i]);
+            out.extend(slot[..n].chunks_mut(chunk).map(|c| (srcs[i], c)));
+        }
+    }
+
     /// Calls `f` on every received datagram with GRO runs split, exposing
     /// mutable payloads for in-place decryption.
     pub fn for_each_mut(&mut self, mut f: impl FnMut(SocketAddr, &mut [u8])) {
@@ -229,13 +242,18 @@ impl RecvBatch {
 
     /// Runs a blocking `recvmmsg` with `MSG_WAITFORONE`. Caller handles `EINTR`.
     pub(crate) fn recvmmsg(&mut self, fd: RawFd) -> io::Result<usize> {
+        self.recvmmsg_flags(fd, libc::MSG_WAITFORONE)
+    }
+
+    /// `recvmmsg` with `flags`. Caller handles `EINTR` and `EAGAIN`.
+    pub(crate) fn recvmmsg_flags(&mut self, fd: RawFd, flags: libc::c_int) -> io::Result<usize> {
         self.prepare();
         let r = unsafe {
             libc::recvmmsg(
                 fd,
                 self.msgs.as_mut_ptr(),
                 self.msgs.len() as _,
-                libc::MSG_WAITFORONE as _,
+                flags as _,
                 std::ptr::null_mut(),
             )
         };

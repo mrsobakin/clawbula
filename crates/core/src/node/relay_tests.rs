@@ -1,7 +1,6 @@
 //! Relay tests on the simulator.
 
 use std::net::IpAddr;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::sim::{Ca, Sim, node_cfg, udp_packet, udp6_packet};
@@ -67,10 +66,7 @@ fn cut_direct(sim: &mut Sim, a: usize, b: usize) {
 }
 
 fn handshakes(sim: &Sim, i: usize) -> u64 {
-    sim.node(i)
-        .stats
-        .handshakes_completed
-        .load(Ordering::Relaxed)
+    sim.node(i).stats().handshakes_completed
 }
 
 fn fall_back(sim: &mut Sim, a: usize, b: usize) {
@@ -96,7 +92,8 @@ fn kick(sim: &mut Sim, from: usize, to: usize, secs: u64) {
 fn relayed_via(sim: &Sim, from: usize, to: usize) -> Option<Vec<IpAddr>> {
     let h = sim.node(from).tunnel(sim.nodes[to].vpn)?;
     let relay = h.current_relay?;
-    let usable = sim.node(from).relay_hop(relay, sim.now.mono).is_some();
+    let n = sim.node(from);
+    let usable = n.env.relay_hop(&n.ctl, relay, sim.now.mono).is_some();
     usable.then_some(vec![relay])
 }
 
@@ -134,7 +131,7 @@ fn relayed_tunnel_initiated_by_a() {
     assert!(sim.nodes[b].take_tun().contains(&p));
     assert!(sim.ping_pong(a, b, 1, 2));
     assert!(sim.ping_pong(b, a, 3, 4));
-    assert!(sim.node(r).stats.relay_forwarded.load(Ordering::Relaxed) >= 4);
+    assert!(sim.node(r).stats().relay_forwarded >= 4);
     let hr = sim.node(r).tunnel(ip(A)).unwrap();
     assert_eq!(hr.current_relays_through_me, vec![ip(B)]);
     assert!(sim.dropped > 0);
@@ -147,7 +144,10 @@ fn status_of_a_relayed_tunnel() {
     } = relay_net(Opts::default());
     kick(&mut sim, a, b, 5);
     assert!(sim.ping_pong(a, b, 1, 2));
-    let st = sim.node(a).status(sim.now);
+    let st = {
+        let now = sim.now;
+        sim.node_mut(a).status(now)
+    };
     let peer = |name: &str| st.peers.iter().find(|p| p.name == name).unwrap().clone();
     let pb = peer("b");
     assert_eq!((pb.remote, pb.relay), (None, Some(ip(R))));
@@ -159,7 +159,10 @@ fn status_of_a_relayed_tunnel() {
         pr.tx_bytes > pb.tx_bytes,
         "the hop carries b's packets and more"
     );
-    let sr = sim.node(r).status(sim.now);
+    let sr = {
+        let now = sim.now;
+        sim.node_mut(r).status(now)
+    };
     let ra = sr.peers.iter().find(|p| p.name == "a").unwrap();
     assert_eq!(ra.relaying_for, vec![ip(B)]);
     assert!(sr.am_lighthouse);
@@ -245,9 +248,7 @@ fn relayed_then_direct() -> Net {
         sim.now.mono - started
     );
     sim.advance(Duration::from_secs(1), ms(100));
-    let stat = |i: usize, f: fn(&Stats) -> &std::sync::atomic::AtomicU64| {
-        f(&sim.node(i).stats).load(Ordering::Relaxed)
-    };
+    let stat = |i: usize, f: fn(&Stats) -> &u64| *f(sim.node(i).stats());
     let (sw_a, sw_b) = (stat(a, |s| &s.path_switches), stat(b, |s| &s.path_switches));
     assert!(
         sw_a >= 1 && sw_b >= 1,
@@ -262,10 +263,10 @@ fn relayed_tunnel_goes_direct_when_a_path_appears() {
         mut sim, a, b, r, ..
     } = relayed_then_direct();
     assert_eq!(handshakes(&sim, a), 2);
-    let forwarded = sim.node(r).stats.relay_forwarded.load(Ordering::Relaxed);
+    let forwarded = sim.node(r).stats().relay_forwarded;
     assert!(sim.ping_pong(a, b, 1, 2));
     assert_eq!(
-        sim.node(r).stats.relay_forwarded.load(Ordering::Relaxed),
+        sim.node(r).stats().relay_forwarded,
         forwarded,
         "no longer relayed"
     );
@@ -285,15 +286,11 @@ fn dead_direct_path_falls_back_to_the_relay() {
         took <= super::path::SUSPECT.1 + super::path::DEATH.1 + Duration::from_secs(2),
         "fell back in {took:?}"
     );
-    let forwarded = sim.node(r).stats.relay_forwarded.load(Ordering::Relaxed);
+    let forwarded = sim.node(r).stats().relay_forwarded;
     assert!(sim.ping_pong(a, b, 1, 2));
     assert!(sim.ping_pong(b, a, 3, 4));
-    assert!(sim.node(r).stats.relay_forwarded.load(Ordering::Relaxed) > forwarded);
-    assert!(
-        sim.node(a).stats.relay_fallbacks.load(Ordering::Relaxed)
-            + sim.node(b).stats.relay_fallbacks.load(Ordering::Relaxed)
-            >= 1
-    );
+    assert!(sim.node(r).stats().relay_forwarded > forwarded);
+    assert!(sim.node(a).stats().relay_fallbacks + sim.node(b).stats().relay_fallbacks >= 1);
     assert_eq!(handshakes(&sim, a), hs);
 }
 
@@ -419,7 +416,7 @@ fn direct_tunnel_falls_back_without_a_handshake() {
     cut_direct(&mut sim, a, b);
     fall_back(&mut sim, a, b);
     assert!(recover(&mut sim, a, b, 3).is_some());
-    assert!(sim.node(r).stats.relay_forwarded.load(Ordering::Relaxed) > 0);
+    assert!(sim.node(r).stats().relay_forwarded > 0);
     // A late relay list may trigger up to one rehandshake through R.
     let made = handshakes(&sim, a) - hs;
     assert!(made <= 2, "{made} handshakes");
@@ -448,10 +445,10 @@ fn an_unreachable_destination_is_dropped_silently() {
         (d.src == pa && d.dst == pb) || (d.src == pb && d.dst == pa) || (d.src == pb && d.dst == pr)
     }));
     let p = udp_packet(ip(A), ip(B), 1, 2, b"into the void");
-    let dropped = sim.node(r).stats.relay_drops.load(Ordering::Relaxed);
+    let dropped = sim.node(r).stats().relay_drops;
     sim.send_tun(a, &p);
     sim.advance(ms(100), ms(10));
-    assert!(sim.node(r).stats.relay_drops.load(Ordering::Relaxed) > dropped);
+    assert!(sim.node(r).stats().relay_drops > dropped);
     assert_eq!(r_to_a.get(), 0, "nothing back to the sender");
     assert!(
         sim.node(r).pending_handshake(ip(B)).is_none(),
@@ -515,7 +512,7 @@ fn relayed_traffic_flows_across_rekeys() {
     });
     kick(&mut sim, a, b, 5);
     // Baseline after initial handshake drops while R opens its tunnel to B.
-    let drops = sim.node(r).stats.relay_drops.load(Ordering::Relaxed);
+    let drops = sim.node(r).stats().relay_drops;
     assert_eq!(relayed_via(&sim, a, b), Some(vec![ip(R)]));
     let idx =
         |sim: &Sim, x: usize, y: usize| sim.node(x).tunnel(sim.nodes[y].vpn).unwrap().local_index;
@@ -544,7 +541,7 @@ fn relayed_traffic_flows_across_rekeys() {
         assert!(*c >= 4, "tunnel {i} rekeyed {c} times");
     }
     assert_eq!(relayed_via(&sim, a, b), Some(vec![ip(R)]));
-    assert_eq!(sim.node(r).stats.relay_drops.load(Ordering::Relaxed), drops);
+    assert_eq!(sim.node(r).stats().relay_drops, drops);
 }
 
 #[test]
@@ -553,27 +550,31 @@ fn start_relays_tracks_last_relays() {
     let ghost = ip("10.0.0.77");
     sim.with_node(a, |n, now, out| n.create_tunnel(now, ghost, out));
     sim.advance(Duration::from_secs(1), ms(100));
-    let last = sim
-        .node(a)
-        .with_control(|c| c.tunnels.pending(ghost, |p| p.last_relays.clone()));
+    let last = sim.node(a).read(|c| {
+        c.tunnels
+            .get(ghost)
+            .and_then(|st| st.payload())
+            .map(|p| p.last_relays.clone())
+    });
     assert_eq!(last, Some(vec![ip(R)]));
 }
 
 fn open(sim: &Sim, i: usize, pkt: &[u8]) -> (u64, Vec<u8>) {
     let mut buf = pkt.to_vec();
     let idx = sim.node(i).unmask_index(&mut buf);
-    let hi = sim.node(i).hostmap.by_index(idx).expect("session");
+    let hi = sim.node(i).hostmap().by_index(idx).expect("session");
     let (c, plain) = hi.cs.peek(&mut buf).expect("authentic");
     (c, plain.to_vec())
 }
 
-fn seal(sim: &Sim, from: usize, to_vpn: IpAddr, plain: &[u8]) -> Vec<u8> {
-    let hi = sim.node(from).hostmap.by_vpn_addr(to_vpn).unwrap();
+fn seal(sim: &mut Sim, from: usize, to_vpn: IpAddr, plain: &[u8]) -> Vec<u8> {
+    let hi = sim.node_mut(from).session_mut(to_vpn).unwrap();
     let c = hi.cs.next_message_counter().unwrap();
     let mut buf = vec![0u8; crate::wire::HEADER_LEN + plain.len() + 16];
     buf[crate::wire::HEADER_LEN..crate::wire::HEADER_LEN + plain.len()].copy_from_slice(plain);
     let n = hi
         .cs
+        .keys()
         .seal(
             hi.remote_index,
             c,
@@ -627,7 +628,7 @@ fn relay_forward_layout() {
     assert_eq!(in1[..17], prefix(ip(B)), "to B");
     assert_eq!(in2[..17], prefix(ip(A)), "from A, stamped by R");
     assert_eq!(in1[17..], in2[17..], "the same inner packet");
-    let b_for_a = sim.node(b).hostmap.by_vpn_addr(ip(A)).unwrap();
+    let b_for_a = sim.node(b).hostmap().session_by_vpn(ip(A)).unwrap();
     let idx = sim.node(b).unmask_index(&mut in1[17..].to_vec());
     assert_eq!(idx, b_for_a.local_index);
 }
@@ -655,19 +656,13 @@ fn tampered_and_malformed_relay_forwards() {
     let hop = seen.borrow().last().unwrap().clone();
     let (_, plain) = open(&sim, b, &hop);
     let stats = |sim: &Sim| {
-        let s = &sim.node(b).stats;
-        (
-            s.rx_auth_failed.load(Ordering::Relaxed),
-            s.relay_drops.load(Ordering::Relaxed),
-            s.rx_invalid.load(Ordering::Relaxed),
-        )
+        let s = &sim.node(b).stats();
+        (s.rx_auth_failed, s.relay_drops, s.rx_invalid)
     };
     // Allow replies to peer A itself (authenticated traffic may trigger roaming).
     let deliver = |sim: &mut Sim, from: SocketAddr, data: Vec<u8>| {
-        let now = sim.now;
+        sim.receive(b, from, &mut data.clone());
         let n = &mut sim.nodes[b];
-        n.worker
-            .handle_udp(now, from, &mut data.clone(), &mut n.out);
         assert!(n.out.udp.iter().all(|(d, _)| *d == pa), "no answer");
         n.out.udp.clear();
         assert!(n.out.tun.is_empty(), "nothing delivered");
@@ -677,42 +672,38 @@ fn tampered_and_malformed_relay_forwards() {
     let mut t = plain.clone();
     // Flip a byte past the index-mask sample so B still locates the session.
     t[17 + 40] ^= 1;
-    let forged = seal(&sim, r, ip(B), &t);
+    let forged = seal(&mut sim, r, ip(B), &t);
     deliver(&mut sim, pr, forged);
     assert_eq!(stats(&sim).0, before.0 + 1);
 
     let before = stats(&sim);
-    let fresh = |sim: &Sim, from: usize| {
-        seal(
-            sim,
-            from,
-            ip(B),
-            &udp_packet(sim.nodes[from].vpn, ip(B), 9, 9, b"fresh"),
-        )
+    let fresh = |sim: &mut Sim, from: usize| {
+        let vpn = sim.nodes[from].vpn;
+        seal(sim, from, ip(B), &udp_packet(vpn, ip(B), 9, 9, b"fresh"))
     };
     let mut t = prefix(ip("10.0.0.100"));
-    t.extend_from_slice(&fresh(&sim, a));
-    let forged = seal(&sim, r, ip(B), &t);
+    t.extend_from_slice(&fresh(&mut sim, a));
+    let forged = seal(&mut sim, r, ip(B), &t);
     deliver(&mut sim, pr, forged);
     assert_eq!(stats(&sim).1, before.1 + 1);
 
     let before = stats(&sim);
     let inner = seal(
-        &sim,
+        &mut sim,
         a,
         ip(B),
         &[prefix(ip(B)), (1..=10).collect()].concat(),
     );
     let mut t = plain[..17].to_vec();
     t.extend_from_slice(&inner);
-    let forged = seal(&sim, r, ip(B), &t);
+    let forged = seal(&mut sim, r, ip(B), &t);
     deliver(&mut sim, pr, forged);
     assert_eq!(stats(&sim).2, before.2 + 1);
 
     let before = stats(&sim);
     let mut t = prefix(ip(A));
-    t.extend_from_slice(&fresh(&sim, a));
-    let forged = seal(&sim, a, ip(B), &t);
+    t.extend_from_slice(&fresh(&mut sim, a));
+    let forged = seal(&mut sim, a, ip(B), &t);
     deliver(&mut sim, pa, forged);
     assert_eq!(stats(&sim).1, before.1 + 1);
 
@@ -729,15 +720,22 @@ fn relay_budget() {
     let Net {
         mut sim, r, a, b, ..
     } = relay_net(Opts::default());
-    sim.node(r).tweaks.set_relay_pps(5);
+    sim.node_mut(r).tweaks.set_relay_pps(5);
     kick(&mut sim, a, b, 5);
-    let before = sim.node(r).stats.relay_forwarded.load(Ordering::Relaxed);
+    let before = sim.node(r).stats().relay_forwarded;
+    let handed = |sim: &Sim| sim.handed_in.get(&r).copied().unwrap_or(0);
+    let handed_before = handed(&sim);
     for i in 0..20u16 {
         sim.send_tun(a, &udp_packet(ip(A), ip(B), 1, i, b"flood"));
     }
-    let forwarded = sim.node(r).stats.relay_forwarded.load(Ordering::Relaxed) - before;
+    let forwarded = sim.node(r).stats().relay_forwarded - before;
     assert!(forwarded <= 5, "forwarded {forwarded}");
-    assert!(sim.node(r).stats.relay_drops.load(Ordering::Relaxed) >= 15);
+    assert!(sim.node(r).stats().relay_drops >= 15);
+    // The relay's cells forward what the budget lets through and drop the
+    // rest: none of it takes the relay's control lock.
+    let to_node = handed(&sim) - handed_before;
+    assert_eq!(to_node, 0, "handed to the relay's node");
+    assert!(forwarded > 0, "forwarded on the cells");
 }
 
 /// Relayed one-way throughput A -> R -> B on one thread. Run with
@@ -750,21 +748,20 @@ fn bench_relayed() {
     let Net {
         mut sim, a, b, r, ..
     } = relay_net(Opts::default());
+    let iters = 200_000usize;
+    // The entire timed loop and the last warmup ping share one simulated
+    // second. Leave room for every packet. relay_budget tests the limit.
+    sim.node_mut(r).tweaks.set_relay_pps(2 * iters as u64);
     kick(&mut sim, a, b, 5);
     assert!(sim.ping_pong(a, b, 1, 2));
     let (addr_a, addr_r) = (sim.nodes[a].addr, sim.nodes[r].addr);
     let now = sim.now;
-    let (na, nr, nb) = (
-        sim.node(a).clone(),
-        sim.node(r).clone(),
-        sim.node(b).clone(),
-    );
-    let (mut wa, mut wr, mut wb) = (na.new_worker(), nr.new_worker(), nb.new_worker());
+    let [wa, wr, wb] = sim.nodes.get_disjoint_mut([a, r, b]).expect("three nodes");
+    let (wa, wr, wb) = (&mut wa.node, &mut wr.node, &mut wb.node);
     let payload = vec![0xabu8; 1400 - 28];
     let pkt = udp_packet(ip(A), ip(B), 1000, 2000, &payload);
     let mut buf = vec![0u8; HEADROOM + pkt.len() + TAILROOM];
     let mut out = Bounce::new();
-    let iters = 200_000usize;
     let start = Instant::now();
     for _ in 0..iters {
         buf[HEADROOM..HEADROOM + pkt.len()].copy_from_slice(&pkt);
@@ -823,7 +820,7 @@ fn mixed_family_relaying() {
     }
     assert!(ok, "both ways through the relay");
     assert!(relayed_via(&sim, a, b).is_some());
-    assert!(sim.node(r).stats.relay_forwarded.load(Ordering::Relaxed) >= 2);
+    assert!(sim.node(r).stats().relay_forwarded >= 2);
 }
 
 #[test]
@@ -836,7 +833,7 @@ fn a_follow_the_peer_never_hears_is_found() {
     sim.drop_fn = None;
     sim.add_nat(b, Duration::from_secs(30));
     for (x, l) in [(a, true), (b, false)] {
-        sim.node(x).tweaks.set_leads(l);
+        sim.node_mut(x).tweaks.set_leads(l);
     }
     let remote = |sim: &Sim, x: usize, y: usize| {
         sim.node(x)
@@ -886,24 +883,27 @@ fn a_pathless_initiator_is_followed_on_its_first_packet() {
     assert_eq!(sim.node(b).tunnel(ip(A)).unwrap().current_remote, Some(pa));
     let epoch = |sim: &Sim, x: usize, peer: &str| {
         sim.node(x)
-            .hostmap
+            .hostmap()
             .by_vpn_addr(ip(peer))
-            .map(|h| h.path.load().tag().epoch)
+            .and_then(|h| sim.node(x).snap_of(h))
+            .map(|s| s.tag().epoch)
     };
     let e0 = epoch(&sim, b, A);
     assert_eq!(epoch(&sim, a, B), e0);
     // Drop A's non-handshake direct packets to B, then all packets to B and
     // the relay once A moves to it, so A mints an unheard epoch and goes pathless.
-    let na = sim.node(a).clone();
     let relayed = std::rc::Rc::new(std::cell::Cell::new(false));
     let was = relayed.clone();
-    sim.drop_fn = Some(Box::new(move |d| {
-        if na.tunnel(ip(B)).is_some_and(|t| t.current_relay.is_some()) {
-            was.set(true);
-        }
-        let to = d.dst == pb || (d.dst == pr && was.get());
-        d.src == pa && to && (was.get() || !crate::wiretap::is_handshake(&d.data))
-    }));
+    sim.drop_node_fn = Some((
+        a,
+        Box::new(move |na, d| {
+            if na.tunnel(ip(B)).is_some_and(|t| t.current_relay.is_some()) {
+                was.set(true);
+            }
+            let to = d.dst == pb || (d.dst == pr && was.get());
+            d.src == pa && to && (was.get() || !crate::wiretap::is_handshake(&d.data))
+        }),
+    ));
     let (mut minted, mut pathless) = (None, false);
     for i in 0..600u16 {
         sim.send_tun(a, &udp_packet(ip(A), ip(B), 30, i, b"a->b"));
@@ -927,6 +927,7 @@ fn a_pathless_initiator_is_followed_on_its_first_packet() {
     let y: std::net::SocketAddr = "192.0.2.77:5000".parse().unwrap();
     sim.nodes[a].addr = y;
     sim.drop_fn = None;
+    sim.drop_node_fn = None;
     let hs = handshakes(&sim, a);
     let mut done = false;
     for i in 0..300u16 {
@@ -1026,14 +1027,15 @@ fn book_messages_stay_within_their_wire_bounds() {
         // (peer, bound, whether the datagram goes to the relay)
         for (to, bound, via_relay) in [(ip(R), 1089, false), (ip(B), 1138, true)] {
             let sizes = sim.with_node(a, |n, now, out| {
-                let hi = n.hostmap.by_vpn_addr(to).unwrap();
-                let snap = hi.path.load();
+                let hi = n.hostmap().by_vpn_addr(to).unwrap();
+                let snap = n.snap_of(hi).unwrap();
                 let mut sizes = Vec::new();
                 for _ in 0..1500 {
                     out.udp.clear();
                     let msg = Msg::new(kind, &body);
                     let mut buf = vec![0u8; msg.buf_len()];
-                    assert!(n.send_to(now, &hi, &snap, None, msg, &mut buf, out));
+                    let (e, c) = n.parts();
+                    assert!(e.send_to(c, now, hi, &snap, None, msg, &mut buf, out));
                     assert_eq!(out.udp.len(), 1);
                     assert_eq!(out.udp[0].0 == addr_r, via_relay || to == ip(R));
                     sizes.push(out.udp[0].1.len());
@@ -1048,4 +1050,144 @@ fn book_messages_stay_within_their_wire_bounds() {
             assert_eq!(*max, bound, "{kind:?} to {to}: {min}..={max}");
         }
     }
+}
+
+/// Relayed traffic across two peers through the data path: a relayed
+/// packet is never a peer's alone (its hop is another peer's session), so
+/// every one goes to the node, and both directions flow.
+#[test]
+fn relayed_traffic_through_the_split_data_path() {
+    let Net {
+        mut sim, r, a, b, ..
+    } = relay_net(Opts::default());
+    kick(&mut sim, a, b, 5);
+    assert_eq!(relayed_via(&sim, a, b), Some(vec![ip(R)]));
+    let (opened, handed) = (sim.opened, sim.handed);
+    for t in 0..20u16 {
+        assert!(sim.ping_pong(a, b, 1000 + t, 2000), "a<->b at {t}");
+        assert!(sim.ping_pong(b, a, 3000, 4000 + t), "b<->a at {t}");
+    }
+    assert!(sim.node(r).stats().relay_forwarded >= 80);
+    // Witnesses: the data path saw the packets and handed them on.
+    assert!(sim.opened >= opened + 80, "{} {}", sim.opened, opened);
+    assert!(sim.handed >= handed + 80, "{} {}", sim.handed, handed);
+}
+
+/// A packet from a to b, relayed by r, with `at_seam` run on r between
+/// the sender's cell and the destination's ([`Sim::at_relay_seam`]):
+/// whether b got it, and what the seams saw.
+fn across_the_seam(
+    sim: &mut Sim,
+    a: usize,
+    b: usize,
+    at_seam: Box<dyn FnOnce(&mut Sim)>,
+) -> (bool, crate::wiretap::Seams) {
+    fall_back(sim, a, b);
+    crate::wiretap::journal(true);
+    sim.nodes[b].tun_rx.clear();
+    sim.hold_relays = true;
+    sim.at_relay_seam = Some(at_seam);
+    let p = udp_packet(ip(A), ip(B), 9, 9, b"across the seam");
+    sim.send_tun(a, &p);
+    sim.run();
+    sim.hold_relays = false;
+    assert!(sim.at_relay_seam.is_none(), "the relay held the packet");
+    let got = sim.nodes[b].tun_rx.contains(&p);
+    let seams = crate::wiretap::take_seams();
+    crate::wiretap::journal(false);
+    (got, seams)
+}
+
+fn dropped_as(seams: &crate::wiretap::Seams, why: &str) {
+    assert_eq!(seams.dropped.get(why), Some(&1), "{seams:?}");
+    assert!(seams.broken.is_empty(), "{seams:?}");
+}
+
+#[test]
+fn a_relay_held_as_the_relay_reloads_is_dropped() {
+    let Net {
+        mut sim, r, a, b, ..
+    } = relay_net(Opts::default());
+    let (got, seams) = across_the_seam(
+        &mut sim,
+        a,
+        b,
+        Box::new(move |sim| {
+            let n = &sim.nodes[r];
+            let (cfg, m) = (n.cfg.clone(), n.material.clone());
+            sim.rebuild(r, &cfg, m).unwrap();
+        }),
+    );
+    assert!(!got, "relayed from the retired node's cell");
+    dropped_as(&seams, "relay destination retired");
+}
+
+#[test]
+fn a_relay_held_as_the_destination_closes_is_dropped() {
+    let Net {
+        mut sim, r, a, b, ..
+    } = relay_net(Opts::default());
+    let (got, seams) = across_the_seam(
+        &mut sim,
+        a,
+        b,
+        Box::new(move |sim| {
+            let now = sim.now;
+            let n = &mut sim.nodes[r];
+            assert!(n.node.close_tunnel(now, ip(B), &mut n.out));
+        }),
+    );
+    assert!(!got, "relayed over a closed tunnel");
+    dropped_as(&seams, "relay destination gone");
+}
+
+#[test]
+fn a_relay_held_as_the_destination_expires_is_dropped() {
+    let Net {
+        mut sim, r, a, b, ..
+    } = relay_net(Opts::default());
+    let drops = move |sim: &Sim| sim.node(r).stats().relay_drops;
+    let before = std::rc::Rc::new(std::cell::Cell::new(0));
+    let at = before.clone();
+    let (got, seams) = across_the_seam(
+        &mut sim,
+        a,
+        b,
+        Box::new(move |sim| {
+            // The clock passes the destination's session expiry between
+            // the two cells (a thread delayed that long).
+            let snap = sim.node(r).snap(ip(B));
+            let expiry = snap.and_then(|s| s.primary).and_then(|p| p.reject_at);
+            let expiry = expiry.expect("the destination's primary expires");
+            at.set(drops(sim));
+            sim.now = sim.now.advance(expiry - sim.now.mono);
+        }),
+    );
+    assert!(!got, "relayed over an expired session");
+    dropped_as(&seams, "relay destination does not hop");
+    assert_eq!(drops(&sim), before.get() + 1, "counted as a relay drop");
+}
+
+#[test]
+fn a_relay_whose_hop_names_a_session_not_live_is_dropped() {
+    let Net {
+        mut sim, r, a, b, ..
+    } = relay_net(Opts::default());
+    let (got, seams) = across_the_seam(
+        &mut sim,
+        a,
+        b,
+        Box::new(move |sim| {
+            // Not reachable from the protocol (a step removing the session
+            // republishes the path under the same cell): the guard alone.
+            let n = &mut sim.nodes[r].node;
+            n.session_mut(ip(B)).expect("the hop's session").live = false;
+        }),
+    );
+    assert!(!got, "relayed on a session not live");
+    assert_eq!(
+        seams.dropped.get("relay destination session gone"),
+        Some(&1),
+        "{seams:?}"
+    );
 }

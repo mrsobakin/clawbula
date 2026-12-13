@@ -164,10 +164,11 @@ fn an_orphan_on_an_isolated_path_never_opens() {
     n.sim.send_tun(n.b, &p);
     n.sim.advance(Duration::from_secs(2), ms(100));
     assert!(traffic(&mut n, 2));
-    let hi = n.sim.node(n.b).hostmap.by_vpn_addr(ip(A)).unwrap();
+    let hi = n.sim.node(n.b).hostmap().session_by_vpn(ip(A)).unwrap();
     // b's own round got through: its direct head, refused for its path,
     // did not absorb the tail id its relayed copy needs.
     assert!(hi.cs.initiator, "b opened");
+    let hi = hi.local_index;
     // Hold everything for a while b rekeys.
     let a_addr = n.sim.nodes[n.a].addr;
     let b_addr = n.sim.nodes[n.b].addr;
@@ -180,8 +181,11 @@ fn an_orphan_on_an_isolated_path_never_opens() {
         }
         false
     }));
-    n.sim
-        .with_node(n.b, |node, now, _| node.request_rekey(now, &hi));
+    let hid = hi;
+    n.sim.with_node(n.b, |node, now, _| {
+        let (e, c) = node.parts();
+        e.request_rekey(c, now, hid)
+    });
     n.sim.advance(ms(300), ms(100));
     n.sim.drop_fn = None;
     let held = held.take();
@@ -199,7 +203,7 @@ fn an_orphan_on_an_isolated_path_never_opens() {
     let replies_before = n.sim.node(n.a).tunnels_by_index().len();
     n.sim.queue.push_back(held[tail].clone());
     n.sim.run();
-    assert_eq!(n.sim.node(n.a).orphan_tails.lock().len(), 1);
+    assert_eq!(n.sim.node(n.a).orphan_tails().len(), 1);
     let sent = Rc::new(Cell::new(0));
     let s = sent.clone();
     n.sim.drop_fn = Some(Box::new(move |d| {
@@ -216,7 +220,7 @@ fn an_orphan_on_an_isolated_path_never_opens() {
     n.sim.queue.push_back(held[head].clone());
     n.sim.run();
     assert_eq!(
-        n.sim.node(n.a).orphan_tails.lock().len(),
+        n.sim.node(n.a).orphan_tails().len(),
         0,
         "taken with the head"
     );

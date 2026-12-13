@@ -177,18 +177,12 @@ fn static_hosts_and_inherited_addresses() {
     .unwrap();
     assert!(lh.is_static_host(ip("10.128.0.2")));
     assert!(!lh.is_static_host(ip("10.128.0.3")));
-    assert_eq!(
-        lh.query(ip("10.128.0.2")).unwrap().copy_addrs(),
-        [sa("1.1.1.1:4242")]
-    );
+    assert_eq!(lh.query(ip("10.128.0.2")).unwrap(), [sa("1.1.1.1:4242")]);
     // Another host's list is its own until a reload inherits an address.
-    assert!(lh.query_cache(&[ip("10.128.0.3")]).is_empty());
+    assert!(lh.remote_addrs(&[ip("10.128.0.3")]).is_empty());
     assert!(lh.query(ip("10.128.0.3")).is_none());
     lh.inherit_remote(&[ip("10.128.0.3")], sa("2.2.2.2:4242"));
-    assert_eq!(
-        lh.query_cache(&[ip("10.128.0.3")]).copy_addrs(),
-        [sa("2.2.2.2:4242")]
-    );
+    assert_eq!(lh.remote_addrs(&[ip("10.128.0.3")]), [sa("2.2.2.2:4242")]);
     lh.delete_vpn_addrs(&[ip("10.128.0.3")]);
     assert!(lh.query(ip("10.128.0.3")).is_none());
     lh.delete_vpn_addrs(&[ip("10.128.0.2")]);
@@ -230,12 +224,9 @@ lookup_timeout = "1s"
     );
     assert_eq!(lh.static_map_lookup_timeout(), Duration::from_secs(1));
     assert_eq!(lh.static_map_network(), ResolveNetwork::Ip4);
-    let rl = lh.query(ip("10.128.0.2")).unwrap();
-    assert_eq!(rl.copy_addrs(), [sa("1.1.1.1:4243")]);
-    assert_eq!(
-        lh.query(ip("10.128.0.3")).unwrap().copy_addrs(),
-        [sa("3.3.3.3:4242")]
-    );
+    let rl = |lh: &Lighthouse| lh.query(ip("10.128.0.2")).unwrap();
+    assert_eq!(rl(&lh), [sa("1.1.1.1:4243")]);
+    assert_eq!(lh.query(ip("10.128.0.3")).unwrap(), [sa("3.3.3.3:4242")]);
     lh.set_resolved(
         "lh.example.com",
         vec![
@@ -246,10 +237,10 @@ lookup_timeout = "1s"
         ],
     );
     // The allow list, vpn networks and static_map.network (ip4) filter.
-    assert_eq!(rl.copy_addrs(), [sa("1.1.1.1:4243"), sa("2.2.2.2:4242")]);
+    assert_eq!(rl(&lh), [sa("1.1.1.1:4243"), sa("2.2.2.2:4242")]);
     // A failed lookup drops the name's addresses.
     lh.set_resolved("lh.example.com", vec![]);
-    assert_eq!(rl.copy_addrs(), [sa("1.1.1.1:4243")]);
+    assert_eq!(rl(&lh), [sa("1.1.1.1:4243")]);
 
     let e = Config::from_toml_str("[static_map]\nnetwork = \"tcp\"\n").unwrap_err();
     assert!(e.to_string().contains("static_map.network"), "{e}");
@@ -280,17 +271,14 @@ fn alias_of_our_network_is_not_an_underlay_address() {
     // Peers' candidates (via the remote list filter) and reload inheritance.
     let peer = [ip("10.128.0.3")];
     lh.inherit_remote(&peer, victim);
-    assert!(lh.query_cache(&peer).is_empty());
+    assert!(lh.remote_addrs(&peer).is_empty());
     assert!(!lh.filter.should_add(&peer, victim.ip()));
     // Witness: an ordinary IPv6 underlay address passes, and the alias of
     // an address outside our network is as good as that address.
     assert!(lh.filter.should_add(&peer, ip("2001:db8::5")));
     assert!(lh.filter.should_add(&peer, ip("fd42:1::a81:5")));
     lh.inherit_remote(&peer, sa("[2001:db8::5]:4242"));
-    assert_eq!(
-        lh.query_cache(&peer).copy_addrs(),
-        [sa("[2001:db8::5]:4242")]
-    );
+    assert_eq!(lh.remote_addrs(&peer), [sa("[2001:db8::5]:4242")]);
     // Our own candidates: advertised, reflexive, and local addresses.
     assert!(!lh.seen(ip("10.128.0.2"), victim));
     lh.set_local_addrs(vec![ip("fd42:1::a80:1"), ip("192.168.1.5")]);

@@ -1,4 +1,4 @@
-//! Adapter between [`Lighthouse`] (stored inside `Control`) and [`Node`].
+//! Adapter between [`Lighthouse`] (stored inside `Control`) and the node.
 //!
 //! Because `Lighthouse` methods hold `&mut Lighthouse`, [`LighthouseIo`] cannot
 //! re-borrow `Control` directly. Test requests are buffered in [`LhIo`] and
@@ -7,7 +7,7 @@
 use std::net::IpAddr;
 
 use super::send::Msg;
-use super::{Control, Node, Transmit};
+use super::{Control, Env, Transmit};
 use crate::lighthouse::{Lighthouse, LighthouseIo};
 use crate::time::Now;
 use crate::wire::Inner;
@@ -23,7 +23,7 @@ impl LighthouseIo for LhIo {
     }
 }
 
-impl Node {
+impl Env {
     /// Runs `f` with mutable access to the lighthouse, then dispatches any
     /// queued test requests.
     pub(crate) fn with_lighthouse<R>(
@@ -36,21 +36,27 @@ impl Node {
         let mut io = LhIo::default();
         let r = f(&mut ctl.lighthouse, &mut io);
         for vpn in io.tests {
-            let live = (self.hostmap.by_vpn_addr(vpn)).filter(|h| !h.expired(now.mono));
-            let Some(hi) = live else {
+            let live = ctl
+                .hostmap
+                .session_by_vpn(vpn)
+                .filter(|h| !h.expired(now.mono))
+                .map(|h| h.local_index);
+            let Some(hid) = live else {
                 // Queued for the handshake, whose source the path adopts
                 // as a confirmed remote.
-                let body = self.book_block();
+                let body = self.book_block(ctl);
                 self.send_or_queue(ctl, now, vpn, Msg::new(Inner::TestRequest, &body), out);
                 continue;
             };
             // `send_test`: to a remote that has not answered since we moved
             // to it, the request is sent without the block and unpadded,
             // within `UNCONFIRMED_MAX` (it may be a victim's address).
-            let snap = hi.path.load();
-            self.on_tunnel_send(now, &self.settings, &hi, &snap);
+            let Some(snap) = ctl.snap_of(hid) else {
+                continue;
+            };
+            let _ = self.on_tunnel_send(ctl, now, hid, &snap, out);
             let mut buf = vec![0u8; 128];
-            self.send_test_request(now, &hi, &snap, &mut buf, out);
+            self.send_test_request(ctl, now, hid, &snap, &mut buf, out);
         }
         r
     }

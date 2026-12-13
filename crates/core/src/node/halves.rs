@@ -1,10 +1,9 @@
 //! Pending indexes: what the first four bytes of a pre-session datagram stand
 //! for, and the responder's state between the halves of a message.
 //!
-//! The registry ([`Registry`]) maps a 4-byte index to a [`PendingKind`]. It is
-//! a leaf `RwLock` written only under `control` (through [`PendingIndexes`],
-//! which owns every entry) and read by workers without `control`, so each
-//! datagram is classified with one read lock. Entries:
+//! [`PendingIndexes`] owns every entry and classifies a 4-byte index as a
+//! [`PendingKind`] with one map lookup. Workers share its immutable shards
+//! for membership checks. Only control holds the pending heads and keys.
 //!
 //! - **Our rounds** ([`PendingKind::Round`], [`PendingKind::CertReply`]):
 //!   message 2 parts and certificate replies carry the round's index.
@@ -30,11 +29,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::RwLock;
-
 use super::book_io::PeerCert;
 use super::conn_state::Peer;
 use super::relay::OwnedVia;
+use super::shards::Sharded;
 use crate::book::VerifiedBookCert;
 use crate::config::Level;
 use crate::crypto::dh::PublicKey;
@@ -71,38 +69,21 @@ pub(crate) fn same_bytes((len, hash): &Fingerprint, b: &Fingerprint) -> bool {
 }
 
 /// What a pending index stands for.
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PendingKind {
     /// Our message 1 round towards this peer: `p1`/`p2` carry its index
     /// (masked).
     Round(IpAddr),
     /// Our certificate request: its reply carries this id (never masked).
-    CertReply,
+    CertReply(IpAddr),
     /// A peer's verified head waiting for its tail.
-    Tail(Arc<HeadCrypto>),
+    Tail,
     /// An answered message 1 whose session (our local index) waits.
-    Reply(u32),
+    Reply(Arc<ReplyRef>),
 }
 
-impl std::fmt::Debug for PendingKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PendingKind::Round(a) => write!(f, "Round({a})"),
-            PendingKind::CertReply => f.write_str("CertReply"),
-            PendingKind::Tail(_) => f.write_str("Tail"),
-            PendingKind::Reply(i) => write!(f, "Reply({i})"),
-        }
-    }
-}
-
-/// The lock-free classification map; see the module docs.
-pub(crate) type Registry = Arc<RwLock<HashMap<u32, PendingKind>>>;
-
-/// The immutable part of a pending head, shared with workers that open its
-/// tail outside `control`. Racing workers may each open a valid tail, but
-/// only the one whose
-/// [`PendingIndexes::take_head`] succeeds under `control` answers: that take
-/// is the commit point, so a head is answered at most once.
+/// A tail worker borrows these immutable inputs across the lock boundary.
+/// Only [`PendingIndexes::take_head`] can commit the resulting answer.
 pub(crate) struct HeadCrypto {
     pub head: Head,
     /// The head datagram's length and SHA-256: only an exact copy of it is
@@ -146,7 +127,7 @@ pub(crate) struct PendingHead {
 }
 
 /// An answered message 1: which waiting session holds its reply.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ReplyRef {
     pub vpn: IpAddr,
     pub session: u32,
@@ -170,67 +151,91 @@ pub(crate) enum Unstored {
     Older,
 }
 
-/// Every pending index, owned under `control`, mirrored into the shared
-/// [`Registry`].
+/// Every pending index, owned by the node, with its classification.
 pub(crate) struct PendingIndexes {
-    /// Our rounds and certificate requests, by index: the peer they are for.
-    rounds: HashMap<u32, IpAddr>,
+    /// The sole directory of assigned indexes. Reservations made before
+    /// public-key work completes are deliberately invisible to workers.
+    pub(super) kinds: Sharded<u32, PendingKind>,
+    /// Bounded separately so expiry only visits waiting heads.
     heads: HashMap<u32, PendingHead>,
-    replies: HashMap<u32, ReplyRef>,
     /// Tail ids by the initiator's ephemeral key (heads and replies).
     by_e: HashMap<PublicKey, u32>,
     /// Head tail ids by the initiator's static key, with the head's stamp.
     by_static: HashMap<PublicKey, (u32, u64)>,
-    shared: Registry,
+    /// Indexes of rounds being built with the control lock released
+    /// ([`super::released`]): taken, standing for nothing yet.
+    reserved: std::collections::HashSet<u32>,
 }
 
 impl PendingIndexes {
     pub fn new() -> PendingIndexes {
-        PendingIndexes {
-            rounds: HashMap::new(),
+        Self {
+            kinds: Sharded::new(0),
             heads: HashMap::new(),
-            replies: HashMap::new(),
             by_e: HashMap::new(),
             by_static: HashMap::new(),
-            shared: Default::default(),
+            reserved: Default::default(),
         }
     }
 
-    pub(crate) fn shared(&self) -> Registry {
-        self.shared.clone()
+    /// Takes `idx` for a round being built (the caller allocated it free).
+    pub fn reserve(&mut self, idx: u32) {
+        self.reserved.insert(idx);
     }
 
-    /// The peer of our round or certificate request `idx`.
+    /// The indexes reserved now.
+    #[cfg(test)]
+    pub fn reserved(&self) -> Vec<u32> {
+        self.reserved.iter().copied().collect()
+    }
+
+    /// Gives back a reserved index.
+    pub fn unreserve(&mut self, idx: u32) {
+        self.reserved.remove(&idx);
+    }
+
+    /// What `idx` stands for, if anything.
+    #[inline]
+    pub fn kind(&self, idx: u32) -> Option<&PendingKind> {
+        self.kinds.get(&idx)
+    }
+
+    #[cfg(test)]
+    pub fn indexes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.kinds.iter().map(|(id, _)| *id)
+    }
+
+    pub fn head(&self, id: u32) -> Option<&Arc<HeadCrypto>> {
+        self.heads.get(&id).map(|h| &h.crypto)
+    }
+
     pub fn get(&self, idx: &u32) -> Option<&IpAddr> {
-        self.rounds.get(idx)
-    }
-
-    /// Whether `idx` stands for anything.
-    pub fn contains_key(&self, idx: &u32) -> bool {
-        self.rounds.contains_key(idx)
-            || self.heads.contains_key(idx)
-            || self.replies.contains_key(idx)
-    }
-
-    /// Registers our round (`cert = false`) or certificate request towards
-    /// `vpn`. The caller allocated `idx` free.
-    pub fn insert(&mut self, idx: u32, vpn: IpAddr, cert: bool) {
-        debug_assert!(!self.contains_key(&idx) || self.rounds.contains_key(&idx));
-        self.rounds.insert(idx, vpn);
-        let kind = match cert {
-            true => PendingKind::CertReply,
-            false => PendingKind::Round(vpn),
-        };
-        self.shared.write().insert(idx, kind);
-    }
-
-    /// Deregisters our round or certificate request `idx`.
-    pub fn remove(&mut self, idx: &u32) -> Option<IpAddr> {
-        let r = self.rounds.remove(idx);
-        if r.is_some() {
-            self.shared.write().remove(idx);
+        match self.kind(*idx)? {
+            PendingKind::Round(vpn) | PendingKind::CertReply(vpn) => Some(vpn),
+            _ => None,
         }
-        r
+    }
+
+    pub fn contains_key(&self, idx: &u32) -> bool {
+        self.reserved.contains(idx) || self.kind(*idx).is_some()
+    }
+
+    pub fn insert(&mut self, idx: u32, vpn: IpAddr, cert: bool) {
+        debug_assert!(!self.contains_key(&idx) || self.get(&idx).is_some());
+        self.kinds.insert(
+            idx,
+            if cert {
+                PendingKind::CertReply(vpn)
+            } else {
+                PendingKind::Round(vpn)
+            },
+        );
+    }
+
+    pub fn unlist(&mut self, index: u32, vpn: IpAddr) {
+        if self.get(&index) == Some(&vpn) {
+            self.kinds.remove(&index);
+        }
     }
 
     /// Stores `head` under its tail id, replacing an older head from the same
@@ -249,7 +254,7 @@ impl PendingIndexes {
             if old_stamp >= stamp {
                 return Err(Unstored::Older);
             }
-            self.forget_head(old);
+            self.remove_head(old);
         }
         if self.heads.len() >= MAX_HEADS {
             self.expire(now);
@@ -259,9 +264,7 @@ impl PendingIndexes {
         }
         self.by_e.insert(*head.crypto.head.ephemeral(), id);
         self.by_static.insert(peer, (id, stamp));
-        self.shared
-            .write()
-            .insert(id, PendingKind::Tail(head.crypto.clone()));
+        self.kinds.insert(id, PendingKind::Tail);
         self.heads.insert(id, head);
         Ok(())
     }
@@ -270,8 +273,8 @@ impl PendingIndexes {
     /// answered message 1. Expired heads are not.
     pub fn known(&mut self, e: &PublicKey, now: Instant) -> Option<Known<'_>> {
         let id = *self.by_e.get(e)?;
-        if let Some(r) = self.replies.get(&id) {
-            return Some(Known::Reply(*r));
+        if let Some(PendingKind::Reply(r)) = self.kind(id) {
+            return Some(Known::Reply(**r));
         }
         let h = self.heads.get_mut(&id).filter(|h| now < h.expires)?;
         Some(Known::Head(h))
@@ -279,9 +282,8 @@ impl PendingIndexes {
 
     /// Removes and returns the head with tail id `id` if it is still the one
     /// whose crypto is `crypto` and has not expired, deregistering its tail
-    /// id. Its ephemeral key stays listed: the caller, still under
-    /// `control`, either answers it ([`PendingIndexes::add_reply`]) or
-    /// unlists it ([`PendingIndexes::unlist_e`]).
+    /// id and ephemeral key together. Only a committed answer registers
+    /// the key again, through [`PendingIndexes::add_reply`].
     pub fn take_head(
         &mut self,
         id: u32,
@@ -292,50 +294,34 @@ impl PendingIndexes {
         if !Arc::ptr_eq(&h.crypto, crypto) || now >= h.expires {
             return None;
         }
+        self.remove_head(id)
+    }
+
+    fn remove_head(&mut self, id: u32) -> Option<PendingHead> {
         let h = self.heads.remove(&id)?;
-        let peer = *h.crypto.head.peer_static();
-        if self.by_static.get(&peer).is_some_and(|(t, _)| *t == id) {
-            self.by_static.remove(&peer);
-        }
-        self.shared.write().remove(&id);
+        self.by_static.remove(h.crypto.head.peer_static());
+        self.kinds.remove(&id);
+        self.unlist_e(h.crypto.head.ephemeral(), id);
         Some(h)
     }
 
-    /// Drops the head with tail id `id`, if any, and deregisters it.
-    pub fn forget_head(&mut self, id: u32) {
-        let Some(h) = self.heads.remove(&id) else {
-            return;
-        };
-        let peer = *h.crypto.head.peer_static();
-        if self.by_static.get(&peer).is_some_and(|(t, _)| *t == id) {
-            self.by_static.remove(&peer);
-        }
-        self.unlist_e(h.crypto.head.ephemeral(), id);
-        self.shared.write().remove(&id);
-    }
-
-    /// Registers an answered message 1 (taken head `id`).
     pub fn add_reply(&mut self, id: u32, r: ReplyRef) {
         self.by_e.insert(r.ephemeral, id);
-        self.replies.insert(id, r);
-        self.shared
-            .write()
-            .insert(id, PendingKind::Reply(r.session));
+        self.kinds.insert(id, PendingKind::Reply(Arc::new(r)));
     }
 
-    /// Deregisters the answered message 1 `id` if session `session` holds it.
     pub fn forget_reply(&mut self, id: u32, session: u32) {
-        let Some(r) = self.replies.get(&id).filter(|r| r.session == session) else {
-            return;
-        };
-        let e = r.ephemeral;
-        self.replies.remove(&id);
-        self.unlist_e(&e, id);
-        self.shared.write().remove(&id);
+        if let Some(PendingKind::Reply(r)) = self.kind(id)
+            && r.session == session
+        {
+            let e = r.ephemeral;
+            self.kinds.remove(&id);
+            self.unlist_e(&e, id);
+        }
     }
 
     /// Forgets that `e` stands for tail id `id`.
-    pub fn unlist_e(&mut self, e: &PublicKey, id: u32) {
+    fn unlist_e(&mut self, e: &PublicKey, id: u32) {
         if self.by_e.get(e) == Some(&id) {
             self.by_e.remove(e);
         }
@@ -350,7 +336,7 @@ impl PendingIndexes {
             .map(|(id, _)| *id)
             .collect();
         for id in heads {
-            self.forget_head(id);
+            self.remove_head(id);
         }
     }
 
@@ -361,40 +347,54 @@ impl PendingIndexes {
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
-        self.rounds.len()
+        self.indexes().filter(|id| self.get(id).is_some()).count()
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.rounds.is_empty()
+        self.len() == 0
     }
 
-    /// Entries of each kind: heads, replies (tests).
     #[cfg(test)]
     pub fn halves(&self) -> (usize, usize) {
-        (self.heads.len(), self.replies.len())
+        (
+            self.heads.len(),
+            self.kinds
+                .values()
+                .filter(|k| matches!(k, PendingKind::Reply(_)))
+                .count(),
+        )
     }
 
-    /// Checks that the shared registry mirrors the owned maps exactly.
+    /// Check both directions of the head, static-key, ephemeral-key and
+    /// assigned-index relations, including while an answer is being built.
     #[cfg(test)]
     pub fn check(&self) -> Result<(), String> {
-        let shared = self.shared.read();
-        let owned = self.rounds.len() + self.heads.len() + self.replies.len();
-        if shared.len() != owned {
-            return Err(format!("{} shared entries, {owned} owned", shared.len()));
+        if self.heads.len() != self.by_static.len() {
+            return Err("head/static count mismatch".into());
         }
-        for (id, k) in shared.iter() {
-            let ok = match k {
-                PendingKind::Round(a) => self.rounds.get(id) == Some(a),
-                PendingKind::CertReply => self.rounds.contains_key(id),
-                PendingKind::Tail(c) => self
-                    .heads
-                    .get(id)
-                    .is_some_and(|h| Arc::ptr_eq(c, &h.crypto)),
-                PendingKind::Reply(s) => self.replies.get(id).is_some_and(|r| r.session == *s),
-            };
-            if !ok {
-                return Err(format!("{id:#x} is {k:?} only in the shared registry"));
+        let (heads, replies) = self.halves();
+        if self.by_e.len() != heads + replies {
+            return Err("head/reply ephemeral key count mismatch".into());
+        }
+        for (id, h) in &self.heads {
+            let head = &h.crypto.head;
+            if self.kind(*id) != Some(&PendingKind::Tail)
+                || head.tail_id() != *id
+                || self.by_static.get(head.peer_static()).map(|x| x.0) != Some(*id)
+                || self.by_e.get(head.ephemeral()) != Some(id)
+            {
+                return Err(format!("unlisted head {id:#x}"));
+            }
+        }
+        for (id, kind) in self.kinds.iter() {
+            if matches!(kind, PendingKind::Tail) && !self.heads.contains_key(id) {
+                return Err(format!("missing head {id:#x}"));
+            }
+            if let PendingKind::Reply(r) = kind
+                && self.by_e.get(&r.ephemeral) != Some(id)
+            {
+                return Err(format!("unlisted reply {id:#x}"));
             }
         }
         Ok(())
@@ -421,13 +421,13 @@ pub(crate) enum OrphanVia {
 }
 
 impl OrphanVia {
-    pub fn of(via: super::relay::Via<'_>) -> OrphanVia {
+    pub fn of(via: super::relay::Via) -> OrphanVia {
         match via.relay {
             None => OrphanVia::Direct(via.addr),
             Some(r) => OrphanVia::Relayed {
                 addr: via.addr,
-                hop: r.hop.local_index,
-                hop_vpn: r.hop.vpn_addrs[0],
+                hop: r.hop,
+                hop_vpn: r.hop_vpn,
                 stamp: r.stamp,
                 own: r.own,
             },
@@ -668,7 +668,7 @@ mod tests {
     }
 
     fn shared(p: &PendingIndexes, id: u32) -> Option<String> {
-        p.shared.read().get(&id).map(|k| format!("{k:?}"))
+        p.kind(id).map(|k| format!("{k:?}"))
     }
 
     #[test]
@@ -737,6 +737,7 @@ mod tests {
         let crypto = x.crypto.clone();
         let e = *crypto.head.ephemeral();
         p.add_head((s, 1), x, now).unwrap();
+        assert!(matches!(p.known(&e, now), Some(Known::Head(_))));
         // Only the stored crypto takes it.
         let (_, other) = h.make(7, 1, now);
         assert!(p.take_head(7, &other.crypto, now).is_none());
@@ -745,15 +746,14 @@ mod tests {
         assert_eq!(p.halves(), (0, 0));
         assert_eq!(shared(&p, 7), None);
         p.check().unwrap();
-        // Unanswered: the caller unlists its ephemeral key.
+        // A taken head is unknown until its answer commits.
         let mut q = PendingIndexes::new();
         let (s, x) = h.make(9, 2, now);
         let c9 = x.crypto.clone();
         let e9 = *c9.head.ephemeral();
         q.add_head((s, 1), x, now).unwrap();
         q.take_head(9, &c9, now).unwrap();
-        assert_eq!(q.by_e.get(&e9), Some(&9));
-        q.unlist_e(&e9, 9);
+        assert!(q.known(&e9, now).is_none());
         assert!(q.by_e.is_empty() && q.halves() == (0, 0));
         q.check().unwrap();
         // Answered: a reply until its session lets go.

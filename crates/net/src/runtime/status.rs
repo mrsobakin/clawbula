@@ -8,8 +8,8 @@ use clawbula_core::node::{BookStatus, ImportReport, NodeStatus};
 use clawbula_core::time::Now;
 use serde::Serialize;
 
+use super::Shared;
 use super::dns::DnsService;
-use super::{AuxTx, Shared, View};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Status {
@@ -35,16 +35,32 @@ pub struct StatusSource {
 }
 
 impl StatusSource {
+    /// The status; a stopped instance reports its last sockets and an
+    /// empty node status.
     pub fn status(&self) -> Status {
-        let plane = self.sh.plane();
-        let mut listen: Vec<SocketAddr> = plane
-            .socks
+        let mut listen: Vec<SocketAddr> = self
+            .sh
+            .sockets()
             .iter()
             .filter_map(|s| s.local_addr().ok())
             .collect();
         listen.dedup();
+        // A counter kept outside the node: queries the resolver refused.
+        let dns_limited = self.dns.limited();
+        let node = self
+            .sh
+            .call(move |n, _| {
+                let mut st = n.status(Now::system());
+                for (k, v) in st.stats.iter_mut() {
+                    if *k == "dns_queries_limited" {
+                        *v += dns_limited;
+                    }
+                }
+                st
+            })
+            .unwrap_or_default();
         Status {
-            node: plane.node.status(Now::system()),
+            node,
             device: self.sh.tun.as_ref().map(|t| t.name().to_string()),
             listen,
             dns: self.dns.local_addr(),
@@ -55,7 +71,9 @@ impl StatusSource {
 
     /// The active node's address book; see [`clawbula_core::node::Node::book_status`].
     pub fn book_status(&self) -> BookStatus {
-        self.sh.node().book_status(Now::system())
+        self.sh
+            .call(|n, _| n.book_status(Now::system()))
+            .unwrap_or_default()
     }
 
     /// Admits `ders` (certificates or key-less revocations, all or none) into
@@ -63,14 +81,8 @@ impl StatusSource {
     /// to peers; see [`clawbula_core::node::Node::book_import`] (`force`
     /// admits certificates whose `notBefore` lies in the future).
     pub fn book_import(&self, ders: Vec<Vec<u8>>, force: bool) -> Result<ImportReport, String> {
-        let sh = &*self.sh;
-        let view = View::new(sh);
-        let mut tx = AuxTx::new(sh);
-        let r = view
-            .plane
-            .node
-            .book_import(Now::system(), &ders, force, &mut tx.tx(sh, &view));
-        tx.flush(&view);
-        r
+        self.sh
+            .call(move |n, tx| n.book_import(Now::system(), &ders, force, tx))
+            .unwrap_or_else(|| Err("the node is shutting down".into()))
     }
 }

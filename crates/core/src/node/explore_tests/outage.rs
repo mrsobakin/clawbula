@@ -458,7 +458,7 @@ impl Run {
             let peer = self.vpn(1 - x);
             let remote = self.machine(x, |m| m.remote());
             let challenging = self.machine(x, |m| m.challenging());
-            let t = n.control.lock().tunnels.with(peer, |st| {
+            let t = n.ctl.tunnels.get(peer).map(|st| {
                 let m = st.peer.tunnel();
                 (
                     [m.current(), m.previous(), m.next()],
@@ -764,13 +764,7 @@ fn outage_run(
     run.phase1(&s);
     let timed_out = |run: &Run| {
         run.ab
-            .map(|i| {
-                run.sim
-                    .node(i)
-                    .stats
-                    .handshakes_timed_out
-                    .load(Ordering::Relaxed)
-            })
+            .map(|i| run.sim.node(i).stats().handshakes_timed_out)
             .iter()
             .sum::<u64>()
     };

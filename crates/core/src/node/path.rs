@@ -1,12 +1,8 @@
 //! Underlay path selection types: [`PeerPath`] (`clawbula_machines::path`) and
-//! [`SharedPath`], the lock-free snapshot published to the data path.
+//! [`SharedPath`], the per-peer snapshot the data path reads.
 //! Event handling and actions live in `node/path_io.rs`.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-
-use arc_swap::{ArcSwap, Guard};
 
 pub use clawbula_machines::path::*;
 
@@ -14,24 +10,47 @@ pub use clawbula_machines::path::*;
 /// data-path [`Snapshot`] shadows).
 pub(crate) use clawbula_machines::path::Snapshot as PathFacts;
 
-use super::session::Session;
 use crate::time::Instant;
 
-/// Immutable data-path snapshot published after a peer state-machine step.
-/// A single [`SharedPath::load`] reads a consistent step state.
-#[derive(Debug)]
+/// A peer's primary outbound session as a snapshot names it: its id and
+/// its (immutable) expiry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Primary {
+    pub id: u32,
+    pub reject_at: Option<Instant>,
+}
+
+impl Primary {
+    #[inline]
+    pub fn expired(&self, now: Instant) -> bool {
+        self.reject_at.is_some_and(|t| now >= t)
+    }
+}
+
+/// Data-path snapshot taken after a peer state-machine step: one copy reads
+/// a consistent step state.
+#[derive(Debug, Clone, Copy)]
 pub struct Snapshot {
     /// Wrapping version counter incremented on each state change.
     pub version: u32,
     /// Path machine gates (`remote` is `Remote::None` when no path exists).
     pub gates: Gates,
     /// Primary outbound session (authoritative for sending; hostmap only locates the peer).
-    pub primary: Option<Arc<Session>>,
+    pub primary: Option<Primary>,
     /// Peer's top session `(local_index, seq)` from the session machine.
     pub top: Option<(u32, u64)>,
 }
 
 impl Snapshot {
+    pub(crate) fn blank(now: Instant) -> Snapshot {
+        Snapshot {
+            version: 0,
+            gates: Gates::blank(now),
+            primary: None,
+            top: None,
+        }
+    }
+
     /// The active send target.
     #[inline]
     pub fn remote(&self) -> Remote {
@@ -52,7 +71,7 @@ impl Snapshot {
 
     /// Retarget generation of this snapshot ([`Gates::moves`]): every send
     /// routed by it allocates its counter under this generation
-    /// ([`Session::next_counter`]).
+    /// ([`Session::next_counter`](super::session::Session::next_counter)).
     #[inline]
     pub fn generation(&self) -> u32 {
         self.gates.moves
@@ -60,37 +79,33 @@ impl Snapshot {
 
     /// Primary outbound session if present and unexpired at `now`.
     #[inline]
-    pub fn sending(&self, now: Instant) -> Option<&Arc<Session>> {
-        self.primary.as_ref().filter(|p| !p.expired(now))
+    pub fn sending(&self, now: Instant) -> Option<u32> {
+        self.primary.filter(|p| !p.expired(now)).map(|p| p.id)
     }
 
     /// Outbound session usable as a relay hop ([`Snapshot::sending`] with a direct remote).
     #[inline]
-    pub fn hop(&self, now: Instant) -> Option<&Arc<Session>> {
+    pub fn hop(&self, now: Instant) -> Option<u32> {
         self.sending(now).filter(|_| self.direct().is_some())
     }
 
     /// Returns `self` unchanged if `gates`, `primary`, and `top` match, or a new
     /// snapshot with an incremented `version`.
     pub(crate) fn next(
-        self: Arc<Snapshot>,
+        self,
         gates: Gates,
-        primary: &Option<Arc<Session>>,
+        primary: Option<Primary>,
         top: Option<(u32, u64)>,
-    ) -> Arc<Snapshot> {
-        let same_primary = match (&self.primary, primary) {
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            (a, b) => a.is_none() && b.is_none(),
-        };
-        if self.gates == gates && same_primary && self.top == top {
+    ) -> Snapshot {
+        if self.gates == gates && self.primary == primary && self.top == top {
             return self;
         }
-        Arc::new(Snapshot {
+        Snapshot {
             version: self.version.wrapping_add(1),
             gates,
-            primary: primary.clone(),
+            primary,
             top,
-        })
+        }
     }
 
     /// Evaluates [`Gates::rx_needed`] for an incoming packet on `(index, seq)`
@@ -115,11 +130,7 @@ impl Snapshot {
     /// Returns true if `(index, seq)` is the primary session, the top session,
     /// or newer than the top session.
     fn top_roams(&self, index: u32, seq: u64) -> bool {
-        if self
-            .primary
-            .as_ref()
-            .is_some_and(|p| p.local_index == index)
-        {
+        if self.primary.is_some_and(|p| p.id == index) {
             return true;
         }
         match self.top {
@@ -135,75 +146,55 @@ fn after(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 
-/// Atomically raises `word` to `to` if `after(to, word)`, returning true if updated.
-#[inline]
-fn raise(word: &AtomicU32, to: u32) -> bool {
-    let mut w = word.load(Ordering::Relaxed);
-    while after(to, w) {
-        match word.compare_exchange_weak(w, to, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(now) => w = now,
-        }
-    }
-    false
-}
-
-/// Lock-free view of a peer's state machines shared across all of its sessions.
-///
-/// Single writer: [`SharedPath::publish`] swaps in new snapshots under the peer
-/// lock. `ArcSwap` release/acquire orders the snapshot contents before worker
-/// loads. Workers only update `checked` via a monotonic `raise` CAS using the
-/// version of the snapshot they read, so a worker observing an older snapshot
-/// cannot regress state written for a newer one.
+/// A peer's latest step snapshot and the version whose promotion check was
+/// claimed, owned by the peer's shared state.
 #[derive(Debug)]
 pub struct SharedPath {
-    snap: ArcSwap<Snapshot>,
-    /// `Snapshot::version` whose promotion check was claimed by a worker.
-    checked: AtomicU32,
+    snap: Snapshot,
+    /// `Snapshot::version` whose promotion check was claimed.
+    checked: u32,
 }
 
 impl SharedPath {
     pub fn new(now: Instant) -> SharedPath {
         SharedPath {
-            snap: ArcSwap::from_pointee(Snapshot {
-                version: 0,
-                gates: Gates::blank(now),
-                primary: None,
-                top: None,
-            }),
-            checked: AtomicU32::new(0),
+            snap: Snapshot::blank(now),
+            checked: 0,
         }
     }
 
     #[inline]
-    pub fn load(&self) -> Guard<Arc<Snapshot>> {
-        self.snap.load()
+    pub fn load(&self) -> Snapshot {
+        self.snap
     }
 
-    /// Loads an owned `Arc<Snapshot>` for control-plane use.
-    pub fn current(&self) -> Arc<Snapshot> {
-        self.snap.load_full()
+    /// Updates the snapshot while control holds the peer lock.
+    pub(crate) fn publish(&mut self, s: Snapshot) {
+        self.snap = s;
     }
 
-    /// Publishes a new snapshot. Must be called under the peer lock.
-    pub(crate) fn publish(&self, s: Arc<Snapshot>) {
-        if !Arc::ptr_eq(&self.snap.load(), &s) {
-            self.snap.store(s);
-        }
+    /// Whether a promotion check is due at `now` (at most once per snapshot
+    /// version): [`SharedPath::check_due`]'s predicate, without taking it.
+    #[inline]
+    pub fn is_check_due(&self, snap: &Snapshot, now: Instant) -> bool {
+        snap.gates.check_due(now) && after(snap.version, self.checked)
     }
 
     /// Returns true at most once per snapshot version when a promotion check is
-    /// due at `now`, avoiding atomic writes while not due.
+    /// due at `now`.
     #[inline]
-    pub fn check_due(&self, snap: &Snapshot, now: Instant) -> bool {
-        snap.gates.check_due(now) && raise(&self.checked, snap.version)
+    pub fn check_due(&mut self, snap: &Snapshot, now: Instant) -> bool {
+        let due = self.is_check_due(snap, now);
+        if due {
+            self.checked = snap.version;
+        }
+        due
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::node::session::test_support::session;
 
     const A: &str = "192.0.2.1:1";
 
@@ -218,18 +209,25 @@ mod tests {
         }
     }
 
-    fn step(p: &SharedPath, g: Gates) -> Arc<Snapshot> {
-        let s = p.current().next(g, &None, None);
-        p.publish(s.clone());
+    fn step(p: &mut SharedPath, g: Gates) -> Snapshot {
+        let s = p.load().next(g, None, None);
+        p.publish(s);
         s
+    }
+
+    fn primary(id: u32) -> Option<Primary> {
+        Some(Primary {
+            id,
+            reject_at: None,
+        })
     }
 
     /// In the steady state no packet takes the lock; every other case does.
     #[test]
     fn only_news_takes_the_lock() {
         let now = Instant::now();
-        let p = SharedPath::new(now);
-        let s = step(&p, gates(now, 1));
+        let mut p = SharedPath::new(now);
+        let s = step(&mut p, gates(now, 1));
         let a = s.remote();
         let b = Remote::Direct("192.0.2.2:2".parse().unwrap());
         let tag = s.tag();
@@ -245,9 +243,9 @@ mod tests {
             poll: true,
             ..g.tag
         };
-        let marked = step(&p, Gates { tag: polling, ..g });
+        let marked = step(&mut p, Gates { tag: polling, ..g });
         assert!(marked.rx_needed(a, 7, 1, true, tag, true), "the first ack");
-        let blank = step(&p, Gates::blank(now));
+        let blank = step(&mut p, Gates::blank(now));
         assert!(blank.rx_needed(a, 7, 1, true, tag, false), "no remote");
     }
 
@@ -255,26 +253,25 @@ mod tests {
     fn hops_are_direct() {
         let now = Instant::now();
         let p = SharedPath::new(now);
-        let h = session(&["10.0.0.2".parse().unwrap()], 7);
-        let direct = p.current().next(gates(now, 0), &Some(h.clone()), None);
+        let direct = p.load().next(gates(now, 0), primary(7), None);
         assert!(direct.hop(now).is_some());
         let relayed = Gates {
             remote: Remote::Relay("10.0.0.9".parse().unwrap()),
             ..gates(now, 0)
         };
-        let relayed = direct.next(relayed, &Some(h), None);
+        let relayed = direct.next(relayed, primary(7), None);
         assert!(relayed.sending(now).is_some() && relayed.hop(now).is_none());
     }
 
     #[test]
     fn one_check_per_version() {
         let now = Instant::now();
-        let p = SharedPath::new(now);
-        let first = step(&p, gates(now, 0));
+        let mut p = SharedPath::new(now);
+        let first = step(&mut p, gates(now, 0));
         assert!(p.check_due(&first, now));
         assert!(!p.check_due(&first, now), "taken");
         let later = step(
-            &p,
+            &mut p,
             Gates {
                 next_check: now + CHECK_INTERVAL,
                 ..gates(now, 0)
@@ -288,29 +285,24 @@ mod tests {
     #[test]
     fn a_snapshot_changes_with_what_it_holds() {
         let now = Instant::now();
-        let p = SharedPath::new(now);
-        let a = step(&p, gates(now, 0));
-        assert!(Arc::ptr_eq(&a.clone().next(gates(now, 0), &None, None), &a));
-        let h = session(&["10.0.0.2".parse().unwrap()], 7);
-        let b = a.clone().next(gates(now, 0), &Some(h.clone()), None);
+        let mut p = SharedPath::new(now);
+        let a = step(&mut p, gates(now, 0));
+        assert_eq!(a.next(gates(now, 0), None, None).version, a.version);
+        let b = a.next(gates(now, 0), primary(7), None);
         assert_eq!(b.version, a.version + 1);
-        assert!(Arc::ptr_eq(
-            &b.clone().next(gates(now, 0), &Some(h), None),
-            &b
-        ));
+        assert_eq!(b.next(gates(now, 0), primary(7), None).version, b.version);
     }
 
     #[test]
     fn the_top_and_the_primary_roam() {
         let now = Instant::now();
         let p = SharedPath::new(now);
-        let top = p.current().next(gates(now, 0), &None, Some((7, 20)));
+        let top = p.load().next(gates(now, 0), None, Some((7, 20)));
         assert!(top.top_roams(7, 20) && top.top_roams(9, 21));
         assert!(!top.top_roams(5, 10));
-        let h = session(&["10.0.0.2".parse().unwrap()], 5);
-        let primary = top.clone().next(gates(now, 0), &Some(h), Some((7, 20)));
-        assert!(primary.top_roams(5, 10));
-        let none = primary.next(gates(now, 0), &None, Some((7, 20)));
+        let with = top.next(gates(now, 0), primary(5), Some((7, 20)));
+        assert!(with.top_roams(5, 10));
+        let none = with.next(gates(now, 0), None, Some((7, 20)));
         assert!(!none.top_roams(5, 10));
     }
 }

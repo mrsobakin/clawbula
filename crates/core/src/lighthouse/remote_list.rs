@@ -5,15 +5,8 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-
-use parking_lot::{Mutex, MutexGuard};
 
 use crate::node::path::sort_addrs;
-
-/// Decides whether a DNS-resolved static host
-/// address may be used for the given vpn addrs.
-pub(crate) type ShouldAdd = Arc<dyn Fn(&[IpAddr], IpAddr) -> bool + Send + Sync>;
 
 pub use crate::config::ResolveNetwork;
 
@@ -163,96 +156,63 @@ impl HostnameResults {
     }
 }
 
-pub(crate) struct Inner {
+/// One host's addresses, owned by the lighthouse (shared by every vpn
+/// address of the host through its index).
+#[derive(Debug, Clone)]
+pub struct RemoteList {
     pub(crate) vpn_addrs: Vec<IpAddr>,
     pub(crate) hr: Option<HostnameResults>,
     /// Where a reload's old node reached the host.
     inherited: Vec<SocketAddr>,
-    should_add: Option<ShouldAdd>,
-}
-
-/// One host's addresses, shared by its sessions and handshake attempts.
-pub struct RemoteList {
-    inner: Mutex<Inner>,
-}
-
-impl std::fmt::Debug for RemoteList {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let i = self.inner.lock();
-        f.debug_struct("RemoteList")
-            .field("vpn_addrs", &i.vpn_addrs)
-            .field("inherited", &i.inherited)
-            .finish_non_exhaustive()
-    }
 }
 
 impl RemoteList {
     pub fn new(vpn_addrs: &[IpAddr]) -> RemoteList {
-        Self::with_should_add(vpn_addrs, None)
-    }
-
-    pub(crate) fn with_should_add(
-        vpn_addrs: &[IpAddr],
-        should_add: Option<ShouldAdd>,
-    ) -> RemoteList {
         RemoteList {
-            inner: Mutex::new(Inner {
-                vpn_addrs: vpn_addrs.to_vec(),
-                hr: None,
-                inherited: Vec::new(),
-                should_add,
-            }),
+            vpn_addrs: vpn_addrs.to_vec(),
+            hr: None,
+            inherited: Vec::new(),
         }
-    }
-
-    pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock()
     }
 
     /// The host's vpn addresses (primary first).
     pub fn vpn_addrs(&self) -> Vec<IpAddr> {
-        self.inner.lock().vpn_addrs.clone()
+        self.vpn_addrs.clone()
     }
 
     pub fn len(&self) -> usize {
-        self.copy_addrs().len()
+        self.copy_addrs(|_, _| true).len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// The static addresses the allow list lets through and the inherited
+    /// The static addresses `should_add` lets through and the inherited
     /// ones, sorted ([`sort_addrs`]).
-    pub fn copy_addrs(&self) -> Vec<SocketAddr> {
-        let i = self.inner.lock();
-        let mut v: Vec<SocketAddr> =
-            i.hr.iter()
-                .flat_map(|hr| hr.addrs())
-                .copied()
-                .filter(|a| {
-                    i.should_add
-                        .as_ref()
-                        .is_none_or(|f| f(&i.vpn_addrs, a.ip()))
-                })
-                .chain(i.inherited.iter().copied())
-                .collect();
+    pub fn copy_addrs(&self, should_add: impl Fn(&[IpAddr], IpAddr) -> bool) -> Vec<SocketAddr> {
+        let mut v: Vec<SocketAddr> = self
+            .hr
+            .iter()
+            .flat_map(|hr| hr.addrs())
+            .copied()
+            .filter(|a| should_add(&self.vpn_addrs, a.ip()))
+            .chain(self.inherited.iter().copied())
+            .collect();
         sort_addrs(&mut v);
         v
     }
 
     /// Records the host's full vpn address list.
-    pub fn refresh_from_handshake(&self, vpn_addrs: &[IpAddr]) {
-        let mut i = self.inner.lock();
-        i.vpn_addrs.clear();
-        i.vpn_addrs.extend_from_slice(vpn_addrs);
+    pub fn refresh_from_handshake(&mut self, vpn_addrs: &[IpAddr]) {
+        self.vpn_addrs.clear();
+        self.vpn_addrs.extend_from_slice(vpn_addrs);
     }
 
     /// Where a reload's old node reached the host.
-    pub(crate) fn inherit(&self, addr: SocketAddr) {
-        let mut i = self.inner.lock();
-        if !i.inherited.contains(&addr) {
-            i.inherited.push(addr);
+    pub(crate) fn inherit(&mut self, addr: SocketAddr) {
+        if !self.inherited.contains(&addr) {
+            self.inherited.push(addr);
         }
     }
 }
@@ -263,8 +223,8 @@ mod tests {
 
     #[test]
     fn static_and_inherited() {
-        let rl = RemoteList::new(&[ip("10.0.0.2")]);
-        rl.lock().hr = Some(
+        let mut rl = RemoteList::new(&[ip("10.0.0.2")]);
+        rl.hr = Some(
             HostnameResults::new(&["10.1.0.2:4242".to_string(), "[fd00::2]:4242".to_string()])
                 .unwrap(),
         );
@@ -282,7 +242,10 @@ mod tests {
     }
 
     fn strs(rl: &RemoteList) -> Vec<String> {
-        rl.copy_addrs().iter().map(|a| a.to_string()).collect()
+        rl.copy_addrs(|_, _| true)
+            .iter()
+            .map(|a| a.to_string())
+            .collect()
     }
 
     #[test]

@@ -18,19 +18,25 @@ use clawbula_machines::node::{self, Route};
 use super::path::Remote;
 pub use super::path::{IDLE_PUNCH_AFTER, PunchReason};
 use super::send::Msg;
-use super::{Control, Node, Transmit};
+use super::{Control, Env, Transmit};
 use crate::time::Now;
 use crate::wire::Inner;
 
-impl Node {
+impl Env {
     /// Queues a punch request to `vpn` for the next timer pass (called from data path).
-    pub(crate) fn queue_punch(&self, now: Now, vpn: IpAddr, reason: PunchReason) {
-        let mut q = self.punch_queue.lock();
+    pub(crate) fn queue_punch(
+        &self,
+        ctl: &mut Control,
+        now: Now,
+        vpn: IpAddr,
+        reason: PunchReason,
+    ) {
+        let _ = now;
+        let q = &mut ctl.punch_queue;
         if !q.iter().any(|(v, _)| *v == vpn) {
             q.push((vpn, reason));
+            ctl.deadline_moved();
         }
-        drop(q);
-        self.wake_at(now.mono);
     }
 
     /// Sends a punch request containing our local candidates to `vpn` over the
@@ -43,7 +49,10 @@ impl Node {
         reason: PunchReason,
         out: &mut dyn Transmit,
     ) {
-        let Some(hi) = self.hostmap.by_vpn_addr(vpn) else {
+        let Some(hid) = ctl.hostmap.by_vpn_addr(vpn) else {
+            return;
+        };
+        let Some(hi) = ctl.hostmap.get(hid) else {
             return;
         };
         // Lighthouses have static addresses (no NAT to punch); restricted
@@ -53,13 +62,16 @@ impl Node {
         {
             return;
         }
+        let vpn_addrs = hi.vpn_addrs.clone();
         let mut body = Vec::new();
         crate::codec::encode_cands(&mut body, &ctl.lighthouse.own_candidates());
         let msg = Msg::new(Inner::Punch, &body);
         let mut buf = Vec::new();
-        let snap = hi.path.load();
+        let Some(snap) = ctl.snap_of(hid) else {
+            return;
+        };
         let (mut direct, mut relayed) = (false, false);
-        let relay = self.some_relay(&hi, &snap, now.mono);
+        let relay = self.some_relay(ctl, &vpn_addrs, &snap, now.mono);
         // Anti-amplification: a direct remote that has not answered since we
         // moved to it gets no punch request (it carries our candidates); the
         // relay does.
@@ -68,19 +80,21 @@ impl Node {
             match to {
                 Route::To(a) => {
                     let to = Some(Remote::Direct(a));
-                    direct = self.send_to(now, &hi, &snap, to, msg, &mut buf, out);
+                    direct = self.send_to(ctl, now, hid, &snap, to, msg, &mut buf, out);
                 }
                 Route::Relay(r) => {
                     let to = Some(Remote::Relay(r));
-                    relayed = self.send_to(now, &hi, &snap, to, msg, &mut buf, out);
+                    relayed = self.send_to(ctl, now, hid, &snap, to, msg, &mut buf, out);
                 }
                 Route::Nowhere => {}
             }
         }
         if direct || relayed {
-            super::inc(&self.stats.punch_requests);
+            ctl.stats.punch_requests += 1;
         }
-        tracing::debug!(peer = %hi.peer(), ?reason, direct, relayed, "asked the peer to punch");
+        if let Some(hi) = ctl.hostmap.get(hid) {
+            tracing::debug!(peer = %hi.peer(), ?reason, direct, relayed, "asked the peer to punch");
+        }
     }
 
     /// Delivers `event` to every primary tunnel's path machine, including lighthouses.
@@ -91,8 +105,8 @@ impl Node {
         out: &mut dyn Transmit,
         event: super::path::Event,
     ) {
-        for hi in self.hostmap.primaries() {
-            self.path_event(Some(&mut *ctl), now, &hi, out, event);
+        for hi in ctl.hostmap.primaries() {
+            self.path_event(ctl, now, hi, out, event);
         }
     }
 }

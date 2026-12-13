@@ -1,5 +1,5 @@
 //! Session lifecycle invariant checker. `S` identifies a session as agreed by
-//! both endpoints (model ID or `(initiator_index, responder_index)` pair).
+//! both endpoints (model ID, or the indexes and a handshake fingerprint).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;

@@ -16,10 +16,11 @@ ipnet = { workspace = true, features = ["serde"] }
 # FIPS 203 ML-KEM-768, pinned: called through `mlkem768::portable` (formally
 # verified), pure Rust with no C toolchain, so Android and every target build alike.
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem768"] }
-parking_lot.workspace = true
+parking_lot = { workspace = true, features = ["arc_lock", "send_guard"] }
 rand = "0.9"
 regex = "1.13.1"
 ring.workspace = true
+rustc-hash = "2.1.4"
 serde.workspace = true
 serde_path_to_error = "0.1.20"
 sha2 = "0.10"

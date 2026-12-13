@@ -75,9 +75,26 @@ struct Built {
     serial: u32,
 }
 
+/// A resolver follows reloads through the same read-only directory as
+/// packet workers. One load supplies the book, PKI and alias together.
+#[derive(Clone)]
+pub struct DnsSource(Arc<ArcSwap<crate::node::KeyTable>>);
+
+impl DnsSource {
+    pub fn of(node: &mut Node) -> Self {
+        Self(node.key_table())
+    }
+
+    pub fn running(node: &crate::node::ControlLock) -> Self {
+        Self(node.table.clone())
+    }
+}
+
 /// The resolver for a running [`Node`]; safe to call from any thread.
 pub struct NodeDns {
-    node: Arc<Node>,
+    node: DnsSource,
+    /// Queries dropped by [`QUERY_RATE`].
+    limited: std::sync::atomic::AtomicU64,
     zone: Arc<Zone>,
     index: ArcSwap<Index>,
     built: Mutex<Built>,
@@ -85,9 +102,10 @@ pub struct NodeDns {
 }
 
 impl NodeDns {
-    pub fn new(node: Arc<Node>, cfg: &DnsConfig) -> NodeDns {
+    pub fn new(node: DnsSource, cfg: &DnsConfig) -> NodeDns {
         let d = NodeDns {
             node,
+            limited: Default::default(),
             zone: Arc::new(Zone::from_config(cfg)),
             index: ArcSwap::from_pointee(Index::default()),
             built: Mutex::new(Built {
@@ -102,6 +120,11 @@ impl NodeDns {
         };
         d.refresh(Now::system());
         d
+    }
+
+    /// Queries dropped by [`QUERY_RATE`] so far.
+    pub fn limited(&self) -> u64 {
+        self.limited.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn zone(&self) -> Arc<Zone> {
@@ -119,9 +142,10 @@ impl NodeDns {
     /// periodically (~1s).
     pub fn refresh(&self, now: Now) {
         let mut b = self.built.lock();
-        let book = self.node.book_snapshot();
-        let pki = self.node.pki();
-        let synced = self.node.book_synced();
+        let table = self.node.0.load();
+        let book = table.book.clone();
+        let pki = table.env.pki.state.clone();
+        let synced = table.synced;
         let unix = now.unix_secs();
         if b.book.as_ref().is_some_and(|x| Arc::ptr_eq(x, &book))
             && b.pki.as_ref().is_some_and(|p| Arc::ptr_eq(p, &pki))
@@ -155,7 +179,7 @@ impl NodeDns {
             .map_or(u64::MAX, |t| u64::try_from(t).unwrap_or(u64::MAX));
         // Without our own alias on the TUN, alias AAAA answers (ours or a
         // peer's) would send IPv6 out the underlay instead of the tunnel.
-        let local_alias = self.node.local_alias();
+        let local_alias = table.env.tun_settings.alias;
         let peers = winners.into_iter().map(|e| {
             let mut addrs = vec![e.addr()];
             if local_alias.is_some() {
@@ -205,8 +229,8 @@ impl NodeDns {
         out: &mut Vec<u8>,
     ) -> Handled {
         if !self.clients.lock().check(now.mono, client) {
-            let c = &self.node.stats.dns_queries_limited;
-            c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.limited
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Handled::Ignore;
         }
         self.refresh(now);

@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::time::Duration;
 
 use ipnet::IpNet;
 
-use super::{HEADROOM, Node, TAILROOM, Transmit, Worker};
+use super::datapath::{self, Lane, Reach, TunIn};
+use super::released;
+use super::{HEADROOM, KeyTable, Node, TAILROOM, Transmit};
 use crate::cert::Certificate;
 use crate::cert::test_helpers::{TestCa, new_test_ca_derived, try_new_test_cert};
 use crate::config::{self, Config};
@@ -207,8 +208,7 @@ impl Ca {
 
 pub struct SimNode {
     pub name: String,
-    pub node: Arc<Node>,
-    pub worker: Worker,
+    pub node: Node,
     /// Current underlay address; mutate to simulate roaming or NAT rebinding.
     pub addr: SocketAddr,
     /// Additional interface addresses ([`Sim::add_alias`]).
@@ -238,6 +238,8 @@ impl SimNode {
 }
 
 pub type DropFn = Box<dyn FnMut(&Datagram) -> bool>;
+/// A drop rule that also sees one node's live state.
+pub type DropNodeFn = Box<dyn FnMut(&Node, &Datagram) -> bool>;
 
 /// Simulated NAT router in front of one node.
 ///
@@ -287,12 +289,190 @@ impl Nat {
     }
 }
 
+/// A step run at a relay's seam ([`Sim::at_relay_seam`]).
+pub type SeamStep = Box<dyn FnOnce(&mut Sim)>;
+
+/// A driver's reach on a sim node ([`Reach`]): the node itself, with the
+/// table its lane classifies against.
+pub(crate) struct Direct<'n> {
+    node: &'n mut Node,
+    table: std::sync::Arc<KeyTable>,
+    /// Where released work waits for a later event ([`Sim::hold_released`]).
+    stash: Option<&'n mut Vec<released::Job>>,
+    /// Where relayed packets wait for a later event ([`Sim::hold_relays`]).
+    relays: Option<&'n mut Vec<datapath::HeldRelay>>,
+}
+
+impl<'n> Direct<'n> {
+    pub(crate) fn new(node: &'n mut Node, table: std::sync::Arc<KeyTable>) -> Direct<'n> {
+        // As a driver's control guard does at the end of each step.
+        node.release_cells();
+        Direct {
+            node,
+            table,
+            stash: None,
+            relays: None,
+        }
+    }
+
+    /// [`Direct::new`], its released work left in `stash`.
+    fn holding(
+        node: &'n mut Node,
+        table: std::sync::Arc<KeyTable>,
+        stash: Option<&'n mut Vec<released::Job>>,
+        relays: Option<&'n mut Vec<datapath::HeldRelay>>,
+    ) -> Direct<'n> {
+        Direct {
+            stash,
+            relays,
+            ..Direct::new(node, table)
+        }
+    }
+}
+
+/// A control step on a sim node: its cells released at the end, and how
+/// long it held the node recorded ([`take_holds`]).
+pub(crate) struct Held<'a>(&'a mut Node, std::time::Instant);
+
+thread_local! {
+    static HOLDS: std::cell::RefCell<Vec<Duration>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// How long each control step of the driver held a node, since the last
+/// call (a measurement's).
+pub(crate) fn take_holds() -> Vec<Duration> {
+    HOLDS.with(|h| std::mem::take(&mut *h.borrow_mut()))
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Node;
+    fn deref(&self) -> &Node {
+        self.0
+    }
+}
+
+impl std::ops::DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Node {
+        self.0
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        super::released::witness::exit();
+        self.0.release_cells();
+        let t = self.1.elapsed();
+        HOLDS.with(|h| h.borrow_mut().push(t));
+    }
+}
+
+impl Reach for Direct<'_> {
+    type Held<'a>
+        = Held<'a>
+    where
+        Self: 'a;
+    fn table(&self) -> std::sync::Arc<KeyTable> {
+        self.table.clone()
+    }
+    fn hold(&mut self) -> Held<'_> {
+        super::released::witness::enter();
+        Held(self.node, std::time::Instant::now())
+    }
+    fn bump(held: &mut Held<'_>) {
+        held.0.release_cells();
+        // One hold ends, another starts.
+        let t = std::mem::replace(&mut held.1, std::time::Instant::now()).elapsed();
+        HOLDS.with(|h| h.borrow_mut().push(t));
+    }
+    fn wake(&self) {}
+    fn hold_relays<'b>(
+        &mut self,
+        table: &std::sync::Arc<KeyTable>,
+        relays: Vec<datapath::Relay<'b>>,
+    ) -> Vec<datapath::Relay<'b>> {
+        match &mut self.relays {
+            Some(h) => {
+                h.extend(
+                    relays
+                        .into_iter()
+                        .map(|r| datapath::HeldRelay::new(table, r)),
+                );
+                Vec::new()
+            }
+            None => relays,
+        }
+    }
+    fn defer(&mut self, mut jobs: Vec<released::Job>) -> Vec<released::Job> {
+        match &mut self.stash {
+            Some(s) => {
+                s.append(&mut jobs);
+                Vec::new()
+            }
+            None => jobs,
+        }
+    }
+}
+
+/// Held batches ([`Sim::seams`]): a datagram classified against the table
+/// a node had published when it first arrived, and committed later, after
+/// other steps ran. A table is immutable and classification depends on
+/// nothing else, so classifying the datagram against that table now is
+/// exactly classifying it then and committing it now.
+#[derive(Default)]
+pub struct Seams {
+    /// Each node's tables of the last `held`, newest last, with when each
+    /// was published.
+    tables: HashMap<usize, VecDeque<(Instant, std::sync::Arc<KeyTable>)>>,
+    /// Datagrams held since a time (by their bytes).
+    held: HashMap<Vec<u8>, Instant>,
+}
+
+/// How long a [`Seams`] keeps a table.
+const KEEP: std::time::Duration = std::time::Duration::from_secs(60);
+
+impl Seams {
+    /// `data` arrives next as a batch read at `since` (a late copy).
+    pub fn hold(&mut self, data: Vec<u8>, since: Instant) {
+        self.held.insert(data, since);
+    }
+
+    /// The table node `i` classifies `data` against at `now`: `current`,
+    /// or for a held datagram the one current when it was read.
+    fn pick(
+        &mut self,
+        i: usize,
+        now: Instant,
+        current: std::sync::Arc<KeyTable>,
+        data: &[u8],
+    ) -> std::sync::Arc<KeyTable> {
+        let ring = self.tables.entry(i).or_default();
+        if ring
+            .back()
+            .is_none_or(|(_, t)| !std::sync::Arc::ptr_eq(t, &current))
+        {
+            ring.push_back((now, current.clone()));
+        }
+        while ring.len() > 1 && ring[1].0 + KEEP < now {
+            ring.pop_front();
+        }
+        let Some(since) = self.held.remove(data) else {
+            return current;
+        };
+        ring.iter()
+            .rev()
+            .find(|(at, _)| *at <= since)
+            .map_or(current, |(_, t)| t.clone())
+    }
+}
+
 pub struct Sim {
     pub now: Now,
     start: Instant,
     pub nodes: Vec<SimNode>,
     pub queue: VecDeque<Datagram>,
     pub drop_fn: Option<DropFn>,
+    /// A drop rule judged against node `.0`'s state.
+    pub drop_node_fn: Option<(usize, DropNodeFn)>,
     pub delivered: usize,
     pub dropped: usize,
     pub nats: Vec<Nat>,
@@ -300,6 +480,38 @@ pub struct Sim {
     next_underlay: u8,
     next_port: u16,
     asleep: Option<usize>,
+    /// Nodes replaced by [`Sim::rebuild`], retired.
+    pub retired: Vec<Node>,
+    /// Classify node `.0`'s inbound datagrams against this table instead
+    /// of its current one: a worker's stale snapshot.
+    pub stale: Option<(usize, std::sync::Arc<KeyTable>)>,
+    /// Classify held datagrams against the table of when they were read
+    /// ([`Seams`]).
+    pub seams: Option<Seams>,
+    /// Leave each node's released public-key work ([`super::released`])
+    /// for its next event (other events run between the release and the
+    /// commit, as on other threads).
+    pub hold_released: bool,
+    /// The work so left, by node.
+    stashed: HashMap<usize, Vec<released::Job>>,
+    /// Leave each node's relayed packets between the sender's cell and the
+    /// destination's for its next event (other events run between, as on
+    /// other threads).
+    pub hold_relays: bool,
+    /// The packets so left, by node.
+    held_relays: HashMap<usize, Vec<datapath::HeldRelay>>,
+    /// Run once, at the next seam where a node holds relayed packets:
+    /// between the sender's cell and the destination's (the packets go on
+    /// right after).
+    pub at_relay_seam: Option<SeamStep>,
+    /// Datagrams classification dropped as junk.
+    pub junked: usize,
+    /// Datagrams classification opened before the node saw them.
+    pub opened: usize,
+    /// Data steps handed to the node (not local to their peer).
+    pub handed: usize,
+    /// Session packets handed to the node, by node.
+    pub handed_in: HashMap<usize, usize>,
 }
 
 /// Default PSK (32 bytes of `0x5a`) added by [`node_cfg`] unless `extra` defines `[psk]`.
@@ -327,6 +539,7 @@ impl Sim {
             nodes: Vec::new(),
             queue: VecDeque::new(),
             drop_fn: None,
+            drop_node_fn: None,
             delivered: 0,
             dropped: 0,
             nats: Vec::new(),
@@ -334,6 +547,18 @@ impl Sim {
             next_underlay: 1,
             next_port: 40_000,
             asleep: None,
+            retired: Vec::new(),
+            stale: None,
+            seams: None,
+            hold_released: false,
+            stashed: HashMap::new(),
+            hold_relays: false,
+            held_relays: HashMap::new(),
+            at_relay_seam: None,
+            junked: 0,
+            opened: 0,
+            handed: 0,
+            handed_in: HashMap::new(),
         }
     }
 
@@ -359,17 +584,14 @@ impl Sim {
         addr: SocketAddr,
     ) -> usize {
         let cfg = cfg.clone();
-        let node = Arc::new(
-            Node::new(&cfg, &material, self.now).unwrap_or_else(|e| panic!("node {name}: {e}")),
-        );
+        let mut node =
+            Node::new(&cfg, &material, self.now).unwrap_or_else(|e| panic!("node {name}: {e}"));
         node.set_listen_port(addr.port());
         node.set_local_addrs(vec![addr.ip()]);
-        let worker = node.new_worker();
         let vpn = node.vpn_addrs()[0];
         self.nodes.push(SimNode {
             name: name.to_string(),
             node,
-            worker,
             addr,
             aliases: Vec::new(),
             alias_prefixes: Vec::new(),
@@ -386,15 +608,17 @@ impl Sim {
     pub fn restart(&mut self, i: usize) {
         crate::wiretap::set_node(i);
         let n = &self.nodes[i];
-        let node = Arc::new(Node::new(&n.cfg, &n.material, self.now).unwrap());
+        let mut node = Node::new(&n.cfg, &n.material, self.now).unwrap();
         node.set_listen_port(n.addr.port());
         node.set_local_interfaces(n.interfaces());
-        let worker = node.new_worker();
         let n = &mut self.nodes[i];
         n.node = node;
-        n.worker = worker;
         n.out = Sink::default();
         n.tun_rx.clear();
+        // A restart is a new process: no worker holds the old tables.
+        if let Some(s) = &mut self.seams {
+            s.tables.remove(&i);
+        }
     }
 
     /// Simulates a config reload: builds the new node, inherits state, shuts down the old one, and ticks.
@@ -404,18 +628,21 @@ impl Sim {
         cfg: &Config,
         material: PkiMaterial,
     ) -> Result<(), super::NodeError> {
-        let node = Arc::new(Node::new(cfg, &material, self.now)?);
-        node.inherit(&self.nodes[i].node, self.now);
+        let mut node = Node::new(cfg, &material, self.now)?;
+        // As the driver does: retire the old node, then inherit from it.
+        self.nodes[i].node.shutdown();
+        node.inherit(&mut self.nodes[i].node, self.now);
         let n = &self.nodes[i];
         node.set_listen_port(n.addr.port());
         node.set_local_interfaces(n.interfaces());
-        let worker = node.new_worker();
         let n = &mut self.nodes[i];
         crate::wiretap::set_node(i);
-        n.node.shutdown();
         n.vpn = node.vpn_addrs()[0];
-        n.node = node;
-        n.worker = worker;
+        let mut old = std::mem::replace(&mut n.node, node);
+        // As the driver's control guard does at the end of the swap.
+        old.release_cells();
+        self.retired.push(old);
+        let n = &mut self.nodes[i];
         n.cfg = cfg.clone();
         n.material = material;
         n.out = Sink::default();
@@ -527,7 +754,7 @@ impl Sim {
             addr
         };
         if tell {
-            let n = &self.nodes[i];
+            let n = &mut self.nodes[i];
             n.node.set_local_interfaces(n.interfaces());
             self.network_changed(i);
         }
@@ -600,6 +827,9 @@ impl Sim {
     }
 
     fn flush(&mut self, i: usize) {
+        // Work its steps left for the released lock, as its driver (or its
+        // timer, woken for a command's) runs it.
+        self.finish_released(i);
         let n = &mut self.nodes[i];
         let mut nat = self.nats.iter_mut().find(|n| n.node == i);
         for (dst, data) in std::mem::take(&mut n.out.udp) {
@@ -639,6 +869,12 @@ impl Sim {
             self.dropped += 1;
             return true;
         }
+        if let Some((i, f)) = self.drop_node_fn.as_mut()
+            && f(&self.nodes[*i].node, &d)
+        {
+            self.dropped += 1;
+            return true;
+        }
         let now = self.now.mono;
         let i = if let Some(nat) = self.nats.iter().find(|n| n.receives(now, d.src, d.dst)) {
             if !nat.loose && !nat.admits(now, d.src) {
@@ -663,15 +899,115 @@ impl Sim {
             self.dropped += 1;
             return true;
         }
-        let now = self.now;
         let mut data = d.data;
-        let n = &mut self.nodes[i];
-        let _span = tracing::debug_span!("node", n = %n.name, t = %crate::logging::Dur(self.now.mono - self.start)).entered();
-        crate::wiretap::set_node(i);
-        n.worker.handle_udp(now, d.src, &mut data, &mut n.out);
+        self.receive(i, d.src, &mut data);
         self.delivered += 1;
         self.flush(i);
         true
+    }
+
+    /// Runs node `i`'s released public-key work ([`super::released`]) as
+    /// its driver does after a control step: with no lock held, then each
+    /// result committed under one.
+    pub fn finish_released(&mut self, i: usize) {
+        let n = &mut self.nodes[i];
+        let jobs = n.node.take_released();
+        if self.hold_released {
+            self.stashed.entry(i).or_default().extend(jobs);
+            return;
+        }
+        self.commit_released(i, jobs);
+    }
+
+    /// Takes node `i`'s released work left for a later event (a test that
+    /// orders the commits itself).
+    pub(crate) fn take_stash(&mut self, i: usize) -> Vec<released::Job> {
+        self.stashed.remove(&i).unwrap_or_default()
+    }
+
+    /// Leaves `jobs` for node `i`'s next event.
+    pub(crate) fn put_stash(&mut self, i: usize, jobs: Vec<released::Job>) {
+        self.stashed.entry(i).or_default().extend(jobs);
+    }
+
+    /// Runs and commits node `i`'s released work left for a later event.
+    pub fn run_stashed(&mut self, i: usize) {
+        let relays = self.held_relays.remove(&i).unwrap_or_default();
+        let jobs = self.stashed.remove(&i).unwrap_or_default();
+        if jobs.is_empty() && relays.is_empty() {
+            return;
+        }
+        let now = self.now;
+        // As a driver's control guard does at the end of each step (a
+        // test's step on the node may have held cells).
+        self.nodes[i].node.release_cells();
+        for mut h in relays {
+            crate::wiretap::set_node(i);
+            let mut lane = Lane::detached(h.table());
+            datapath::forward_held(&mut h, &mut lane, now, &mut self.nodes[i].out);
+            self.lane_done(i, lane);
+        }
+        self.commit_released(i, jobs);
+        self.flush(i);
+    }
+
+    fn commit_released(&mut self, i: usize, jobs: Vec<released::Job>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let now = self.now;
+        let n = &mut self.nodes[i];
+        crate::wiretap::set_node(i);
+        let table = n.node.key_table().load_full();
+        // What the commits plan in turn waits again, if work is held.
+        let stash = self
+            .hold_released
+            .then(|| self.stashed.entry(i).or_default());
+        let mut reach = Direct::holding(&mut n.node, table, stash, None);
+        let done: Vec<_> = jobs.into_iter().map(released::Job::run).collect();
+        let next = {
+            let mut g = reach.hold();
+            for d in done {
+                g.commit_released(now, d, &mut n.out);
+            }
+            g.handle_queued(now, &mut n.out);
+            g.take_released()
+        };
+        datapath::run_released(&mut reach, now, next, &mut n.out);
+    }
+
+    /// Hands node `i` one datagram from `src` as its driver would
+    /// ([`datapath::udp`]), leaving what it emits in its sink.
+    pub fn receive(&mut self, i: usize, src: SocketAddr, data: &mut [u8]) {
+        self.run_stashed(i);
+        let now = self.now;
+        let n = &mut self.nodes[i];
+        let _span = tracing::debug_span!("node", n = %n.name, t = %crate::logging::Dur(self.now.mono - self.start)).entered();
+        crate::wiretap::set_node(i);
+        let table = match &self.stale {
+            Some((j, t)) if *j == i => t.clone(),
+            _ => n.node.key_table().load_full(),
+        };
+        let table = match &mut self.seams {
+            Some(s) => s.pick(i, now.mono, table, data),
+            None => table,
+        };
+        let mut lane = Lane::detached(&table);
+        let stash = self
+            .hold_released
+            .then(|| self.stashed.entry(i).or_default());
+        let relays = self
+            .hold_relays
+            .then(|| self.held_relays.entry(i).or_default());
+        let reach = Direct::holding(&mut n.node, table, stash, relays);
+        datapath::udp(reach, &mut lane, now, vec![(src, data)], &mut n.out);
+        self.lane_done(i, lane);
+        if self.held_relays.get(&i).is_some_and(|h| !h.is_empty())
+            && let Some(f) = self.at_relay_seam.take()
+        {
+            f(self);
+            self.run_stashed(i);
+        }
     }
 
     /// Suspends node `i` for `total` (skips timers and drops inbound traffic while advancing the clock).
@@ -694,13 +1030,27 @@ impl Sim {
             if self.asleep == Some(i) {
                 continue;
             }
+            self.run_stashed(i);
             let n = &mut self.nodes[i];
             if n.node.poll_timeout().is_some_and(|t| t <= self.now.mono) {
                 let _span = tracing::debug_span!("node", n = %n.name, t = %crate::logging::Dur(self.now.mono - self.start)).entered();
                 crate::wiretap::set_node(i);
-                n.node.handle_timeout(self.now, &mut n.out);
+                // As the driver's timer does: a hold per chunk of due work
+                // (a deaf socket left for the test to see, as a driver acts
+                // on it).
+                loop {
+                    let t = n.node.timer_step(self.now, &mut n.out);
+                    n.node.release_cells();
+                    n.node.ctl.deaf |= t.deaf;
+                    if !t.more {
+                        break;
+                    }
+                }
                 self.flush(i);
             }
+            // As a driver's timer does: every later packet step then checks
+            // that it reports any deadline it brings earlier.
+            self.nodes[i].node.arm_timeout();
         }
         self.run();
     }
@@ -727,6 +1077,7 @@ impl Sim {
     }
 
     pub fn send_tun(&mut self, i: usize, packet: &[u8]) {
+        self.run_stashed(i);
         // Leave trailing room for short-packet padding, matching driver buffers.
         let room = crate::obfs::DataPad::MAX;
         let mut buf = vec![0u8; HEADROOM + packet.len() + room + TAILROOM];
@@ -735,8 +1086,21 @@ impl Sim {
         let n = &mut self.nodes[i];
         let _span = tracing::debug_span!("node", n = %n.name, t = %crate::logging::Dur(self.now.mono - self.start)).entered();
         crate::wiretap::set_node(i);
-        n.worker
-            .handle_tun(now, &mut buf, HEADROOM, packet.len(), &mut n.out);
+        let table = n.node.key_table().load_full();
+        let mut lane = Lane::detached(&table);
+        let reads = [TunIn::Packet {
+            buf: &mut buf,
+            len: packet.len(),
+        }];
+        let stash = self
+            .hold_released
+            .then(|| self.stashed.entry(i).or_default());
+        let relays = self
+            .hold_relays
+            .then(|| self.held_relays.entry(i).or_default());
+        let reach = Direct::holding(&mut n.node, table, stash, relays);
+        datapath::tun(reach, &mut lane, now, reads, &mut n.out);
+        self.lane_done(i, lane);
         self.flush(i);
         self.run();
     }
@@ -747,43 +1111,72 @@ impl Sim {
         packet: &[u8],
         sp: crate::packet::gso::Superpacket,
     ) {
-        let segs = crate::packet::gso::Segmenter::new(packet, sp).expect("valid superpacket");
+        crate::packet::gso::Segmenter::new(packet, sp).expect("valid superpacket");
+        self.run_stashed(i);
         let now = self.now;
         let n = &mut self.nodes[i];
         crate::wiretap::set_node(i);
-        n.worker.handle_tun_segments(now, &segs, &mut n.out);
+        let table = n.node.key_table().load_full();
+        let mut lane = Lane::detached(&table);
+        let reads = [TunIn::Super { packet, sp }];
+        let stash = self
+            .hold_released
+            .then(|| self.stashed.entry(i).or_default());
+        let relays = self
+            .hold_relays
+            .then(|| self.held_relays.entry(i).or_default());
+        let reach = Direct::holding(&mut n.node, table, stash, relays);
+        datapath::tun(reach, &mut lane, now, reads, &mut n.out);
+        self.lane_done(i, lane);
         self.flush(i);
         self.run();
     }
 
-    pub fn with_node<R>(&mut self, i: usize, f: impl FnOnce(&Arc<Node>, Now, &mut Sink) -> R) -> R {
+    /// What a driver does after a data step: the timer, woken for the
+    /// hints the step posted, applies them; the lane's counters go to the
+    /// node, and its witnesses to the sim.
+    fn lane_done(&mut self, i: usize, lane: Lane) {
+        let n = &mut self.nodes[i];
+        n.node.apply_posted_hints(self.now, &mut n.out);
+        n.node.add_stats(&lane.stats);
+        self.junked += lane.seen.junked;
+        self.opened += lane.seen.opened;
+        self.handed += lane.seen.handed + lane.seen.tun_handed;
+        *self.handed_in.entry(i).or_default() += lane.seen.handed;
+    }
+
+    pub fn with_node<R>(&mut self, i: usize, f: impl FnOnce(&mut Node, Now, &mut Sink) -> R) -> R {
         let now = self.now;
         let n = &mut self.nodes[i];
         let span = tracing::debug_span!("node", n = %n.name, t = %crate::logging::Dur(self.now.mono - self.start)).entered();
         crate::wiretap::set_node(i);
-        let r = f(&n.node, now, &mut n.out);
+        let r = f(&mut n.node, now, &mut n.out);
         drop(span);
         self.flush(i);
         self.run();
         r
     }
 
-    pub fn node(&self, i: usize) -> &Arc<Node> {
+    pub fn node(&self, i: usize) -> &Node {
         &self.nodes[i].node
+    }
+
+    pub fn node_mut(&mut self, i: usize) -> &mut Node {
+        &mut self.nodes[i].node
     }
 
     pub fn tunnel(&self, a: usize, b: usize) -> bool {
         let vpn = self.nodes[b].vpn;
-        self.nodes[a].node.hostmap.by_vpn_addr(vpn).is_some()
+        self.nodes[a].node.hostmap().by_vpn_addr(vpn).is_some()
     }
 
     pub fn leads(&self, a: usize, b: usize) -> bool {
-        let hi = self.nodes[a]
-            .node
-            .hostmap
+        let n = &self.nodes[a].node;
+        let hi = n
+            .hostmap()
             .by_vpn_addr(self.nodes[b].vpn)
             .expect("a tunnel");
-        hi.with_path(|m| m.leads()).expect("a path")
+        n.env.with_path(&n.ctl, hi, |m| m.leads()).expect("a path")
     }
 
     pub fn ping_pong(&mut self, a: usize, b: usize, sport: u16, dport: u16) -> bool {

@@ -3,7 +3,6 @@
 use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::sim::{Ca, Datagram, Sim, node_cfg, udp_packet};
@@ -53,7 +52,7 @@ fn data_padding() {
         for d in seen.borrow().iter().filter(|d| d.dst == addr) {
             let mut buf = d.data.clone();
             let idx = sim.node(to).unmask_index(&mut buf);
-            let hi = sim.node(to).hostmap.by_index(idx).expect("a session");
+            let hi = sim.node(to).hostmap().by_index(idx).expect("a session");
             let (_, plain) = hi.cs.peek(&mut buf).expect("authentic");
             if let Some(n) = crate::packet::ip_len(plain) {
                 assert!(plain[n..].iter().all(|b| *b == 0));
@@ -88,7 +87,7 @@ fn indexes_are_always_masked() {
         let (ip_a, ip_b) = (ip("10.0.0.1"), ip("10.0.0.2"));
         for (to, from_ip) in [(a, ip_b), (b, ip_a)] {
             let node = sim.node(to);
-            let index = node.hostmap.by_vpn_addr(from_ip).unwrap().local_index;
+            let index = node.hostmap().session_by_vpn(from_ip).unwrap().local_index;
             let addr = sim.nodes[to].addr;
             let datagrams: Vec<Vec<u8>> = seen
                 .borrow()
@@ -119,7 +118,6 @@ fn tap(sim: &mut Sim) -> Rc<RefCell<Vec<Datagram>>> {
 fn reserved_inner_types_are_dropped() {
     let (mut sim, a, b) = pair("");
     assert!(sim.ping_pong(a, b, 1, 2));
-    let hi = sim.node(a).hostmap.by_vpn_addr(ip("10.0.0.2")).unwrap();
     let mut probes: Vec<Vec<u8>> = [0x00u8, 0x07, 0x10, 0x3f, 0x50, 0x7f, 0x80, 0xff]
         .iter()
         .map(|&t| {
@@ -130,26 +128,26 @@ fn reserved_inner_types_are_dropped() {
         .collect();
     probes.push(vec![0x01, 0x00, 0x40, 1, 1]);
     probes.push(vec![0x05, 0xff, 0xff]);
-    let before = sim.node(b).stats.rx_invalid.load(Ordering::Relaxed);
-    let now = sim.now;
+    let before = sim.node(b).stats().rx_invalid;
+
     for p in &probes {
-        let c = hi.cs.next_message_counter().unwrap();
+        let (keys, remote_index, c) = {
+            let h = sim.node_mut(a).session_mut(ip("10.0.0.2")).unwrap();
+            let c = h.cs.next_message_counter().unwrap();
+            (h.cs.keys().clone(), h.remote_index, c)
+        };
         let mut buf = vec![0u8; HEADER_LEN + p.len() + 16];
         buf[HEADER_LEN..HEADER_LEN + p.len()].copy_from_slice(p);
-        let n = hi
-            .cs
-            .seal(hi.remote_index, c, 0, Default::default(), &mut buf, p.len())
+        let n = keys
+            .seal(remote_index, c, 0, Default::default(), &mut buf, p.len())
             .unwrap();
         let from = sim.nodes[a].addr;
+        sim.receive(b, from, &mut buf[..n]);
         let n2 = &mut sim.nodes[b];
-        n2.worker.handle_udp(now, from, &mut buf[..n], &mut n2.out);
         assert!(n2.out.udp.is_empty(), "answered {:#x}", p[0]);
         assert!(n2.out.tun.is_empty());
     }
-    assert_eq!(
-        sim.node(b).stats.rx_invalid.load(Ordering::Relaxed),
-        before + probes.len() as u64
-    );
+    assert_eq!(sim.node(b).stats().rx_invalid, before + probes.len() as u64);
     assert!(sim.ping_pong(a, b, 3, 4));
 }
 
@@ -201,7 +199,7 @@ fn junk_before_message_1() {
             assert!((20..=80).contains(&d.data.len()));
         }
     }
-    let junk = sim.node(b).stats.rx_junk.load(Ordering::Relaxed);
+    let junk = sim.node(b).stats().rx_junk;
     assert_eq!(junk, 6, "junk dropped as junk");
     assert!(sim.tunnel(a, b));
 }
@@ -345,9 +343,12 @@ fn junk_before_a_relayed_packet_on_new_sockets() {
     sim.send_tun(a, &p);
     sim.advance(Duration::from_secs(5), ms(100));
     assert!(sim.ping_pong(a, b, 1, 2));
-    let hi = sim.node(a).hostmap.by_vpn_addr(ip("10.0.0.2")).unwrap();
+    let hi = sim.node(a).hostmap().by_vpn_addr(ip("10.0.0.2")).unwrap();
     assert!(
-        matches!(hi.remote(), crate::node::path::Remote::Relay(_)),
+        matches!(
+            sim.node(a).remote_of(hi),
+            crate::node::path::Remote::Relay(_)
+        ),
         "relayed"
     );
     sim.advance(Duration::from_secs(3), ms(500));
@@ -373,23 +374,28 @@ fn junk_before_the_first_packet_after_silence() {
     );
     assert!(seen.borrow().is_empty(), "an idle tunnel is silent");
     sim.nodes[b].take_tun();
-    let rx_junk = sim.node(b).stats.rx_junk.load(Ordering::Relaxed);
+    let rx_junk = sim.node(b).stats().rx_junk;
     let p = udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"again");
     sim.send_tun(a, &p);
     sim.send_tun(a, &p);
-    assert_eq!(kinds(&sim, &seen.borrow(), a, b), vec![J, J, J, None, None]);
+    // The first packet after silence wakes the path machine: the driver
+    // finishes that work at the end of its control hold, so its probe goes
+    // out behind the junk and before the sealed data.
+    let probe = Some(Sent::PathProbe);
+    assert_eq!(
+        kinds(&sim, &seen.borrow(), a, b),
+        vec![J, J, J, probe, None, None]
+    );
     for g in seen.borrow().iter().take(3) {
         assert!((20..=80).contains(&g.data.len()));
     }
-    assert_eq!(
-        sim.node(b).stats.rx_junk.load(Ordering::Relaxed),
-        rx_junk + 3,
-        "dropped as junk"
-    );
+    assert_eq!(sim.node(b).stats().rx_junk, rx_junk + 3, "dropped as junk");
     assert_eq!(sim.nodes[b].take_tun(), vec![p.clone(), p]);
     let r = udp_packet(ip("10.0.0.2"), ip("10.0.0.1"), 2, 1, b"reply");
     sim.send_tun(b, &r);
-    assert_eq!(kinds(&sim, &seen.borrow(), b, a), vec![None]);
+    // b answered the probe (no junk: b's flow was not fresh).
+    let reply = Some(Sent::PathProbeReply);
+    assert_eq!(kinds(&sim, &seen.borrow(), b, a), vec![reply, None]);
 }
 
 #[test]
@@ -463,9 +469,9 @@ fn handshake_during_a_junk_flood() {
     }
     assert!(up, "the handshake got through");
     assert!(sim.tunnel(b, a));
-    let st = &sim.node(b).stats;
-    let limited = st.handshakes_rate_limited.load(Ordering::Relaxed);
-    let tried = st.handshakes_psk_rejected.load(Ordering::Relaxed);
+    let st = &sim.node(b).stats();
+    let limited = st.handshakes_rate_limited;
+    let tried = st.handshakes_psk_rejected;
     assert!(limited > 10_000, "{limited} rate limited");
     assert!(tried <= 2 * 4000 + 1000, "{tried} trials");
     assert!(sim.ping_pong(a, b, 3, 4));
@@ -524,7 +530,7 @@ fn many_hosts_behind_one_address() {
                     let mut buf = vec![0u8; super::HEADROOM + p.len() + super::TAILROOM];
                     buf[super::HEADROOM..super::HEADROOM + p.len()].copy_from_slice(&p);
                     let n = &mut sim.nodes[h];
-                    n.worker
+                    n.node
                         .handle_tun(now, &mut buf, super::HEADROOM, p.len(), &mut n.out);
                 }
                 for &h in &hosts {
@@ -539,19 +545,10 @@ fn many_hosts_behind_one_address() {
         let up = hosts.iter().filter(|&&h| sim.tunnel(h, l)).count();
         assert_eq!(up, n_hosts, "flood {with_flood}");
         if with_flood {
-            assert!(
-                sim.node(l)
-                    .stats
-                    .handshakes_rate_limited
-                    .load(Ordering::Relaxed)
-                    > 0
-            );
+            assert!(sim.node(l).stats().handshakes_rate_limited > 0);
         } else {
             assert_eq!(
-                sim.node(l)
-                    .stats
-                    .handshakes_rate_limited
-                    .load(Ordering::Relaxed),
+                sim.node(l).stats().handshakes_rate_limited,
                 0,
                 "no limit without pressure"
             );
@@ -575,7 +572,11 @@ fn observer_view_of_handshakes() {
                 _ => {}
             }
         }
-        let hi = sim.node(a).hostmap.by_vpn_addr(ip("10.0.0.2")).unwrap();
+        let hi = sim
+            .node(a)
+            .hostmap()
+            .session_by_vpn(ip("10.0.0.2"))
+            .unwrap();
         let a_addr = sim.nodes[a].addr;
         let mut shown = std::collections::HashSet::new();
         for d in seen

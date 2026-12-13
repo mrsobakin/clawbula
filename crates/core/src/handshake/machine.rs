@@ -210,6 +210,8 @@ impl Initiator {
         pad: Pad,
         mut fixed: Fixed,
     ) -> Result<(Initiator, Vec<u8>, Vec<u8>), HandshakeError> {
+        #[cfg(test)]
+        crate::node::released::witness::crypto("building message 1");
         let cert = &cred.cert;
         if cert.len() > wire::MAX_HANDSHAKE_CERT {
             return Err(HandshakeError::CertTooLarge(cert.len()));
@@ -305,6 +307,8 @@ impl Initiator {
     /// they came. Works on a copy, so a mismatched pair (halves of two
     /// replies) leaves the initiator ready for the genuine one.
     pub fn read_msg2(&self, p1: &[u8], p2: &[u8]) -> Result<Completed, HandshakeError> {
+        #[cfg(test)]
+        crate::node::released::witness::crypto("reading message 2");
         if self.part(p1) != Some(Part::P1) {
             return Err(HandshakeError::BadLength(p1.len()));
         }
@@ -356,6 +360,8 @@ impl HeadMac<'_> {
 
     /// Reads the head (DHs, payload).
     pub fn read(self) -> Result<Head, HandshakeError> {
+        #[cfg(test)]
+        crate::node::released::witness::crypto("reading a head");
         let mut plain = Vec::with_capacity(self.len);
         let hs = self
             .maced
@@ -486,6 +492,8 @@ impl Head {
     /// (FIPS 203 modulus check). Works on a copy, so a forged tail changes
     /// nothing.
     pub fn read_tail(&self, tail: &[u8]) -> Result<Msg1, HandshakeError> {
+        #[cfg(test)]
+        crate::node::released::witness::crypto("reading a tail");
         if wire::index(tail) != Some(self.tail_id())
             || !(HS_FLOOR..=HS_MAX).contains(&tail.len())
             || self.len + tail.len() < MSG1_PAIR_MIN
@@ -573,6 +581,8 @@ impl Msg1 {
         pad: Pad2,
         mut fixed: Fixed,
     ) -> Result<(Vec<u8>, Vec<u8>, Completed), HandshakeError> {
+        #[cfg(test)]
+        crate::node::released::witness::crypto("building message 2");
         let cert = &cred.cert;
         let (head, tail) = (self.head_len, self.tail_len);
         let cands = &cands[..cands.len().min(MAX_CANDS)];

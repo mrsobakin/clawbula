@@ -348,6 +348,7 @@ dependencies = [
  "rand 0.9.5",
  "regex",
  "ring",
+ "rustc-hash",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -405,6 +406,7 @@ dependencies = [
 name = "clawbula-net"
 version = "0.2.0"
 dependencies = [
+ "arc-swap",
  "clawbula-core",
  "ipnet",
  "libc",

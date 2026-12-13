@@ -7,6 +7,41 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static INDEX_SPACE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static FREED: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Draws local indexes from `1..=n` on this thread, the most recently freed
+/// first (`None`: all of them, at random), so a test sees indexes reused
+/// while tokens naming their old sessions are about.
+#[cfg(test)]
+pub(crate) fn index_space(n: Option<u32>) {
+    INDEX_SPACE.with(|s| s.set(n));
+    FREED.with(|f| f.borrow_mut().clear());
+}
+
+/// Local index `i` was freed (see [`index_space`]).
+#[cfg(test)]
+pub(crate) fn index_freed(i: u32) {
+    if INDEX_SPACE.with(|s| s.get().is_some()) {
+        FREED.with(|f| f.borrow_mut().push(i));
+    }
+}
+
+/// The freed indexes to try first, most recent first.
+#[cfg(test)]
+pub(crate) fn freed_indexes() -> Vec<u32> {
+    FREED.with(|f| f.borrow().iter().rev().copied().collect())
+}
+
+/// `i` folded into the test's index space.
+#[cfg(test)]
+pub(crate) fn fold_index(i: u32) -> u32 {
+    INDEX_SPACE.with(|s| s.get().map_or(i, |n| i % n + 1))
+}
+
 /// Sets or clears (`None`) the thread-local test RNG seed.
 #[cfg(test)]
 pub(crate) fn seed(seed: Option<u64>) {

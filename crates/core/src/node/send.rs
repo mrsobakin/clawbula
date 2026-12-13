@@ -1,18 +1,15 @@
 //! Outbound encryption and transmission helpers for control messages and the TUN fast path.
 
+use super::inside::Payload;
 use clawbula_machines::node::{self, Dest};
 use std::net::{IpAddr, SocketAddr};
-use std::ops::Range;
-use std::sync::Arc;
 
-use super::conn_state::REJECT_AFTER;
 use super::handshake_mgr::CachedPacket;
 use super::path::{Remote, Snapshot};
 use super::punch::IDLE_PUNCH_AFTER;
-use super::relay::{RELAY_HEAD, RelayCache};
-use super::session::{PeerTimers, Session};
-use super::settings::RuntimeSettings;
-use super::{Control, Node, Transmit, inc};
+use super::relay::RELAY_HEAD;
+use super::session::{PeerShared, Session};
+use super::{Control, Env, Transmit};
 use crate::crypto::TAG_LEN;
 use crate::obfs::{self, FRESH_FLOW_AFTER};
 use crate::packet::create_reject_packet;
@@ -145,27 +142,32 @@ impl<'a> Msg<'a> {
     }
 }
 
-impl Node {
-    /// Encrypts and sends `msg` on `hi` by `snap`, to `to` or else the
-    /// snapshot's remote: directly, or through the relay a relay path names.
-    /// Side-lane packets (probes, replies, punch requests) carry no
-    /// acknowledgement. Allocates a temporary buffer if `buf` is too small.
-    /// Returns true if a datagram was sent.
+impl Env {
+    /// Encrypts and sends `msg` on session `hid` by `snap`, to `to` or else
+    /// the snapshot's remote: directly, or through the relay a relay path
+    /// names. Side-lane packets (probes, replies, punch requests) carry no
+    /// acknowledgement. Grows `buf` if it is too small. Returns true if a
+    /// datagram was sent.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_to(
         &self,
+        ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
         snap: &Snapshot,
         to: Option<Remote>,
         msg: Msg<'_>,
-        buf: &mut [u8],
+        buf: &mut Vec<u8>,
         out: &mut dyn Transmit,
     ) -> bool {
+        let Some(hi) = ctl.hostmap.get(hid) else {
+            return false;
+        };
         if hi.expired(now.mono) {
             tracing::trace!(peer = %hi.peer(), local_index = hi.local_index, "session expired, dropping packet");
             return false;
         }
+        let vpn = hi.vpn_addrs[0];
         let target = to.unwrap_or_else(|| snap.remote());
         let kind = msg.kind.rule_kind();
         let dest = if target == snap.remote() {
@@ -175,88 +177,78 @@ impl Node {
         };
         let hop = match target {
             Remote::Direct(_) => None,
-            Remote::Relay(r) => match self.relay_hop(r, now.mono) {
+            Remote::Relay(r) => match self.relay_hop(ctl, r, now.mono) {
                 Some(h) => Some(h),
                 None => {
                     crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no session with the relay, dropping packets", peer = %hi.peer(), relay = %r);
-                    if let Some(data) = node::sent(kind, dest) {
-                        hi.timers.on_send(now.mono, data);
+                    if let Some(data) = node::sent(kind, dest)
+                        && let Some(sh) = ctl.shared_of_mut(hid)
+                    {
+                        sh.timers.on_send(now.mono, data);
                     }
-                    self.queue_relay_connect(now, r);
+                    self.queue_relay_connect(ctl, now, r);
                     return false;
                 }
             },
             Remote::None => {
                 crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no path for the tunnel, dropping packets", peer = %hi.peer());
-                if let Some(data) = node::sent(kind, Dest::Relay) {
-                    hi.timers.on_send(now.mono, data);
+                if let Some(data) = node::sent(kind, Dest::Relay)
+                    && let Some(sh) = ctl.shared_of_mut(hid)
+                {
+                    sh.timers.on_send(now.mono, data);
                 }
-                self.request_rehandshake(now, hi);
+                self.request_rehandshake(ctl, now, hid);
                 return false;
             }
         };
-        let mut tmp;
-        let buf = if buf.len() < msg.buf_len() {
-            tmp = vec![0u8; msg.buf_len()];
-            &mut tmp[..]
-        } else {
-            buf
-        };
+        if buf.len() < msg.buf_len() {
+            buf.resize(msg.buf_len(), 0);
+        }
         // Reserve leading space for the relay hop header when relaying.
         let base = if hop.is_some() { RELAY_HEAD } else { 0 };
-        let c = match hi.next_counter(snap.generation()) {
-            Ok(c) => c,
-            Err(c) => {
-                self.drop_exhausted(
-                    hi,
-                    c,
-                    "Dropping outbound packets, tunnel message counter is exhausted",
-                );
-                return false;
-            }
+        let Control { hostmap, stats, .. } = ctl;
+        let Some((hi, sh)) = hostmap.sp(hid) else {
+            return false;
         };
         let pkt = &mut buf[base..];
         let len = msg.write_plain(&mut pkt[HEADER_LEN..]);
-        self.mark_out(now, hi);
         let roams = kind.roams();
         // Only emit fresh-flow junk for non-probe traffic to a direct remote.
         let probe = matches!(kind, node::Kind::Probe | node::Kind::ProbeReply);
         let fresh = dest == Dest::Remote
             && !probe
             && hop.is_none()
-            && hi
+            && sh
                 .timers
                 .fresh_flow(now.mono, FRESH_FLOW_AFTER, out.epoch());
         if let Some(data) = node::sent(kind, dest) {
-            hi.timers.on_send(now.mono, data);
+            sh.timers.on_send(now.mono, data);
         }
-        let ack = if roams {
-            hi.tx_mark(c);
-            hi.ack()
-        } else {
-            0
-        };
-        let n = match hi.cs.seal(hi.remote_index, c, ack, snap.tag(), pkt, len) {
-            Ok(n) => {
-                hi.traffic.on_tx(n);
-                if roams {
-                    hi.timers.on_tx_size(now.mono, n);
-                }
-                n
+        let rekey = self.rekey_on_send(hi, sh, now);
+        let Some(counted) = count_frame(hi, sh, snap, now, len, roams, stats) else {
+            if rekey {
+                self.push_rekey(ctl, hid, super::tunnel::Why::Age);
             }
+            return false;
+        };
+        let n = match counted.seal(pkt, len) {
+            Ok(n) => n,
             Err(e) => {
-                crate::rate_limited!(ERROR, now.mono, hi.vpn_addr(), "failed to encrypt an outgoing packet", peer = %hi.peer(), error = %e, counter = c);
+                crate::rate_limited!(ERROR, now.mono, hi.vpn_addr(), "failed to encrypt an outgoing packet", peer = %hi.peer(), error = %e, counter = counted.counter);
+                if rekey {
+                    self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+                }
                 return false;
             }
         };
         #[cfg(test)]
         {
             if roams && dest == Dest::Remote {
-                data_obs(hi, target);
+                data_obs(vpn, target);
             }
             let sealed = &buf[base..base + n];
             if msg.kind == Inner::Ip {
-                crate::wiretap::data_sent(sealed);
+                crate::wiretap::data_sent(sealed, hi.cs.keys().sent_on(hi.remote_index));
             }
             match msg.kind {
                 Inner::PathProbe => crate::wiretap::record(crate::wiretap::Sent::PathProbe, sealed),
@@ -269,38 +261,37 @@ impl Node {
                 _ => {}
             }
         }
+        if rekey {
+            self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+        }
         match (target, hop) {
             (Remote::Direct(dst), _) => {
-                if fresh {
-                    self.fresh_flow_junk(&hi.timers, dst, out);
+                if fresh && let Some(sh) = ctl.shared_of_mut(hid) {
+                    self.fresh_flow_junk(sh, dst, out);
                 }
                 out.send_udp(dst, &buf[..n]);
                 true
             }
-            (_, Some(via)) => match via.hop(now.mono) {
-                Some(via_hi) => {
-                    self.send_via_in_place(now, &via, via_hi, hi.vpn_addrs[0], buf, n, out)
-                }
-                None => false,
-            },
+            (_, Some(via)) => self.send_via_in_place(ctl, now, &via, vpn, buf, n, out),
             _ => false,
         }
     }
 
-    /// Zero-copy TUN send path: encrypts plaintext at `buf[packet]` in place,
-    /// wrapping with session (and optional relay hop) headers and tags.
-    #[inline]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_inside(
+    /// Pad an ordinary packet in place. For GSO use one padding count
+    /// across all segments so their wire lengths stay uniform.
+    pub(super) fn pad_inside<'a>(
         &self,
+        input: Payload<'a>,
         now: Now,
-        snap: &Snapshot,
-        hi: &Session,
-        relays: &mut RelayCache,
-        buf: &mut [u8],
-        packet: Range<usize>,
-        out: &mut dyn Transmit,
-    ) {
+        stats: &mut super::Stats,
+    ) -> Option<Padded<'a>> {
+        let (buf, packet) = match input {
+            Payload::Packet(buf, packet) => (buf, packet),
+            Payload::Segments(segs) => {
+                let pad = self.data_pad.pick(segs.segment_len(0), usize::MAX);
+                return Some(Padded::Segments(segs, pad));
+            }
+        };
         let (off, len) = (packet.start, packet.len());
         if off < HEADER_LEN || buf.len() < off + len + TAG_LEN {
             crate::rate_limited!(
@@ -312,95 +303,99 @@ impl Node {
                 len,
                 cap = buf.len()
             );
-            inc(&self.stats.tun_drops);
-            return;
+            stats.tun_drops += 1;
+            return None;
         }
         // Leave enough tailroom for both inner and relay hop tags.
         let room = buf.len().saturating_sub(off + len + 2 * TAG_LEN);
         let pad = self.data_pad.pick(len, room);
         buf[off + len..off + len + pad].fill(0);
-        let len = len + pad;
-        // Check rekey before path lookup so sessions still rekey when no path exists.
-        self.mark_out(now, hi);
-        let Some(dst) = snap.direct() else {
-            hi.timers.on_send(now.mono, true);
-            self.send_inside_relayed(now, snap, hi, relays, buf, off, len, out);
-            return;
-        };
-        let fresh = hi
-            .timers
-            .on_send_flow(now.mono, true, FRESH_FLOW_AFTER, out.epoch());
-        let start = off - HEADER_LEN;
-        let pkt = &mut buf[start..off + len + TAG_LEN];
-        let Some(n) = self.seal_inside(now, snap, hi, pkt, len) else {
-            return;
-        };
-        if fresh {
-            self.fresh_flow_junk(&hi.timers, dst, out);
-        }
-        #[cfg(test)]
-        {
-            data_obs(hi, snap.remote());
-            crate::wiretap::data_sent(&pkt[..n]);
-        }
-        out.send_udp(dst, &pkt[..n]);
+        Some(Padded::Packet(buf, off, len + pad))
     }
 
-    /// Segments and encrypts a GSO superpacket, writing directly into
-    /// [`Transmit::udp_buffer`] slots when available or falling back to `scratch`.
+    /// Whether a send on session `hi` wants a rekey: an initiator's
+    /// session past its age, at most once per `rekey_retry`.
+    pub(crate) fn rekey_on_send(&self, hi: &Session, sh: &mut PeerShared, now: Now) -> bool {
+        hi.rekey_due(now.mono)
+            && hi.cs.initiator
+            && sh.take_rekey_try(now.mono, self.settings.rekey_retry)
+    }
+
+    /// Both lock paths reserve counters and account for the whole send
+    /// under the peer lock. The job carries everything needed to seal later.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn send_inside_segments(
+    pub(super) fn send_direct<'a>(
         &self,
-        now: Now,
+        _: Clear,
+        hi: &mut Session,
+        sh: &mut PeerShared,
         snap: &Snapshot,
-        hi: &Session,
-        relays: &mut RelayCache,
-        scratch: &mut [u8],
-        segs: &Segmenter<'_>,
+        dst: SocketAddr,
+        input: Padded<'a>,
+        now: Now,
+        stats: &mut super::Stats,
         out: &mut dyn Transmit,
-    ) {
-        self.mark_out(now, hi);
-        let dst = snap.direct();
-        match dst {
-            Some(dst) => {
-                if hi
-                    .timers
-                    .on_send_flow(now.mono, true, FRESH_FLOW_AFTER, out.epoch())
-                {
-                    self.fresh_flow_junk(&hi.timers, dst, out);
-                }
-            }
-            None => hi.timers.on_send(now.mono, true),
+    ) -> Option<TunJob<'a>> {
+        if sh
+            .timers
+            .on_send_flow(now.mono, true, FRESH_FLOW_AFTER, out.epoch())
+        {
+            self.fresh_flow_junk(sh, dst, out);
         }
         #[cfg(test)]
-        if dst.is_some() {
-            data_obs(hi, snap.remote());
-        }
-        let at = super::HEADROOM;
-        // Use a single pad length across all segments (based on the first,
-        // longest segment) so UDP GSO batches keep uniform segment size.
-        let pad = self.data_pad.pick(segs.segment_len(0), usize::MAX);
-        for i in 0..segs.count() {
-            if let Some(dst) = dst {
-                let need = at + segs.segment_len(i) + pad + TAG_LEN;
-                if let Some(slot) = out.udp_buffer()
-                    && slot.len() >= need
-                {
-                    let len = segs
-                        .write(i, &mut slot[at..])
-                        .expect("slot fits the segment");
-                    slot[at + len..at + len + pad].fill(0);
-                    let len = len + pad;
-                    let start = at - HEADER_LEN;
-                    let Some(n) = self.seal_inside(now, snap, hi, &mut slot[start..], len) else {
-                        return;
-                    };
-                    #[cfg(test)]
-                    crate::wiretap::data_sent(&slot[start..start + n]);
-                    out.commit_udp_buffer(dst, start, n);
-                    continue;
-                }
+        data_obs(hi.vpn_addrs[0], snap.remote());
+        match input {
+            Padded::Packet(buf, off, len) => {
+                let c = count(hi, sh, snap, now, len, stats)?;
+                Some(TunJob::One(c.job(
+                    dst,
+                    &mut buf[off - HEADER_LEN..off + len + TAG_LEN],
+                    len,
+                )))
             }
+            Padded::Segments(segs, pad) => {
+                let first = count(hi, sh, snap, now, segs.segment_len(0) + pad, stats)?;
+                let mut n = 1;
+                while n < segs.count() {
+                    let Some(c) =
+                        reserve(hi, sh, snap, now, segs.segment_len(n) + pad, true, stats)
+                    else {
+                        break;
+                    };
+                    debug_assert_eq!(c, first.counter + n as u64);
+                    n += 1;
+                }
+                Some(TunJob::Segments {
+                    first,
+                    dst,
+                    segs,
+                    pad,
+                    count: n,
+                })
+            }
+        }
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn send_relayed(
+        &self,
+        ctl: &mut Control,
+        now: Now,
+        snap: &Snapshot,
+        hid: u32,
+        input: Padded<'_>,
+        scratch: &mut [u8],
+        out: &mut dyn Transmit,
+    ) {
+        let (segs, pad) = match input {
+            Padded::Packet(buf, off, len) => {
+                return self.send_inside_relayed(ctl, now, snap, hid, buf, off, len, out);
+            }
+            Padded::Segments(segs, pad) => (segs, pad),
+        };
+        let at = super::HEADROOM;
+        for i in 0..segs.count() {
             let Some(len) = segs.write(i, scratch.get_mut(at..).unwrap_or_default()) else {
                 crate::rate_limited!(
                     ERROR,
@@ -409,38 +404,26 @@ impl Node {
                     "tun segment larger than the scratch buffer",
                     len = segs.segment_len(i)
                 );
-                inc(&self.stats.tun_drops);
+                ctl.stats.tun_drops += 1;
                 return;
             };
             if scratch.len() < at + len + pad + 2 * TAG_LEN {
-                inc(&self.stats.tun_drops);
+                ctl.stats.tun_drops += 1;
                 return;
             }
             scratch[at + len..at + len + pad].fill(0);
-            let len = len + pad;
-            match dst {
-                Some(dst) => {
-                    let start = at - HEADER_LEN;
-                    let Some(n) = self.seal_inside(now, snap, hi, &mut scratch[start..], len)
-                    else {
-                        return;
-                    };
-                    #[cfg(test)]
-                    crate::wiretap::data_sent(&scratch[start..start + n]);
-                    out.send_udp(dst, &scratch[start..start + n]);
-                }
-                None => self.send_inside_relayed(now, snap, hi, relays, scratch, at, len, out),
-            }
+            self.send_inside_relayed(ctl, now, snap, hid, scratch, at, len + pad, out);
         }
     }
 
     /// Sends configured obfuscation junk before the first packet on a fresh flow
-    /// ([`PeerTimers::fresh_flow`]), flushing immediately before marking the flow
-    /// open so subsequent packets cannot overtake it.
+    /// ([`PeerTimers::fresh_flow`](super::session::PeerTimers::fresh_flow)),
+    /// flushing immediately before marking the flow open so subsequent
+    /// packets cannot overtake it.
     #[cold]
     pub(crate) fn fresh_flow_junk(
         &self,
-        timers: &PeerTimers,
+        sh: &mut PeerShared,
         dst: SocketAddr,
         out: &mut dyn Transmit,
     ) {
@@ -450,41 +433,31 @@ impl Node {
             settings.junk.send(|d| out.send_udp(dst, d));
             out.flush();
         }
-        timers.opened(out.epoch());
+        sh.timers.opened(out.epoch());
     }
 
+    /// [`count`], then seals the plaintext at
+    /// `pkt[HEADER_LEN..HEADER_LEN + len]` in place: the wire length.
     #[inline]
     fn seal_inside(
         &self,
+        ctl: &mut Control,
         now: Now,
         snap: &Snapshot,
-        hi: &Session,
+        hid: u32,
         pkt: &mut [u8],
         len: usize,
     ) -> Option<usize> {
-        let c = match hi.next_counter(snap.generation()) {
-            Ok(c) => c,
-            Err(c) => {
-                self.drop_exhausted(
-                    hi,
-                    c,
-                    "Dropping outbound packets, tunnel message counter is exhausted",
-                );
-                return None;
-            }
-        };
-        hi.tx_mark(c);
-        match hi
-            .cs
-            .seal(hi.remote_index, c, hi.ack(), snap.tag(), pkt, len)
-        {
-            Ok(n) => {
-                hi.traffic.on_tx(n);
-                hi.timers.on_tx_size(now.mono, n);
-                Some(n)
-            }
+        if pkt.len() < HEADER_LEN + len + TAG_LEN {
+            return None;
+        }
+        let Control { hostmap, stats, .. } = ctl;
+        let (hi, sh) = hostmap.sp(hid)?;
+        let c = count(hi, sh, snap, now, len, stats)?;
+        match c.seal(pkt, len) {
+            Ok(n) => Some(n),
             Err(e) => {
-                tracing::error!(peer = %hi.peer(), error = %e, counter = c, "failed to encrypt an outgoing packet");
+                tracing::error!(error = %e, counter = c.counter, "failed to encrypt an outgoing packet");
                 None
             }
         }
@@ -494,15 +467,18 @@ impl Node {
     #[allow(clippy::too_many_arguments)]
     fn send_inside_relayed(
         &self,
+        ctl: &mut Control,
         now: Now,
         snap: &Snapshot,
-        hi: &Session,
-        relays: &mut RelayCache,
+        hid: u32,
         buf: &mut [u8],
         off: usize,
         len: usize,
         out: &mut dyn Transmit,
     ) {
+        let Some(hi) = ctl.hostmap.get(hid) else {
+            return;
+        };
         let peer = hi.vpn_addrs[0];
         let inner_at = RELAY_HEAD;
         let head = inner_at + HEADER_LEN;
@@ -516,112 +492,99 @@ impl Node {
                 len,
                 cap = buf.len()
             );
-            inc(&self.stats.tun_drops);
+            ctl.stats.tun_drops += 1;
             return;
         }
         let Remote::Relay(relay) = snap.remote() else {
             crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no path for the tunnel, dropping packets", peer = %hi.peer());
-            inc(&self.stats.tun_drops);
-            self.request_rehandshake(now, hi);
+            ctl.stats.tun_drops += 1;
+            self.request_rehandshake(ctl, now, hid);
             return;
         };
-        let via = relays.hop(&self.hostmap, relay, now.mono);
-        let Some((via, via_hi)) = via.as_ref().and_then(|v| Some((v, v.hop(now.mono)?))) else {
+        let Some(via) = self.relay_hop(ctl, relay, now.mono) else {
             crate::rate_limited!(DEBUG, now.mono, hi.vpn_addr(), "no session with the relay, dropping packets", peer = %hi.peer(), %relay);
-            inc(&self.stats.relay_drops);
-            self.queue_relay_connect(now, relay);
+            ctl.stats.relay_drops += 1;
+            self.queue_relay_connect(ctl, now, relay);
             return;
         };
         let start = off - head;
         let frame = &mut buf[start..off + len + 2 * TAG_LEN];
-        let Some(n) = self.seal_inside(now, snap, hi, &mut frame[inner_at..], len) else {
+        let Some(n) = self.seal_inside(ctl, now, snap, hid, &mut frame[inner_at..], len) else {
             return;
         };
         #[cfg(test)]
-        data_obs(hi, snap.remote());
-        self.send_via_in_place(now, via, via_hi, peer, frame, n, out);
-    }
-
-    #[inline]
-    pub(crate) fn mark_out(&self, now: Now, hi: &Session) {
-        if hi.rekey_due(now.mono) {
-            self.request_rekey(now, hi);
-        }
-    }
-
-    #[cold]
-    pub(crate) fn on_first_rx(&self, now: Now, hi: &Arc<Session>, out: &mut dyn Transmit) {
-        self.note_now(now);
-        let mut ctl = self.control.lock();
-        self.confirm_session(&mut ctl, now, hi, out);
+        data_obs(peer, snap.remote());
+        self.send_via_in_place(ctl, now, &via, peer, frame, n, out);
     }
 
     /// Requests a time-based rekey for an initiator session (rate-limited per handshake timeout).
-    #[cold]
-    pub(crate) fn request_rekey(&self, now: Now, hi: &Session) {
-        if hi.cs.initiator {
-            self.queue_rekey(now, hi, super::tunnel::Why::Age);
+    #[cfg(test)]
+    pub(crate) fn request_rekey(&self, ctl: &mut Control, now: Now, hid: u32) {
+        if ctl.hostmap.get(hid).is_some_and(|h| h.cs.initiator) {
+            self.queue_rekey(ctl, now, hid, super::tunnel::Why::Age);
         }
     }
 
     /// Requests a re-handshake from either side when a tunnel has neither remote nor relay.
     #[cold]
-    pub(crate) fn request_rehandshake(&self, now: Now, hi: &Session) {
-        self.queue_rekey(now, hi, super::tunnel::Why::NoPath);
+    pub(crate) fn request_rehandshake(&self, ctl: &mut Control, now: Now, hid: u32) {
+        self.queue_rekey(ctl, now, hid, super::tunnel::Why::NoPath);
     }
 
-    fn queue_rekey(&self, now: Now, hi: &Session, why: super::tunnel::Why) {
-        if !hi.take_rekey_try(now.mono, self.settings.rekey_retry) {
+    fn queue_rekey(&self, ctl: &mut Control, now: Now, hid: u32, why: super::tunnel::Why) {
+        let gap = self.settings.rekey_retry;
+        if !ctl
+            .shared_of_mut(hid)
+            .is_some_and(|sh| sh.take_rekey_try(now.mono, gap))
+        {
             return;
         }
-        let mut q = self.rekeys.lock();
-        if !q.iter().any(|r| r.0 == hi.local_index) {
-            q.push((hi.local_index, why));
+        self.push_rekey(ctl, hid, why);
+    }
+
+    /// Queues a rekey of `hid` for the next timeout (once).
+    pub(crate) fn push_rekey(&self, ctl: &mut Control, hid: u32, why: super::tunnel::Why) {
+        if !ctl.rekeys.iter().any(|r| r.0 == hid) {
+            ctl.rekeys.push((hid, why));
+            ctl.deadline_moved();
         }
-        drop(q);
-        self.wake_at(now.mono);
     }
 
     pub(crate) fn run_rekey_requests(&self, ctl: &mut Control, now: Now, out: &mut dyn Transmit) {
-        let requests = std::mem::take(&mut *self.rekeys.lock());
+        let requests = std::mem::take(&mut ctl.rekeys);
         for (idx, why) in requests {
-            let Some(hi) = self.hostmap.by_index(idx) else {
+            if ctl.hostmap.by_index(idx).is_none() {
                 continue;
-            };
-            self.start_rekey(ctl, now, &hi, why, out);
-        }
-    }
-
-    pub(crate) fn drop_exhausted(&self, hi: &Session, c: u64, msg: &'static str) {
-        inc(&self.stats.tx_exhausted);
-        if c == REJECT_AFTER {
-            tracing::warn!(peer = %hi.peer(), local_index = hi.local_index, "{msg}");
+            }
+            self.start_rekey(ctl, now, idx, why, out);
         }
     }
 
     pub(crate) fn send_test_request(
         &self,
+        ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
         snap: &Snapshot,
-        buf: &mut [u8],
+        buf: &mut Vec<u8>,
         out: &mut dyn Transmit,
     ) {
-        self.send_test(now, hi, snap, Inner::TestRequest, None, buf, out);
+        self.send_test(ctl, now, hid, snap, Inner::TestRequest, None, buf, out);
     }
 
     /// Sends a keepalive (`TestRequest` while our route word polls, else
     /// `TestReply`; see [`clawbula_machines::node::keepalive`]).
     pub(crate) fn send_keepalive(
         &self,
+        ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
         snap: &Snapshot,
-        buf: &mut [u8],
+        buf: &mut Vec<u8>,
         out: &mut dyn Transmit,
     ) {
         let kind = test_kind(clawbula_machines::node::keepalive(snap.tag().poll));
-        self.send_test(now, hi, snap, kind, None, buf, out);
+        self.send_test(ctl, now, hid, snap, kind, None, buf, out);
     }
 
     /// Sends a `TestRequest` (carrying our `book_block`) or a `TestReply`
@@ -632,19 +595,20 @@ impl Node {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn send_test(
         &self,
+        ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
         snap: &Snapshot,
         kind: Inner,
         seen: Option<SocketAddr>,
-        buf: &mut [u8],
+        buf: &mut Vec<u8>,
         out: &mut dyn Transmit,
     ) -> bool {
         let small = !snap.gates.confirmed;
         let block = if small {
             crate::codec::book::EMPTY_BLOCK.to_vec()
         } else {
-            self.book_block()
+            self.book_block(ctl)
         };
         let body = if kind == Inner::TestRequest {
             block
@@ -658,7 +622,7 @@ impl Node {
         } else {
             Msg::new(kind, &body)
         };
-        self.send_to(now, hi, snap, None, msg, buf, out)
+        self.send_to(ctl, now, hid, snap, None, msg, buf, out)
     }
 
     /// Sends `msg` on the primary session for `vpn`, or starts a handshake and
@@ -671,48 +635,89 @@ impl Node {
         msg: Msg<'_>,
         out: &mut dyn Transmit,
     ) {
-        let stats = &self.stats;
         let packet = CachedPacket {
             kind: msg.kind,
             packet: msg.payload.to_vec(),
             firewall: false,
         };
-        let live = match self
+        let live = match ctl
             .hostmap
-            .by_vpn_addr(vpn)
+            .session_by_vpn(vpn)
             .filter(|h| !h.expired(now.mono))
         {
-            Some(hi) => Some(hi),
-            None => self.start_handshake(ctl, now, vpn, out, |p| p.cache_packet(packet, stats)),
+            Some(hi) => Some(hi.local_index),
+            None => {
+                self.start_handshake(ctl, now, vpn, out, |p, stats| p.cache_packet(packet, stats))
+            }
         };
-        if let Some(hi) = live {
+        if let Some(hid) = live
+            && let Some(snap) = ctl.snap_of(hid)
+        {
             let mut buf = vec![0u8; msg.buf_len()];
-            let snap = hi.path.load();
-            self.on_tunnel_send(now, &self.settings, &hi, &snap);
-            self.send_to(now, &hi, &snap, None, msg, &mut buf, out);
+            let _: Clear = self.on_tunnel_send(ctl, now, hid, &snap, out);
+            self.send_to(ctl, now, hid, &snap, None, msg, &mut buf, out);
         }
     }
 
-    /// Outbound data-path hook: triggers path promotion checks, queues the path
-    /// machine when suspicion arms, and requests a punch when resuming after
-    /// [`IDLE_PUNCH_AFTER`]. No-op on lighthouses.
+    /// Outbound data-path hook: runs what the send wants of the peer's
+    /// machines ([`Env::send_wants`]: a promotion check, a punch when
+    /// traffic resumes after [`IDLE_PUNCH_AFTER`]) and queues the path
+    /// machine when suspicion arms. No-op on lighthouses. Returns the proof
+    /// that nothing is wanted any more, which a direct send needs.
     #[inline]
     pub(crate) fn on_tunnel_send(
         &self,
+        ctl: &mut Control,
         now: Now,
-        settings: &RuntimeSettings,
-        hi: &Session,
+        hid: u32,
         snap: &Snapshot,
-    ) {
-        if settings.am_lighthouse {
-            return;
+        out: &mut dyn Transmit,
+    ) -> Clear {
+        let wants = match ctl
+            .shared_of_mut(hid)
+            .map(|sh| self.send_wants(sh, snap, now))
+        {
+            Some(Wants::Steps(w)) => w,
+            _ => SendWants::default(),
+        };
+        if self.settings.am_lighthouse {
+            return Clear(());
         }
-        self.promote_check(now, hi, snap);
-        if hi.timers.take_armed() {
-            self.queue_path(now, hi);
+        let SendWants { promote, idle } = wants;
+        if promote {
+            self.promote_check(ctl, now, hid, snap, out);
         }
-        if hi.timers.take_idle_resume(now.mono, IDLE_PUNCH_AFTER) {
-            self.idle_resume(now, hi);
+        let Some(sh) = ctl.shared_of_mut(hid) else {
+            return Clear(());
+        };
+        let armed = sh.timers.take_armed();
+        let idle = idle && sh.timers.take_idle_resume(now.mono, IDLE_PUNCH_AFTER);
+        if armed {
+            self.queue_path(ctl, now, hid);
+        }
+        if idle {
+            self.idle_resume(ctl, now, hid, out);
+        }
+        Clear(())
+    }
+
+    /// What a data send asks of the peer's machines, read before anything
+    /// changes: a promotion check due ([`Env::promote_check`]), or traffic
+    /// resuming after [`IDLE_PUNCH_AFTER`] (a punch request). Both are peer
+    /// steps; nothing on lighthouses. A step on the peer's cell may send
+    /// only on [`Wants::Clear`].
+    pub(crate) fn send_wants(&self, sh: &PeerShared, snap: &Snapshot, now: Now) -> Wants {
+        if self.settings.am_lighthouse {
+            return Wants::Clear(Clear(()));
+        }
+        let w = SendWants {
+            promote: sh.path.is_check_due(snap, now.mono),
+            idle: sh.timers.idle_resume_due(now.mono, IDLE_PUNCH_AFTER),
+        };
+        if w.none() {
+            Wants::Clear(Clear(()))
+        } else {
+            Wants::Steps(w)
         }
     }
 
@@ -741,12 +746,13 @@ impl Node {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reject_outside(
         &self,
+        ctl: &mut Control,
         now: Now,
-        hi: &Session,
+        hid: u32,
         snap: &Snapshot,
         packet: &[u8],
         reject: &mut [u8],
-        scratch: &mut [u8],
+        scratch: &mut Vec<u8>,
         out: &mut dyn Transmit,
     ) {
         // A remote that has not answered since we moved to it may be a
@@ -755,21 +761,374 @@ impl Node {
         if !self.firewall.inbound_send_reject() || !snap.gates.confirmed {
             return;
         }
+        if let Remote::Direct(_) = snap.remote() {
+            // As a step on the peer's cell sends it ([`Env::reply`]).
+            let Control { hostmap, stats, .. } = &mut *ctl;
+            let Some((hi, sh)) = hostmap.sp(hid) else {
+                return;
+            };
+            if let Some((reply, rekey)) = self.reply(hi, sh, snap, packet, now, stats, out) {
+                reply.send(out);
+                if rekey {
+                    self.push_rekey(ctl, hid, super::tunnel::Why::Age);
+                }
+            }
+            return;
+        }
         let Some(n) = create_reject_packet(packet, reject) else {
             return;
         };
-        self.send_to(now, hi, snap, None, Msg::ip(&reject[..n]), scratch, out);
+        self.send_to(
+            ctl,
+            now,
+            hid,
+            snap,
+            None,
+            Msg::ip(&reject[..n]),
+            scratch,
+            out,
+        );
+    }
+
+    /// A reject of `packet` (an inbound packet the firewall dropped) back
+    /// on session `hi` to its peer's confirmed direct remote, for both sides
+    /// of the locks: as [`Env::send_to`] sends an IP message there (the
+    /// flow's timers, fresh-flow junk first, its counter and accounting),
+    /// to seal later. With whether the session wants a rekey. `None`: no
+    /// reject (not configured, or no confirmed direct remote: a relayed
+    /// reject is the node's, [`Env::reject_outside`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reply(
+        &self,
+        hi: &mut Session,
+        sh: &mut PeerShared,
+        snap: &Snapshot,
+        packet: &[u8],
+        now: Now,
+        stats: &mut super::Stats,
+        out: &mut dyn Transmit,
+    ) -> Option<(Reply, bool)> {
+        let Remote::Direct(dst) = snap.remote() else {
+            return None;
+        };
+        if !self.firewall.inbound_send_reject() || !snap.gates.confirmed || hi.expired(now.mono) {
+            return None;
+        }
+        let max = crate::packet::MAX_REJECT_PACKET_SIZE;
+        let mut buf = vec![0u8; HEADER_LEN + max + TAG_LEN];
+        let len = create_reject_packet(packet, &mut buf[HEADER_LEN..HEADER_LEN + max])?;
+        buf.truncate(HEADER_LEN + len + TAG_LEN);
+        let rekey = self.rekey_on_send(hi, sh, now);
+        if sh
+            .timers
+            .on_send_flow(now.mono, true, FRESH_FLOW_AFTER, out.epoch())
+        {
+            self.fresh_flow_junk(sh, dst, out);
+        }
+        let counted = count(hi, sh, snap, now, len, stats)?;
+        Some((
+            Reply {
+                dst,
+                counted,
+                buf,
+                len,
+            },
+            rekey,
+        ))
+    }
+}
+
+/// A reply planned ([`Env::reply`]) and owned, to seal after every lock.
+pub(crate) struct Reply {
+    dst: SocketAddr,
+    counted: Counted,
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl Reply {
+    /// Seals and sends it.
+    pub(crate) fn send(mut self, out: &mut dyn Transmit) {
+        self.counted
+            .job(self.dst, &mut self.buf, self.len)
+            .send(out);
+    }
+}
+
+/// What a data send asks of the peer's machines ([`Env::send_wants`]).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct SendWants {
+    pub promote: bool,
+    pub idle: bool,
+}
+
+impl SendWants {
+    /// Whether nothing is wanted. Every field is bound by name, so a want
+    /// left out of the decision does not compile (an unused binding,
+    /// denied), and neither does a new want until it is decided.
+    fn none(&self) -> bool {
+        let SendWants { promote, idle } = self;
+        !(*promote || *idle)
+    }
+}
+
+/// What a send wants of the peer's machines ([`Env::send_wants`]).
+pub(crate) enum Wants {
+    /// Nothing: a direct send may go.
+    Clear(Clear),
+    /// Steps only the node can run ([`Env::on_tunnel_send`]).
+    Steps(SendWants),
+}
+
+/// Proof that a direct data send wants nothing of the peer's machines (or
+/// that the node ran what it wanted): only [`Env::send_wants`] and
+/// [`Env::on_tunnel_send`] make one, and [`Env::send_direct`] takes one.
+pub(crate) struct Clear(());
+
+/// Allocates the counter of a frame on session `hi` (of `len` plaintext bytes)
+/// and accounts it as sent. `roams` is false for side-lane packets (probes,
+/// replies, punch requests), which carry no acknowledgement and do not arm
+/// dead-peer marks or big-packet sizing.
+#[inline]
+fn reserve(
+    hi: &mut Session,
+    sh: &mut PeerShared,
+    snap: &Snapshot,
+    now: Now,
+    len: usize,
+    roams: bool,
+    stats: &mut super::Stats,
+) -> Option<u64> {
+    let c = match hi.next_counter(snap.generation()) {
+        Ok(c) => c,
+        Err(c) => {
+            stats.tx_exhausted += 1;
+            if c == super::conn_state::REJECT_AFTER {
+                tracing::warn!(
+                    peer = %hi.peer(),
+                    local_index = hi.local_index,
+                    "Dropping outbound packets, tunnel message counter is exhausted"
+                );
+            }
+            return None;
+        }
+    };
+    if roams {
+        hi.tx_mark(sh.timers.armed_at(), c);
+    }
+    let n = HEADER_LEN + len + TAG_LEN;
+    sh.traffic.on_tx(n);
+    if roams {
+        sh.timers.on_tx_size(now.mono, n);
+    }
+    Some(c)
+}
+
+#[inline]
+pub(super) fn count(
+    hi: &mut Session,
+    sh: &mut PeerShared,
+    snap: &Snapshot,
+    now: Now,
+    len: usize,
+    stats: &mut super::Stats,
+) -> Option<Counted> {
+    count_frame(hi, sh, snap, now, len, true, stats)
+}
+
+#[inline]
+fn count_frame(
+    hi: &mut Session,
+    sh: &mut PeerShared,
+    snap: &Snapshot,
+    now: Now,
+    len: usize,
+    roams: bool,
+    stats: &mut super::Stats,
+) -> Option<Counted> {
+    let c = reserve(hi, sh, snap, now, len, roams, stats)?;
+    Some(Counted::new(hi, snap, c, roams))
+}
+
+/// A counter and the immutable session state that must accompany it.
+pub(super) struct Counted {
+    keys: std::sync::Arc<super::SessionKeys>,
+    remote_index: u32,
+    counter: u64,
+    ack: u64,
+    tag: crate::wire::RouteTag,
+}
+
+impl Counted {
+    fn new(hi: &Session, snap: &Snapshot, counter: u64, roams: bool) -> Self {
+        Self {
+            keys: hi.cs.keys().clone(),
+            remote_index: hi.remote_index,
+            counter,
+            ack: if roams { hi.ack() } else { 0 },
+            tag: snap.tag(),
+        }
+    }
+
+    pub(super) fn seal(
+        &self,
+        buf: &mut [u8],
+        len: usize,
+    ) -> Result<usize, crate::crypto::CryptoError> {
+        self.keys.seal(
+            self.remote_index,
+            self.counter,
+            self.ack,
+            self.tag,
+            buf,
+            len,
+        )
+    }
+
+    /// The packet as a job to seal later.
+    fn job(self, dst: SocketAddr, pkt: &mut [u8], len: usize) -> SealJob<'_> {
+        SealJob {
+            counted: self,
+            dst,
+            pkt,
+            len,
+            #[cfg(test)]
+            data: true,
+        }
+    }
+
+    /// A relay hop's frame (plaintext of `len` bytes) as a job to seal
+    /// later.
+    pub(super) fn hop_job(self, dst: SocketAddr, pkt: &mut [u8], len: usize) -> SealJob<'_> {
+        SealJob {
+            #[cfg(test)]
+            data: false,
+            ..self.job(dst, pkt, len)
+        }
     }
 }
 
 #[cfg(test)]
-fn data_obs(hi: &Session, to: Remote) {
-    crate::wiretap::path(hi.vpn_addrs[0], crate::wiretap::PathObs::Data { to });
+fn data_obs(vpn: IpAddr, to: Remote) {
+    crate::wiretap::path(vpn, crate::wiretap::PathObs::Data { to });
 }
 
 pub(crate) fn test_kind(p: clawbula_machines::node::Packet) -> Inner {
     match p {
         clawbula_machines::node::Packet::TestReply => Inner::TestReply,
         _ => Inner::TestRequest,
+    }
+}
+
+/// Packet length includes its padding. Segments carry just the padding
+/// count until the sink lends us a buffer for each one.
+pub(super) enum Padded<'a> {
+    Packet(&'a mut [u8], usize, usize),
+    Segments(Segmenter<'a>, usize),
+}
+
+/// The job owns the only use of its reserved counters and the plaintext
+/// they belong to. It carries the original keys across rekeys and reloads.
+/// Dropping the job or failing to seal spends the counters all the same.
+#[must_use]
+pub(super) struct SealJob<'a> {
+    counted: Counted,
+    dst: SocketAddr,
+    pkt: &'a mut [u8],
+    len: usize,
+    #[cfg(test)]
+    data: bool,
+}
+
+impl<'a> SealJob<'a> {
+    #[cfg(test)]
+    pub(super) fn dst(&self) -> SocketAddr {
+        self.dst
+    }
+
+    pub(super) fn seal(self) -> Option<&'a [u8]> {
+        let c = self.counted;
+        match c.seal(self.pkt, self.len) {
+            Ok(n) => {
+                #[cfg(test)]
+                if self.data {
+                    crate::wiretap::data_sent(&self.pkt[..n], c.keys.sent_on(c.remote_index));
+                }
+                Some(&self.pkt[..n])
+            }
+            Err(e) => {
+                crate::rate_limited!(ERROR, crate::time::Instant::now(), "", "failed to encrypt an outgoing packet", error = %e, counter = c.counter);
+                None
+            }
+        }
+    }
+
+    pub(super) fn send(self, out: &mut dyn Transmit) {
+        let dst = self.dst;
+        if let Some(bytes) = self.seal() {
+            out.send_udp(dst, bytes);
+        }
+    }
+}
+
+#[must_use]
+pub(super) enum TunJob<'a> {
+    One(SealJob<'a>),
+    /// The reserved prefix may be shorter than the input on exhaustion.
+    Segments {
+        first: Counted,
+        dst: SocketAddr,
+        segs: Segmenter<'a>,
+        pad: usize,
+        count: usize,
+    },
+}
+
+impl TunJob<'_> {
+    pub(super) fn send(self, scratch: &mut [u8], out: &mut impl Transmit) {
+        let (mut c, dst, segs, pad, count) = match self {
+            Self::One(job) => return job.send(out),
+            Self::Segments {
+                first,
+                dst,
+                segs,
+                pad,
+                count,
+            } => (first, dst, segs, pad, count),
+        };
+        out.unlocked(count);
+        let first = c.counter;
+        for i in 0..count {
+            let need = HEADER_LEN + segs.segment_len(i) + pad + TAG_LEN;
+            if out.udp_buffer().is_none_or(|s| s.len() < need) {
+                out.unlocked(count - i);
+            }
+            let slot = out.udp_buffer().filter(|s| s.len() >= need);
+            let borrowed = slot.is_some();
+            let buf = slot.unwrap_or(scratch);
+            c.counter = first + i as u64;
+            let result = buf
+                .get_mut(HEADER_LEN..need)
+                .and_then(|b| segs.write(i, b))
+                .ok_or(crate::crypto::CryptoError::BufferTooSmall)
+                .and_then(|len| {
+                    buf[HEADER_LEN + len..HEADER_LEN + len + pad].fill(0);
+                    c.seal(buf, len + pad)
+                });
+            match result {
+                Ok(n) => {
+                    #[cfg(test)]
+                    crate::wiretap::data_sent(&buf[..n], c.keys.sent_on(c.remote_index));
+                    if borrowed {
+                        out.commit_udp_buffer(dst, 0, n);
+                    } else {
+                        out.send_udp(dst, &scratch[..n]);
+                    }
+                }
+                Err(e) => {
+                    crate::rate_limited!(ERROR, crate::time::Instant::now(), "", "failed to encrypt an outgoing segment", error = %e);
+                }
+            }
+        }
     }
 }

@@ -22,14 +22,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
 use ipnet::IpNet;
 
 pub use allow_list::{AllowList, AllowListError, LocalAllowList, RemoteAllowList};
 pub use remote_list::{RemoteList, ResolveNetwork};
 
 pub use remote_list::{HostPortError, InvalidHostPort};
-use remote_list::{HostnameResults, ShouldAdd, parse_host_port};
+use remote_list::{HostnameResults, parse_host_port};
 
 use crate::config::Config;
 use crate::overlay::Aliases;
@@ -87,10 +86,9 @@ pub fn find_network_union(prefixes: &[IpNet], addrs: &[IpAddr]) -> Option<IpAddr
         .find_map(|p| addrs.iter().find(|a| p.contains(*a)).copied())
 }
 
-/// Shared by the lighthouse and every [`RemoteList`] it creates, so they all
-/// see the current allow list.
+/// What the lighthouse lets its [`RemoteList`]s offer as underlay addresses.
 struct Filter {
-    remote_allow: ArcSwap<RemoteAllowList>,
+    remote_allow: Arc<RemoteAllowList>,
     vpn_networks: Vec<IpNet>,
     /// So an address is judged by what the TUN routes: our alias network
     /// is ours as much as our IPv4 network.
@@ -108,7 +106,7 @@ impl Filter {
 
     /// Whether `to` may be used as an underlay address.
     fn should_add(&self, vpn_addrs: &[IpAddr], to: IpAddr) -> bool {
-        let allow = self.remote_allow.load().allow(to);
+        let allow = self.remote_allow.allow(to);
         tracing::trace!(?vpn_addrs, udp_addr = %to, allow, "remote allow list: address");
         allow && !self.in_vpn_networks(to)
     }
@@ -131,11 +129,14 @@ struct AdvertiseAddr {
 pub struct Lighthouse {
     am_lighthouse: bool,
     vpn_networks: Vec<IpNet>,
-    filter: Arc<Filter>,
+    filter: Filter,
 
-    /// Vpn addr -> remote list, for static hosts and hosts a reload's old
-    /// node had tunnels with. Several addrs of one host share the list.
-    addr_map: HashMap<IpAddr, Arc<RemoteList>>,
+    /// Vpn addr -> remote list index, for static hosts and hosts a reload's
+    /// old node had tunnels with. Several addrs of one host share the list.
+    addr_map: HashMap<IpAddr, u32>,
+    /// The remote lists by index.
+    lists: HashMap<u32, RemoteList>,
+    next_list: u32,
     local_allow_list: LocalAllowList,
     static_list: HashSet<IpAddr>,
     lighthouses: Vec<IpAddr>,
@@ -197,16 +198,18 @@ impl Lighthouse {
         if am_lighthouse && listen_port == 0 {
             return Err(LighthouseError::AmLighthouseNoPort);
         }
-        let filter = Arc::new(Filter {
-            remote_allow: ArcSwap::from_pointee(RemoteAllowList::default()),
+        let filter = Filter {
+            remote_allow: Arc::new(RemoteAllowList::default()),
             vpn_networks: vpn_networks.to_vec(),
             aliases: aliases.clone(),
-        });
+        };
         let mut lh = Lighthouse {
             am_lighthouse,
             vpn_networks: vpn_networks.to_vec(),
             filter,
             addr_map: HashMap::new(),
+            lists: HashMap::new(),
+            next_list: 0,
             local_allow_list: LocalAllowList::default(),
             static_list: HashSet::new(),
             lighthouses: Vec::new(),
@@ -274,7 +277,7 @@ impl Lighthouse {
 
         let ral = RemoteAllowList::from_config(&lh.remote_allow_list)
             .map_err(LighthouseError::RemoteAllowList)?;
-        self.filter.remote_allow.store(Arc::new(ral));
+        self.filter.remote_allow = Arc::new(ral);
 
         self.local_allow_list =
             LocalAllowList::from_config(&lh.local_allow_list, "lighthouse.local_allow_list")
@@ -335,7 +338,10 @@ impl Lighthouse {
                     reason,
                 }
             })?;
-            self.remote_list_for(&[vpn_addr]).lock().hr = Some(hr);
+            let id = self.remote_list_for(&[vpn_addr]);
+            if let Some(l) = self.lists.get_mut(&id) {
+                l.hr = Some(hr);
+            }
             static_list.insert(vpn_addr);
         }
         Ok(())
@@ -343,23 +349,54 @@ impl Lighthouse {
 
     /// The remote list shared by `all_addrs`, created if missing. A list
     /// found through a secondary address is also mapped under the primary.
-    fn remote_list_for(&mut self, all_addrs: &[IpAddr]) -> Arc<RemoteList> {
+    fn remote_list_for(&mut self, all_addrs: &[IpAddr]) -> u32 {
         for (i, addr) in all_addrs.iter().enumerate() {
-            if let Some(am) = self.addr_map.get(addr) {
-                let am = am.clone();
+            if let Some(&am) = self.addr_map.get(addr) {
                 if i != 0 {
-                    self.addr_map.insert(all_addrs[0], am.clone());
+                    self.addr_map.insert(all_addrs[0], am);
                 }
                 return am;
             }
         }
-        let filter = self.filter.clone();
-        let should_add: ShouldAdd = Arc::new(move |vpns, to| filter.should_add(vpns, to));
-        let am = Arc::new(RemoteList::with_should_add(all_addrs, Some(should_add)));
+        let id = self.next_list;
+        self.next_list = self.next_list.wrapping_add(1);
+        self.lists.insert(id, RemoteList::new(all_addrs));
         for addr in all_addrs {
-            self.addr_map.insert(*addr, am.clone());
+            self.addr_map.insert(*addr, id);
         }
-        am
+        id
+    }
+
+    /// The list of the host with `vpn_addrs`, if it is a static or
+    /// inherited host.
+    fn list_of(&self, vpn_addrs: &[IpAddr]) -> Option<&RemoteList> {
+        vpn_addrs
+            .iter()
+            .find_map(|a| self.addr_map.get(a))
+            .and_then(|id| self.lists.get(id))
+    }
+
+    /// The underlay addresses known for the host with `vpn_addrs` before
+    /// any handshake: its static (allow-listed) and inherited ones.
+    pub fn remote_addrs(&self, vpn_addrs: &[IpAddr]) -> Vec<SocketAddr> {
+        self.list_of(vpn_addrs).map_or_else(Vec::new, |l| {
+            l.copy_addrs(|vpns, to| self.filter.should_add(vpns, to))
+        })
+    }
+
+    /// The host's full vpn address list as its remote list knows it (else
+    /// `vpn_addrs`).
+    pub fn remote_vpn_addrs(&self, vpn_addrs: &[IpAddr]) -> Vec<IpAddr> {
+        self.list_of(vpn_addrs)
+            .map_or_else(|| vpn_addrs.to_vec(), |l| l.vpn_addrs())
+    }
+
+    /// Records the full vpn address list a handshake revealed for its host.
+    pub fn refresh_remote(&mut self, vpn_addrs: &[IpAddr]) {
+        let id = vpn_addrs.iter().find_map(|a| self.addr_map.get(a)).copied();
+        if let Some(l) = id.and_then(|id| self.lists.get_mut(&id)) {
+            l.refresh_from_handshake(vpn_addrs);
+        }
     }
 
     pub fn am_lighthouse(&self) -> bool {
@@ -383,7 +420,7 @@ impl Lighthouse {
     }
 
     pub fn remote_allow_list(&self) -> Arc<RemoteAllowList> {
-        self.filter.remote_allow.load_full()
+        self.filter.remote_allow.clone()
     }
 
     pub fn local_allow_list(&self) -> &LocalAllowList {
@@ -415,22 +452,14 @@ impl Lighthouse {
             .collect()
     }
 
-    /// The remote list of the host with `vpn_addrs`: the shared one of a
-    /// static (or inherited) host, else an empty one of its own.
-    pub fn query_cache(&mut self, vpn_addrs: &[IpAddr]) -> Arc<RemoteList> {
-        if let Some(v) = vpn_addrs.iter().find_map(|a| self.addr_map.get(a)) {
-            return v.clone();
-        }
-        let filter = self.filter.clone();
-        let should_add: ShouldAdd = Arc::new(move |vpns, to| filter.should_add(vpns, to));
-        Arc::new(RemoteList::with_should_add(vpn_addrs, Some(should_add)))
-    }
-
     /// Where a reload's old node reached the host with `vpn_addrs`, for
     /// the new node's first handshake with it.
     pub fn inherit_remote(&mut self, vpn_addrs: &[IpAddr], addr: SocketAddr) {
         if self.filter.should_add(vpn_addrs, addr.ip()) {
-            self.remote_list_for(vpn_addrs).inherit(addr);
+            let id = self.remote_list_for(vpn_addrs);
+            if let Some(l) = self.lists.get_mut(&id) {
+                l.inherit(addr);
+            }
         }
     }
 
@@ -443,11 +472,14 @@ impl Lighthouse {
         for a in vpns {
             self.addr_map.remove(a);
         }
+        let used: HashSet<u32> = self.addr_map.values().copied().collect();
+        self.lists.retain(|id, _| used.contains(id));
     }
 
-    /// The remote list of `vpn`, if it is a static or inherited host.
-    pub fn query(&self, vpn: IpAddr) -> Option<Arc<RemoteList>> {
-        self.addr_map.get(&vpn).cloned()
+    /// The known addresses of `vpn`, if it is a static or inherited host.
+    pub fn query(&self, vpn: IpAddr) -> Option<Vec<SocketAddr>> {
+        self.addr_map.get(&vpn)?;
+        Some(self.remote_addrs(&[vpn]))
     }
 
     /// Interface addresses, without interface names.
@@ -480,11 +512,10 @@ impl Lighthouse {
     pub fn hostnames_to_resolve(&self) -> Vec<(String, Duration)> {
         let mut names: Vec<String> = Vec::new();
         for vpn in &self.static_list {
-            if let Some(am) = self.addr_map.get(vpn) {
-                let inner = am.lock();
-                if let Some(hr) = &inner.hr {
-                    names.extend(hr.dns_names().map(str::to_string));
-                }
+            if let Some(inner) = self.addr_map.get(vpn).and_then(|id| self.lists.get(id))
+                && let Some(hr) = &inner.hr
+            {
+                names.extend(hr.dns_names().map(str::to_string));
             }
         }
         for a in &self.advertise_addrs {
@@ -512,11 +543,10 @@ impl Lighthouse {
     /// name's addresses until the next successful lookup.
     pub fn set_resolved(&mut self, name: &str, addrs: Vec<IpAddr>) {
         for vpn in &self.static_list {
-            if let Some(am) = self.addr_map.get(vpn) {
-                let mut inner = am.lock();
-                if let Some(hr) = inner.hr.as_mut() {
-                    hr.set_resolved(name, &addrs, self.static_map_network);
-                }
+            if let Some(inner) = self.addr_map.get(vpn).and_then(|id| self.lists.get_mut(id))
+                && let Some(hr) = inner.hr.as_mut()
+            {
+                hr.set_resolved(name, &addrs, self.static_map_network);
             }
         }
         if self

@@ -3,7 +3,7 @@
 //! without adding markers to the wire format.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::IpAddr;
 
 use crate::node::path::{Remote, Token, Why};
@@ -94,8 +94,9 @@ pub enum PathObs {
     },
 }
 
-/// Session identifier pair: `(initiator_index, responder_index)`.
-pub type SessionId = (u32, u32);
+/// Initiator and responder indexes plus a handshake fingerprint. Even
+/// both indexes can be reused while an older datagram is in flight.
+pub type SessionId = (u32, u32, [u8; 32]);
 
 /// Session state-machine observation for [`crate::check::session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,9 +117,9 @@ pub enum SessionObs {
     Rekeying {
         why: crate::node::tunnel::Why,
     },
-    /// Data packet arrived for session `index` (which may already be removed).
+    /// The sender's session, even if the receiver has already removed it.
     DataArrived {
-        index: u32,
+        s: SessionId,
     },
 }
 
@@ -156,7 +157,50 @@ thread_local! {
     static JOURNAL: RefCell<Option<Vec<Obs>>> = const { RefCell::new(None) };
     static SESSIONS: RefCell<Option<Vec<SessObs>>> = const { RefCell::new(None) };
     static RELAY: RefCell<Option<Vec<(usize, RelayObs)>>> = const { RefCell::new(None) };
-    static DATA: RefCell<HashSet<Vec<u8>>> = RefCell::new(HashSet::new());
+    static DATA: RefCell<HashMap<Vec<u8>, SessionId>> = RefCell::new(HashMap::new());
+    static SEAMS: RefCell<Option<Seams>> = const { RefCell::new(None) };
+}
+
+/// What the seams between a classification and its commit saw
+/// ([`crate::node::keys`]): how often each guard dropped a token that went
+/// stale (witnesses), and every commit that broke a seam's invariant.
+#[derive(Debug, Default, Clone)]
+pub struct Seams {
+    /// Tokens dropped, by the guard that dropped them.
+    pub dropped: std::collections::BTreeMap<&'static str, u64>,
+    /// Invariants a commit broke: a token committed to a session other than
+    /// the one that opened it, or on a retired node's cell.
+    pub broken: Vec<&'static str>,
+}
+
+/// A guard dropped a stale token (`why`).
+pub fn seam_dropped(why: &'static str) {
+    SEAMS.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            *s.dropped.entry(why).or_default() += 1;
+        }
+    });
+}
+
+/// A token is committed: `what` must hold.
+pub fn seam_commit(ok: bool, what: &'static str) {
+    if ok {
+        return;
+    }
+    SEAMS.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.broken.push(what);
+        }
+    });
+}
+
+pub fn take_seams() -> Seams {
+    SEAMS.with(|s| {
+        s.borrow_mut()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    })
 }
 
 pub fn set_node(i: usize) {
@@ -168,6 +212,7 @@ pub fn journal(on: bool) {
     JOURNAL.with(|j| *j.borrow_mut() = on.then(Vec::new));
     SESSIONS.with(|j| *j.borrow_mut() = on.then(Vec::new));
     RELAY.with(|j| *j.borrow_mut() = on.then(Vec::new));
+    SEAMS.with(|j| *j.borrow_mut() = on.then(Seams::default));
     DATA.with(|d| d.borrow_mut().clear());
 }
 
@@ -209,14 +254,25 @@ fn kept() -> bool {
     SESSIONS.with(|j| j.borrow().is_some())
 }
 
-pub fn data_sent(bytes: &[u8]) {
+pub fn data_sent(bytes: &[u8], s: SessionId) {
     if kept() {
-        DATA.with(|d| d.borrow_mut().insert(bytes.to_vec()));
+        DATA.with(|d| {
+            if let Some(previous) = d.borrow_mut().insert(bytes.to_vec(), s) {
+                assert_eq!(previous, s);
+            }
+        });
     }
 }
 
-pub fn is_data(bytes: &[u8]) -> bool {
-    kept() && DATA.with(|d| d.borrow().contains(bytes))
+pub fn data_arrived(bytes: &[u8]) {
+    if kept()
+        && let Some(s) = DATA.with(|d| d.borrow().get(bytes).copied())
+    {
+        session(
+            IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+            SessionObs::DataArrived { s },
+        );
+    }
 }
 
 pub fn path(peer: IpAddr, o: PathObs) {
@@ -234,4 +290,22 @@ pub fn take_path() -> Vec<Obs> {
             .map(std::mem::take)
             .unwrap_or_default()
     })
+}
+
+#[test]
+fn delayed_data_keeps_its_session_after_both_indexes_are_reused() {
+    journal(true);
+    let first = (2, 3, [1; 32]);
+    let second = (2, 3, [2; 32]);
+    data_sent(b"old", first);
+    data_sent(b"new", second);
+    data_arrived(b"new");
+    data_arrived(b"old");
+    data_arrived(b"old");
+    let arrivals: Vec<_> = take_sessions().into_iter().map(|(_, _, o)| o).collect();
+    journal(false);
+    assert_eq!(
+        arrivals,
+        [second, first, first].map(|s| SessionObs::DataArrived { s })
+    );
 }

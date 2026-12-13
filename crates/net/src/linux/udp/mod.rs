@@ -238,6 +238,31 @@ impl UdpSocket {
         }
     }
 
+    /// Non-blocking [`UdpSocket::recv_batch`]: `Ok(None)` when nothing is
+    /// queued (wait with a poll on the socket's fd).
+    pub fn try_recv_batch(&self, batch: &mut RecvBatch) -> io::Result<Option<usize>> {
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(closed_error());
+            }
+            match batch.recvmmsg_flags(
+                self.fd.as_raw_fd(),
+                libc::MSG_DONTWAIT | libc::MSG_WAITFORONE,
+            ) {
+                Ok(0) => return Ok(None),
+                Ok(n) => return Ok(Some(n)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) => {
+                    if self.closed.load(Ordering::Acquire) {
+                        return Err(closed_error());
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
     pub fn send_to(&self, buf: &[u8], dst: SocketAddr) -> io::Result<()> {
         let mut sa = sockaddr::RawSockaddr::default();
         let len = sockaddr::to_raw(dst, self.v4, &mut sa)

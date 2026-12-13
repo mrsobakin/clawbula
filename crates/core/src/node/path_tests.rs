@@ -3,7 +3,6 @@
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::sim::{Datagram, Sim, merged, node_cfg, udp_packet};
@@ -198,12 +197,12 @@ impl Net {
     }
 
     fn answered(&self, x: usize, vpn: IpAddr) -> bool {
-        let hi = self.sim.node(x).hostmap.by_vpn_addr(vpn);
-        hi.is_some_and(|hi| hi.timers.dead_since().is_none())
+        let t = self.sim.node(x).timers(vpn);
+        t.is_some_and(|t| t.dead_since().is_none())
     }
 
-    fn stat(&self, x: usize, f: impl Fn(&Stats) -> &std::sync::atomic::AtomicU64) -> u64 {
-        f(&self.sim.node(x).stats).load(Ordering::Relaxed)
+    fn stat(&self, x: usize, f: impl Fn(&Stats) -> &u64) -> u64 {
+        *f(self.sim.node(x).stats())
     }
 }
 
@@ -596,7 +595,7 @@ fn b_datagram(net: &mut Net, payload: &[u8]) -> Datagram {
     buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(&p);
     let now = net.sim.now;
     let n = &mut net.sim.nodes[net.b];
-    n.worker
+    n.node
         .handle_tun(now, &mut buf, HEADROOM, p.len(), &mut n.out);
     let (dst, data) = n.out.udp.pop().unwrap();
     Datagram {
@@ -612,7 +611,7 @@ fn a_raced_copy_moves_the_remote_until_the_peers_next_packet() {
     let attacker = sa("198.51.100.66:31337");
     let a = net.a;
     for (x, leads) in [(net.a, false), (net.b, true)] {
-        net.sim.node(x).tweaks.set_leads(leads);
+        net.sim.node_mut(x).tweaks.set_leads(leads);
     }
 
     let d = b_datagram(&mut net, b"fresh");
@@ -679,7 +678,7 @@ fn no_firewall_reject_reaches_an_unconfirmed_remote() {
         buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(&p);
         let now = net.sim.now;
         let n = &mut net.sim.nodes[net.b];
-        n.worker
+        n.node
             .handle_tun(now, &mut buf, HEADROOM, p.len(), &mut n.out);
         let (dst, data) = n.out.udp.pop().unwrap();
         Datagram {
@@ -695,11 +694,8 @@ fn no_firewall_reject_reaches_an_unconfirmed_remote() {
         net.sim.queue.push_back(d);
         net.sim.run();
     };
-    let drops = |net: &Net| net.sim.node(a).stats.fw_drops_in.load(Ordering::Relaxed);
-    let confirmed = |net: &Net| {
-        let hi = net.sim.node(a).hostmap.by_vpn_addr(ip(B)).unwrap();
-        hi.path.load().gates.confirmed
-    };
+    let drops = |net: &Net| net.sim.node(a).stats().fw_drops_in;
+    let confirmed = |net: &Net| net.sim.node(a).snap(ip(B)).unwrap().gates.confirmed;
     // Confirmed, a denied packet is rejected back to b.
     let (before, d) = (drops(&net), datagram(&mut net, 2001));
     net.sim.nodes[net.b].tun_rx.clear();
@@ -830,8 +826,9 @@ impl Classes {
     }
 
     fn class(&self) -> String {
-        let hi = self.sim.node(self.a).hostmap.by_vpn_addr(ip(B)).unwrap();
-        self.sim.node(self.a).current_class(&hi)
+        let n = self.sim.node(self.a);
+        let hi = n.hostmap().by_vpn_addr(ip(B)).unwrap();
+        n.env.current_class(&n.ctl, hi)
     }
 
     fn run_until(&mut self, want: SocketAddr, max: Duration) -> Vec<SocketAddr> {
@@ -926,17 +923,11 @@ fn raced_copies_never_keep_the_lighthouse() {
     // current remote); returns whether its rate limit or the unconfirmed
     // remote refused it.
     let ask_book = |t: &mut Classes| {
-        let limited = |t: &Classes| {
-            t.sim
-                .node(lhn)
-                .stats
-                .replies_limited
-                .load(Ordering::Relaxed)
-        };
+        let limited = |t: &Classes| t.sim.node(lhn).stats().replies_limited;
         let before = limited(t);
         t.sim.with_node(lhn, |n, now, out| {
-            let hi = n.hostmap.by_vpn_addr(ip(A)).unwrap();
-            let ca_id = n.advert.load().cas[0].id;
+            let hi = n.hostmap().by_vpn_addr(ip(A)).unwrap();
+            let ca_id = n.ctl.advert.cas[0].id;
             let mut body = Vec::new();
             crate::codec::book::BookList {
                 req_id: 1,
@@ -945,7 +936,7 @@ fn raced_copies_never_keep_the_lighthouse() {
             }
             .encode(&mut body);
             let mut buf = vec![0u8; 4096];
-            n.answer_book_list(now, &hi, &body, &mut buf, out);
+            n.answer_book_list(now, hi, &body, &mut buf, out);
         });
         limited(t) > before
     };
@@ -961,7 +952,7 @@ fn raced_copies_never_keep_the_lighthouse() {
         buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(&p);
         let now = t.sim.now;
         let n = &mut t.sim.nodes[a];
-        n.worker
+        n.node
             .handle_tun(now, &mut buf, HEADROOM, p.len(), &mut n.out);
         let (dst, data) = n.out.udp.pop().unwrap();
         // The racer's copy lands first; the real one is then a replay.
@@ -995,8 +986,7 @@ fn raced_copies_never_keep_the_lighthouse() {
     }
     // Once A answers there, the remote is confirmed and books are answered.
     assert!(t.sim.ping_pong(a, lhn, 7, 8));
-    let hi = t.sim.node(lhn).hostmap.by_vpn_addr(ip(A)).unwrap();
-    assert!(hi.path.load().gates.confirmed);
+    assert!(t.sim.node(lhn).snap(ip(A)).unwrap().gates.confirmed);
     let delivered = t.sim.delivered;
     assert!(!ask_book(&mut t), "a book answer once confirmed");
     assert!(t.sim.delivered > delivered);
@@ -1007,13 +997,8 @@ fn raced_copies_never_keep_the_lighthouse() {
         "non-vacuous: the racer was sent something"
     );
     assert!(sent.iter().all(|&n| n <= small), "{sent:?}");
-    let seen = t
-        .sim
-        .node(lhn)
-        .hostmap
-        .by_vpn_addr(ip(A))
-        .unwrap()
-        .with_path(|m| m.remembered());
+    let n = t.sim.node(lhn);
+    let seen = n.path_of(n.hostmap().by_vpn_addr(ip(A)).unwrap(), |m| m.remembered());
     assert_eq!(seen, Some([Some(pub_addr(1)), None]));
 }
 
@@ -1037,16 +1022,13 @@ fn a_raced_members_lighthouse_test_request_stays_small() {
         drop(d)
     }));
     let remote = |t: &Classes| t.sim.node(a).tunnel(ip(LHV)).unwrap().current_remote;
-    let confirmed = |t: &Classes| {
-        let hi = t.sim.node(a).hostmap.by_vpn_addr(ip(LHV)).unwrap();
-        hi.path.load().gates.confirmed
-    };
+    let confirmed = |t: &Classes| t.sim.node(a).snap(ip(LHV)).unwrap().gates.confirmed;
     // a's lighthouse keepalive now: the sizes of what it sent to `to`.
     let keepalive = |t: &mut Classes, to: SocketAddr| {
         sent.borrow_mut().clear();
         t.sim.with_node(a, |n, now, out| {
-            let mut ctl = n.control.lock();
-            n.with_lighthouse(&mut ctl, now, out, |lh, io| lh.keepalive(now, io));
+            let (e, ctl) = n.parts();
+            e.with_lighthouse(ctl, now, out, |lh, io| lh.keepalive(now, io));
         });
         t.sim.run();
         let to_lh = sent.borrow();
@@ -1071,7 +1053,7 @@ fn a_raced_members_lighthouse_test_request_stays_small() {
     buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(&p);
     let now = t.sim.now;
     let n = &mut t.sim.nodes[lhn];
-    n.worker
+    n.node
         .handle_tun(now, &mut buf, HEADROOM, p.len(), &mut n.out);
     let (dst, data) = n.out.udp.pop().unwrap();
     t.sim.queue.push_back(Datagram {
@@ -1102,9 +1084,16 @@ fn path_snapshots_list_the_relays() {
     let mut net = lan_net("", "");
     assert!(net.sim.ping_pong(net.a, net.b, 1234, 4321));
     let node = net.sim.node(net.a);
-    let hi = node.hostmap.by_vpn_addr(ip(B)).expect("peer tunnel");
-    let inputs = PathInputs::new(node, Some(&hi));
-    let v = inputs.snapshot(node, &hi, crate::time::Instant::now());
+    let hi = node.hostmap().session_by_vpn(ip(B)).expect("peer tunnel");
+    let inputs = PathInputs::new(&node.env, &node.ctl, Some(hi));
+    let timers = node.ctl.hostmap.shared(hi.vpn_addr()).map(|sh| &sh.timers);
+    let v = inputs.snapshot(
+        &node.env,
+        &node.ctl.lighthouse,
+        hi,
+        timers,
+        crate::time::Instant::now(),
+    );
     assert_eq!(v.relays, node.relays_for(&hi.vpn_addrs).as_slice());
     assert!(!v.relays.contains(&ip(B)), "a peer is never its own relay");
 }
@@ -1218,8 +1207,8 @@ fn leaving_the_lan_of_our_lighthouse() {
 fn a_one_way_receiver_promotes() {
     let mut net = lan_net("", "");
     net.up();
-    net.sim.node(net.b).tweaks.set_no_rounds(true);
-    net.sim.node(net.a).tweaks.set_leads(true);
+    net.sim.node_mut(net.b).tweaks.set_no_rounds(true);
+    net.sim.node_mut(net.a).tweaks.set_leads(true);
     net.set_policy(|_| Fate::Deliver);
     let end = net.sim.now.mono + Duration::from_secs(20);
     let mut n = 0u16;

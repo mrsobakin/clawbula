@@ -335,8 +335,9 @@ mod tests {
              [psk]\nkeys = [\"WlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlpaWlo=\"]\n",
         )
         .unwrap_or_else(|e| panic!("{e}"));
-        let node = Arc::new(Node::new(&cfg, &material, now).unwrap());
-        let resolver = Arc::new(RwLock::new(Arc::new(NodeDns::new(node, &cfg.dns))));
+        let mut node = Node::new(&cfg, &material, now).unwrap();
+        let source = clawbula_core::dns::DnsSource::of(&mut node);
+        let resolver = Arc::new(RwLock::new(Arc::new(NodeDns::new(source, &cfg.dns))));
         let sent: Sent = Arc::default();
         let s = sent.clone();
         let tap = DnsTap::start(resolver, 1300, Box::new(move |p| s.lock().push(p.to_vec())));

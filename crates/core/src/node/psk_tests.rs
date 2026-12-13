@@ -3,7 +3,6 @@
 use std::cell::Cell;
 use std::net::IpAddr;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::sim::{Ca, Sim, merged, node_cfg, udp_packet};
@@ -190,19 +189,9 @@ fn mismatched_psk_gets_no_tunnel_and_no_reply() {
         assert!(sim.nodes[1].take_tun().is_empty());
         assert_eq!(sent_by_b.get(), 0, "{ka:?}/{kb:?}: b answered");
         assert!(sim.node(1).pending_handshakes().is_empty());
+        assert!(sim.node(0).stats().handshakes_timed_out >= 1);
         assert!(
-            sim.node(0)
-                .stats
-                .handshakes_timed_out
-                .load(Ordering::Relaxed)
-                >= 1
-        );
-        assert!(
-            sim.node(1)
-                .stats
-                .handshakes_psk_rejected
-                .load(Ordering::Relaxed)
-                >= 2,
+            sim.node(1).stats().handshakes_psk_rejected >= 2,
             "every retry is rejected"
         );
         assert_ne!(sim.node(0).network_id(), sim.node(1).network_id());
@@ -315,13 +304,7 @@ fn reload_without_keys_keeps_the_old_node() {
     traffic(&mut sim, 12);
     assert_eq!(local_index(&sim, 0, 1), idx);
     assert_eq!(tunnel_key(&sim, 0, 1), Some(id(1)));
-    assert_eq!(
-        sim.node(1)
-            .stats
-            .handshakes_psk_rejected
-            .load(Ordering::Relaxed),
-        0
-    );
+    assert_eq!(sim.node(1).stats().handshakes_psk_rejected, 0);
 }
 
 #[test]
@@ -335,10 +318,7 @@ fn two_key_fallback() {
     assert_eq!(sim.nodes[1].take_tun(), vec![pkt]);
     assert_eq!(tunnel_key(&sim, 0, 1), Some(id(1)));
     assert_eq!(
-        sim.node(1)
-            .stats
-            .handshakes_psk_rejected
-            .load(Ordering::Relaxed),
+        sim.node(1).stats().handshakes_psk_rejected,
         // Initial cert requests on primary key + one message 1 (head and
         // tail) on primary after cert reply.
         crate::crypto::FALLBACK_AFTER as u64 + 2
@@ -369,8 +349,12 @@ fn initiator_hint_after_silent_retries() {
     let pkt = udp_packet(ip("10.0.0.1"), ip("10.0.0.2"), 1, 2, b"x");
     sim.send_tun(0, &pkt);
     let hinted = |sim: &Sim| {
-        sim.node(0)
-            .with_control(|c| c.tunnels.pending(ip("10.0.0.2"), |p| p.hinted))
+        sim.node(0).read(|c| {
+            c.tunnels
+                .get(ip("10.0.0.2"))
+                .and_then(|st| st.payload())
+                .map(|p| p.hinted)
+        })
     };
     sim.advance(Duration::from_millis(900), Duration::from_millis(50));
     assert_eq!(hinted(&sim), Some(false));

@@ -39,6 +39,9 @@ const LH: &str = "10.0.0.100";
 const LH_NODE: usize = 0;
 
 const TRAFFIC: Duration = Duration::from_millis(100);
+
+/// The local indexes a run draws from (see [`Run::new`]).
+const INDEX_SPACE: u32 = 8;
 const NAT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Max jittered probe backoff plus one check and round.
@@ -224,6 +227,14 @@ struct Wire {
     lh_latency: [u64; 2],
     ext_latency: u64,
     local: [Vec<SocketAddr>; 2],
+    /// Late copies of datagrams (until the run settles): a copy of one in
+    /// ten arrives again up to 30 s later as a batch held since the
+    /// original arrived ([`super::sim::Seams`]), its own RNG keeping the
+    /// scenario's draws as they were.
+    dup: Option<StdRng>,
+    /// The copies on their way (dropped when the run settles): when due,
+    /// when held since, and the datagram.
+    copies: Vec<(Instant, Instant, Datagram)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -340,11 +351,14 @@ struct Run {
     sessions: SessionCheck<SessionId>,
     /// True once settled if at least one direct path or relay is usable.
     reachable: bool,
-    session_of: std::collections::HashMap<(usize, u32), SessionId>,
     data: u64,
     rl: RelayCheck,
     relay_node: Option<usize>,
     meter: Option<Box<outage::Meter>>,
+    /// Reloads of a peer during the turbulence: their own RNG (so the
+    /// scenario's draws stay as they were), the next one's time, and the
+    /// last time one may happen.
+    reloads: Option<(StdRng, Instant, Instant)>,
 }
 
 impl Run {
@@ -401,6 +415,8 @@ impl Run {
             lh_latency: [0; 2],
             ext_latency: 0,
             local: [0, 1].map(|x| vec![lan_addr(x), static_addr(x)]),
+            dup: None,
+            copies: Vec::new(),
         }));
         let delayed = Rc::new(RefCell::new(Vec::new()));
         let released = Rc::new(RefCell::new(std::collections::HashSet::new()));
@@ -413,6 +429,12 @@ impl Run {
             }
             let mut w = w.borrow_mut();
             let t = now.get();
+            if let Some(r) = &mut w.dup
+                && r.random_bool(0.1)
+            {
+                let late = ms(r.random_range(0..30_000));
+                w.copies.push((t + late, t, d.clone()));
+            }
             if t < w.blackout_until || (t < w.lh_down_until && (d.src == w.lh || d.dst == w.lh)) {
                 return true;
             }
@@ -491,11 +513,11 @@ impl Run {
             check: PathCheck::default(),
             sessions: SessionCheck::default(),
             reachable: false,
-            session_of: std::collections::HashMap::new(),
             data: 0,
             rl: RelayCheck::default(),
             relay_node,
             meter: None,
+            reloads: None,
         }
     }
 
@@ -504,11 +526,10 @@ impl Run {
     }
 
     fn remote(&self, x: usize) -> Option<SocketAddr> {
-        self.sim
-            .node(self.ab[x])
-            .hostmap
+        let n = self.sim.node(self.ab[x]);
+        n.hostmap()
             .by_vpn_addr(self.vpn(1 - x))
-            .and_then(|h| h.remote().addr())
+            .and_then(|h| n.remote_of(h).addr())
     }
 
     fn path_of(&self, x: usize, r: Option<SocketAddr>) -> Option<Path> {
@@ -538,10 +559,10 @@ impl Run {
             return RELAY_KEY;
         };
         let x = usize::from(!self.sim.leads(self.ab[0], self.ab[1]));
-        let class = self
-            .sim
-            .node(self.ab[x])
-            .path_class(self.vpn(1 - x), self.addr_on(x, p))
+        let n = self.sim.node(self.ab[x]);
+        let class = n
+            .env
+            .path_class(&n.ctl, self.vpn(1 - x), self.addr_on(x, p))
             .unwrap_or(path::Class::Public);
         Key(class, self.addr_on(x, p).is_ipv6())
     }
@@ -572,8 +593,8 @@ impl Run {
 
     fn machine<R>(&self, x: usize, f: impl FnOnce(&path::PeerPath) -> R) -> Option<R> {
         let n = self.sim.node(self.ab[x]);
-        let h = n.hostmap.by_vpn_addr(self.vpn(1 - x))?;
-        h.with_path(|m| f(m))
+        let h = n.hostmap().by_vpn_addr(self.vpn(1 - x))?;
+        n.path_of(h, f)
     }
 
     fn observe(&mut self) {
@@ -696,10 +717,8 @@ impl Run {
                 let t = now.saturating_duration_since(self.t0);
                 writeln!(self.log.lines, "{t:?} obs {} {o:?}", ["a", "b"][x]).unwrap();
             }
-            if let SessionObs::DataArrived { index } = o {
+            if let SessionObs::DataArrived { s } = o {
                 self.data += 1;
-                let s = self.session_of.get(&(x, index)).copied();
-                let s = s.unwrap_or((index, u32::MAX));
                 self.sessions.data_arrived(now, 1 - x, &s, self.settled);
                 continue;
             }
@@ -712,8 +731,6 @@ impl Run {
                     expires,
                     initiator,
                 } => {
-                    self.session_of.insert((x, s.0), s);
-                    self.session_of.insert((x, s.1), s);
                     self.sessions.installed(x, s, expires);
                     if initiator {
                         let judge = self.settled && self.reachable;
@@ -803,6 +820,45 @@ impl Run {
 
     fn step(&mut self) {
         let now = self.sim.now.mono;
+        if let Some((rng, at, until)) = &mut self.reloads
+            && now >= *at
+            && now < *until
+        {
+            *at = now + Duration::from_millis(rng.random_range(3_000..15_000));
+            // A peer reloads, or the relay, holding relayed packets between
+            // the sender's cell and the destination's, reloads (its cells
+            // retired under them) or closes its tunnel to a peer.
+            let x = rng.random_range(0..4);
+            let y = rng.random_range(0..2);
+            let t = now.saturating_duration_since(self.t0);
+            let what = ["reload a", "reload b", "reload lh", "close lh's tunnel to"][x];
+            match x {
+                0 | 1 => {
+                    writeln!(self.log.lines, "{t:?} {what}").unwrap();
+                    self.reload(x);
+                }
+                2 => {
+                    writeln!(self.log.lines, "{t:?} {what} at its next relay").unwrap();
+                    self.sim.at_relay_seam = Some(Box::new(|sim| {
+                        let n = &sim.nodes[LH_NODE];
+                        let (cfg, m) = (n.cfg.clone(), n.material.clone());
+                        sim.rebuild(LH_NODE, &cfg, m).unwrap();
+                    }));
+                    self.sessions.disturbed();
+                }
+                _ => {
+                    let vpn = self.vpn(y);
+                    let p = ["a", "b"][y];
+                    writeln!(self.log.lines, "{t:?} {what} {p} at its next relay").unwrap();
+                    self.sim.at_relay_seam = Some(Box::new(move |sim| {
+                        let now = sim.now;
+                        let n = &mut sim.nodes[LH_NODE];
+                        n.node.close_tunnel(now, vpn, &mut n.out);
+                    }));
+                    self.sessions.disturbed();
+                }
+            }
+        }
         if now >= self.next_traffic && self.meter.is_some() {
             self.next_traffic = now + TRAFFIC;
             self.app_send();
@@ -831,11 +887,23 @@ impl Run {
         }
         let due: Vec<Datagram> = {
             let mut dl = self.delayed.borrow_mut();
+            let mut w = self.wire.borrow_mut();
+            let (copies, later) = std::mem::take(&mut w.copies)
+                .into_iter()
+                .partition::<Vec<_>, _>(|d| d.0 <= now);
+            w.copies = later;
             let (due, later) = std::mem::take(&mut *dl)
                 .into_iter()
-                .partition(|d| d.0 <= now);
+                .partition::<Vec<_>, _>(|d| d.0 <= now);
             *dl = later;
-            due.into_iter().map(|d: (Instant, Datagram)| d.1).collect()
+            let mut due: Vec<Datagram> = due.into_iter().map(|d| d.1).collect();
+            for (_, since, d) in copies {
+                if let Some(s) = &mut self.sim.seams {
+                    s.hold(d.data.clone(), since);
+                }
+                due.push(d);
+            }
+            due
         };
         for d in due {
             self.released.borrow_mut().insert(d.data.clone());
@@ -859,6 +927,17 @@ impl Run {
         self.sim.tick();
         self.app_receive();
         self.track();
+    }
+
+    /// Peer `x` reloads its config (a new node inheriting from the old one,
+    /// as the driver swaps them): the old node's cells are retired while
+    /// steps on stale tables may still reach them.
+    fn reload(&mut self, x: usize) {
+        let i = self.ab[x];
+        let n = &self.sim.nodes[i];
+        let (cfg, m) = (n.cfg.clone(), n.material.clone());
+        self.sim.rebuild(i, &cfg, m).unwrap();
+        self.sessions.disturbed();
     }
 
     fn payload(x: usize, n: u16) -> Vec<u8> {
@@ -900,8 +979,10 @@ impl Run {
         let mut o = String::new();
         for x in 0..2 {
             let n = self.sim.node(self.ab[x]);
-            let t = n.hostmap.read();
+            let t = n.hostmap();
             for h in t.host_list(self.vpn(1 - x)) {
+                let remote = n.remote_of(h);
+                let h = t.get(h).unwrap();
                 writeln!(
                     o,
                     "{} session {} initiator {} rx_seen {} remote {:?}",
@@ -909,11 +990,11 @@ impl Run {
                     h.local_index,
                     h.cs.initiator,
                     h.rx_seen(),
-                    h.remote()
+                    remote
                 )
                 .unwrap();
             }
-            writeln!(o, "{} stats {:?}", ["a", "b"][x], n.stats).unwrap();
+            writeln!(o, "{} stats {:?}", ["a", "b"][x], n.stats()).unwrap();
         }
         o
     }
@@ -968,6 +1049,7 @@ struct Outcome {
     nodes: String,
     data: u64,
     evicted_losses: u32,
+    seams: wiretap::Seams,
 }
 
 fn explore(seed: u64) -> Outcome {
@@ -975,7 +1057,28 @@ fn explore(seed: u64) -> Outcome {
 }
 
 fn explore_scenario(s: Scenario, seed: u64) -> Outcome {
+    // The seams between classification and commit, explored until the run
+    // settles, each from its own RNG (the scenario's draws stay as they
+    // were): indexes from a small space, the most recently freed first
+    // (reused while held tokens still name their old sessions), late copies
+    // of datagrams committed as batches held since their originals arrived
+    // ([`super::sim::Seams`]), reloads of a peer, the relay reloaded or
+    // closing a tunnel between the sender's cell and the destination's
+    // ([`super::sim::Sim::at_relay_seam`]), and handshake public-key
+    // work committed at its node's next event, other events run between
+    // ([`super::sim::Sim::hold_released`]).
+    crate::random::index_space(Some(INDEX_SPACE));
     let mut run = Run::new(&s, seed);
+    run.sim.seams = Some(super::sim::Seams::default());
+    run.sim.hold_released = true;
+    run.sim.hold_relays = true;
+    run.wire.borrow_mut().dup = Some(StdRng::seed_from_u64(seed ^ 0xd0b1e));
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x2e10ad);
+    let first = run.t0 + Duration::from_millis(rng.random_range(2_000..30_000));
+    // Settling starts after the turbulence: the last reload leaves time to
+    // recover within it.
+    let until = run.t0 + s.turbulence.saturating_sub(Duration::from_secs(5));
+    run.reloads = Some((rng, first, until));
     run.step();
     let start = run.sim.now.mono;
     for (at, e) in &s.events {
@@ -1010,6 +1113,18 @@ fn explore_scenario(s: Scenario, seed: u64) -> Outcome {
         s.turbulence, s.final_up, s.final_latency
     )
     .unwrap();
+    // No late copies once the run settles.
+    run.sim.seams = None;
+    run.sim.hold_released = false;
+    run.sim.hold_relays = false;
+    for i in 0..run.sim.nodes.len() {
+        run.sim.run_stashed(i);
+    }
+    {
+        let mut w = run.wire.borrow_mut();
+        w.dup = None;
+        w.copies.clear();
+    }
     // Drain packets still in flight from the turbulent phase.
     run.run_for(ms(200));
     let any = run.relay
@@ -1059,15 +1174,20 @@ fn explore_scenario(s: Scenario, seed: u64) -> Outcome {
     let mut v = std::mem::take(&mut run.log.violations);
     v.extend(conv.into_iter().map(|c| c.0));
     for (idx, n) in run.sim.nodes.iter().enumerate() {
-        if let Err(e) = n.node.control.lock().hs.by_index.check() {
+        if let Err(e) = n.node.ctl.hs.by_index.check() {
             v.push(format!("node {idx} pending_indexes: {e}"));
         }
-        if let Err(e) = n.node.orphan_tails.lock().check() {
+        if let Err(e) = n.node.orphan_tails().check() {
             v.push(format!("node {idx} orphan_tails: {e}"));
         }
     }
+    let seams = wiretap::take_seams();
+    for b in &seams.broken {
+        v.push(format!("seams: {b}"));
+    }
     let nodes = run.nodes();
     crate::random::seed(None);
+    crate::random::index_space(None);
     wiretap::journal(false);
     Outcome {
         scenario: s,
@@ -1076,6 +1196,7 @@ fn explore_scenario(s: Scenario, seed: u64) -> Outcome {
         nodes,
         data: run.data,
         evicted_losses: run.sessions.evicted_losses,
+        seams,
     }
 }
 
@@ -1088,9 +1209,13 @@ fn check_scenarios(seeds: impl Iterator<Item = u64>, scenario: fn(u64) -> Scenar
     let mut reports = String::new();
     let (mut count, mut failed) = (0, 0);
     let (mut data, mut lost, mut losing) = (0, 0, 0);
+    let mut dropped = std::collections::BTreeMap::new();
     for seed in seeds {
         count += 1;
         let o = explore_scenario(scenario(seed), seed);
+        for (why, n) in &o.seams.dropped {
+            *dropped.entry(*why).or_insert(0u64) += n;
+        }
         data += o.data;
         lost += o.evicted_losses;
         losing += u32::from(o.evicted_losses > 0);
@@ -1111,6 +1236,7 @@ fn check_scenarios(seeds: impl Iterator<Item = u64>, scenario: fn(u64) -> Scenar
     println!(
         "{count} seeds: {lost} of {data} data packets lost on evicted sessions, in {losing} seeds"
     );
+    println!("{count} seeds: stale tokens dropped by the seams' guards: {dropped:?}");
     assert!(
         failed == 0,
         "{failed} of {count} seeds failed:\n{summary}\n{reports}"
@@ -1120,6 +1246,12 @@ fn check_scenarios(seeds: impl Iterator<Item = u64>, scenario: fn(u64) -> Scenar
 #[test]
 fn explore_seeds() {
     check_seeds(0..24);
+}
+
+#[test]
+fn responder_handshake_restores_a_dead_path() {
+    // The responder accepts a handshake on a new address after path death.
+    check_seeds([539, 552].into_iter());
 }
 
 #[test]

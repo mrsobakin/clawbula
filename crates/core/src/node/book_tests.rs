@@ -66,7 +66,7 @@ fn offer(sim: &mut Sim, i: usize, cert: &Certificate) -> MergeOutcome {
     let pki = sim.node(i).pki.clone();
     let v = verify_for_book(pki.state.ca_pool(), cert.clone()).unwrap();
     sim.with_node(i, |n, now, out| {
-        n.with_control(|c| n.merge_offered(c, now, v, out))
+        n.with_control(|e, c| e.merge_offered(c, now, v, out))
     })
 }
 
@@ -74,9 +74,8 @@ fn conntrack(sim: &Sim, i: usize) -> usize {
     sim.node(i).firewall.conntrack_len()
 }
 
-fn stat(sim: &Sim, i: usize, f: fn(&super::Stats) -> &std::sync::atomic::AtomicU64) -> u64 {
-    let s = &sim.node(i).stats;
-    s.get(f(s))
+fn stat(sim: &Sim, i: usize, f: fn(&super::Stats) -> &u64) -> u64 {
+    *f(sim.node(i).stats())
 }
 
 /// Two static peers `a` (10.0.0.1) and `b` (10.0.0.2) with traffic tracked
@@ -116,17 +115,17 @@ fn a_new_key_in_the_book_evicts_the_session_and_its_conntrack() {
     // An older certificate for the address changes nothing.
     let older = sign(&ca, "b-old", "10.0.0.2/24", cb.not_before() - 5, new_key());
     assert_eq!(offer(&mut sim, a, &older), MergeOutcome::Unchanged);
-    assert!(sim.node(a).hostmap.by_vpn_addr(vb).is_some());
+    assert!(sim.node(a).hostmap().session_by_vpn(vb).is_some());
     let tracked = conntrack(&sim, a);
     let newer = sign(&ca, "b", "10.0.0.2/24", cb.not_before() + 5, new_key());
     assert_eq!(offer(&mut sim, a, &newer), MergeOutcome::Rekeyed);
     assert!(
-        sim.node(a).hostmap.by_vpn_addr(vb).is_none(),
+        sim.node(a).hostmap().session_by_vpn(vb).is_none(),
         "evicted at once"
     );
     assert!(
         sim.node(a)
-            .with_control(|c| c.tunnels.with(vb, |st| st.sessions().len()))
+            .read(|c| c.tunnels.get(vb).map(|st| st.sessions().count()))
             .unwrap_or(0)
             == 0
     );
@@ -149,7 +148,7 @@ fn a_revocation_evicts_the_session_and_refuses_the_revoked_key() {
         Vec::new(),
     );
     assert_eq!(offer(&mut sim, a, &rev), MergeOutcome::Revoked);
-    assert!(sim.node(a).hostmap.by_vpn_addr(vb).is_none());
+    assert!(sim.node(a).hostmap().session_by_vpn(vb).is_none());
     assert_eq!(conntrack(&sim, a), 0);
     assert_eq!(sim.node(a).book_key(vb, sim.now.unix_secs()), None);
     // `b`, still on its revoked certificate, cannot come back once it notices
@@ -211,7 +210,10 @@ fn a_same_key_renewal_that_narrows_permissions_evicts() {
     let key = cb.public_key().to_vec();
     let narrowed = sign_groups(&ca, "10.0.0.2/24", cb.not_before() + 5, key, &["g1"]);
     assert_eq!(offer(&mut sim, a, &narrowed), MergeOutcome::Renewed);
-    assert!(sim.node(a).hostmap.by_vpn_addr(vb).is_none(), "evicted");
+    assert!(
+        sim.node(a).hostmap().session_by_vpn(vb).is_none(),
+        "evicted"
+    );
     assert_eq!(conntrack(&sim, a), 0, "flushed");
     assert_eq!(stat(&sim, a, |s| &s.book_evictions), 1);
     // The book keeps the renewal as the address's usable certificate.
@@ -245,7 +247,10 @@ fn a_same_key_renewal_that_narrows_permissions_evicts() {
     let key = cb.public_key().to_vec();
     let renamed = sign(&ca, "other-host", "10.0.0.2/24", cb.not_before() + 5, key);
     assert_eq!(offer(&mut sim, a, &renamed), MergeOutcome::Renewed);
-    assert!(sim.node(a).hostmap.by_vpn_addr(vb).is_none(), "evicted");
+    assert!(
+        sim.node(a).hostmap().session_by_vpn(vb).is_none(),
+        "evicted"
+    );
     assert_eq!(conntrack(&sim, a), 0, "flushed");
     assert_eq!(stat(&sim, a, |s| &s.book_evictions), 1);
 
@@ -305,7 +310,7 @@ fn require_sync_does_not_hold_a_lighthouse_alias() {
     let a = sim.add_node("a", &ya, ma);
     let holds = |sim: &Sim, vpn: &str| {
         let n = sim.node(a);
-        n.with_control(|c| n.sync_holds(c, ip(vpn)))
+        n.env.sync_holds(&n.ctl, ip(vpn))
     };
     assert!(!holds(&sim, "10.0.0.100"));
     assert!(!holds(&sim, "fc00:a::a00:64"), "the lighthouse's alias");
@@ -321,7 +326,7 @@ fn a_reload_keeps_the_grace_period_without_a_new_ca() {
     let ya = node_cfg(&[lh], &[lh.0], "[book]\nsync_timeout = \"30s\"\n");
     let a = sim.add_node("a", &ya, ma.clone());
     let id = ca.ca.cert.ca_id();
-    let synced = |sim: &Sim| sim.node(a).with_control(|c| c.book_sync.is_synced(id));
+    let synced = |sim: &Sim| sim.node(a).read(|c| c.book_sync.is_synced(id));
     sim.advance(secs(20), secs(1));
     assert!(!synced(&sim));
     // A reload (`SIGHUP`) inside the grace period, with the same CAs.
@@ -374,15 +379,11 @@ fn a_tail_is_checked_against_the_book_under_control() {
     let newer = sign(&ca, "b", "10.0.0.2/24", cb.not_before() + 5, new_key());
     let pki = sim.node(a).pki.clone();
     let v = verify_for_book(pki.state.ca_pool(), newer).unwrap();
-    sim.node(a).with_control(|c| c.book.merge(v));
+    sim.node_mut(a).with_control(|_, c| c.book.merge(v));
     let refused = stat(&sim, a, |s| &s.handshakes_superseded);
     release(&mut sim, &tails);
     assert!(sim.node(a).tunnel(vb).is_none());
-    assert!(
-        sim.node(a)
-            .with_control(|c| c.tunnels.answered(vb))
-            .is_none()
-    );
+    assert!(sim.node(a).read(|c| c.tunnels.answered(vb)).is_none());
     assert!(stat(&sim, a, |s| &s.handshakes_superseded) > refused);
 }
 
@@ -406,7 +407,7 @@ fn message_2_is_checked_against_the_book_under_control() {
     );
     let pki = sim.node(a).pki.clone();
     let v = verify_for_book(pki.state.ca_pool(), rev).unwrap();
-    sim.node(a).with_control(|c| c.book.merge(v));
+    sim.node_mut(a).with_control(|_, c| c.book.merge(v));
     let rejected = stat(&sim, a, |s| &s.handshakes_superseded);
     release(&mut sim, &answers);
     assert!(sim.node(a).tunnel(vb).is_none());
@@ -426,10 +427,7 @@ fn a_merge_cancels_the_round_built_for_the_old_key() {
     assert_eq!(offer(&mut sim, a, &newer), MergeOutcome::Rekeyed);
     let now_round = sim.node(a).pending_handshake(vb).unwrap().local_index;
     assert_ne!(now_round, round, "a new round for the new key");
-    assert!(
-        sim.node(a)
-            .with_control(|c| c.hs.by_index.get(&round).is_none())
-    );
+    assert!(sim.node(a).read(|c| c.hs.by_index.get(&round).is_none()));
     release(&mut sim, &answers);
     assert!(
         sim.node(a).tunnel(vb).is_none(),
@@ -518,7 +516,7 @@ fn reload_marks_a_new_ca_unsynced() {
     let ya = node_cfg(&[lh], &[lh.0], "[book]\nsync_timeout = \"30s\"\n");
     let a = sim.add_node("a", &ya, ma.clone());
     let (id1, id2) = (ca1.ca.cert.ca_id(), ca2.ca.cert.ca_id());
-    let synced = |sim: &Sim, id| sim.node(a).with_control(|c| c.book_sync.is_synced(id));
+    let synced = |sim: &Sim, id| sim.node(a).read(|c| c.book_sync.is_synced(id));
     assert!(
         !synced(&sim, id1),
         "a node with lighthouses starts unsynced"
@@ -538,7 +536,7 @@ fn reload_marks_a_new_ca_unsynced() {
     // Without lighthouses, every CA is synced at once.
     let (mn, _) = ca1.host("n", &["10.0.0.9/24"], &[], &[]);
     let n = sim.add_node("n", &node_cfg(&[], &[], ""), mn);
-    assert!(sim.node(n).with_control(|c| c.book_sync.is_synced(id1)));
+    assert!(sim.node(n).read(|c| c.book_sync.is_synced(id1)));
 }
 
 /// No timer drops an expired CA's partition (the book is timeless); the
@@ -584,7 +582,7 @@ fn an_expiring_ca_keeps_its_partition_and_loses_its_sessions() {
     assert!(sim.node(a).tunnel(ip("10.0.0.2")).is_some(), "kept at +110");
     // Its issuer expires at +120: the next periodic check evicts it and
     // flushes conntrack.
-    sim.advance(secs(10) + 2 * super::conn_mgr::CHECK_INTERVAL, secs(1));
+    sim.advance(secs(10) + 2 * super::CHECK_INTERVAL, secs(1));
     assert!(sim.node(a).tunnel(ip("10.0.0.2")).is_none());
     assert_eq!(
         conntrack(&sim, a),
@@ -594,7 +592,7 @@ fn an_expiring_ca_keeps_its_partition_and_loses_its_sessions() {
     // The expired CA's partition stays (its revocations would still
     // shadow), and is still advertised.
     assert_eq!(sim.node(a).book_snapshot().ca_ids().count(), 2);
-    let block = sim.node(a).book_block();
+    let block = sim.node(a).read(|c| c.advert.block());
     assert_eq!(block[0], 2, "both CAs advertised");
     let id = ca.ca.cert.ca_id();
     assert!(
@@ -831,7 +829,10 @@ fn the_node_writes_its_book_throttled_and_flushes_it() {
         sim.now.unix_secs(),
     )
     .unwrap();
-    sim.node(a).attach_book(opened, sim.now);
+    {
+        let now = sim.now;
+        sim.node_mut(a).attach_book(opened, now);
+    }
     assert_eq!(sim.node(a).book_path().as_deref(), Some(path.as_path()));
     // The first write goes at once: our own certificate.
     sim.tick();
@@ -851,9 +852,12 @@ fn the_node_writes_its_book_throttled_and_flushes_it() {
     // A clean shutdown writes what is left at once.
     assert_eq!(offer(&mut sim, a, &d), MergeOutcome::Added);
     assert!(on_disk(&path, &sim, a) < 4);
-    assert!(sim.node(a).flush_book().is_some_and(|r| r.is_ok()));
+    assert!(sim.node_mut(a).flush_book().is_some_and(|r| r.is_ok()));
     assert_eq!(on_disk(&path, &sim, a), 4);
-    assert!(sim.node(a).flush_book().is_none(), "nothing left to write");
+    assert!(
+        sim.node_mut(a).flush_book().is_none(),
+        "nothing left to write"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -874,7 +878,10 @@ fn a_merge_wakes_the_timer_for_the_book_write() {
         sim.now.unix_secs(),
     )
     .unwrap();
-    sim.node(a).attach_book(opened, sim.now);
+    {
+        let now = sim.now;
+        sim.node_mut(a).attach_book(opened, now);
+    }
     sim.tick();
     assert_eq!(on_disk(&path, &sim, a), 1);
     sim.advance(secs(1), ms(100));
@@ -883,9 +890,11 @@ fn a_merge_wakes_the_timer_for_the_book_write() {
     let limit = sim.now.mono + store::WRITE_INTERVAL;
     assert!(armed.is_none_or(|t| t > limit), "{armed:?}");
     assert_eq!(offer(&mut sim, a, &d), MergeOutcome::Added);
-    let due = sim.node(a).book_write_deadline(sim.now.mono).unwrap();
+    let due = sim
+        .node(a)
+        .read(|c| c.book_store.next_write(sim.now.mono))
+        .unwrap();
     assert!(due <= limit);
-    assert_eq!(sim.node(a).timer.lock().armed, Some(due), "woken for it");
     assert_eq!(sim.node(a).poll_timeout(), Some(due));
     sim.advance(store::WRITE_INTERVAL, ms(100));
     assert_eq!(on_disk(&path, &sim, a), 2);
@@ -914,13 +923,22 @@ fn an_unchanged_book_is_not_written_again() {
         sim.now.unix_secs(),
     )
     .unwrap();
-    sim.node(a).attach_book(opened, sim.now);
-    assert_eq!(sim.node(a).book_write_deadline(sim.now.mono), None);
+    {
+        let now = sim.now;
+        sim.node_mut(a).attach_book(opened, now);
+    }
+    assert_eq!(
+        sim.node(a).read(|c| c.book_store.next_write(sim.now.mono)),
+        None
+    );
     // A reload with the same certificate and CAs changes nothing either.
     sim.rebuild(a, &ya, ma).unwrap();
     assert_eq!(sim.node(a).book_path().as_deref(), Some(path.as_path()));
-    assert_eq!(sim.node(a).book_write_deadline(sim.now.mono), None);
-    assert!(sim.node(a).flush_book().is_none());
+    assert_eq!(
+        sim.node(a).read(|c| c.book_store.next_write(sim.now.mono)),
+        None
+    );
+    assert!(sim.node_mut(a).flush_book().is_none());
     assert_eq!(
         std::fs::metadata(&path).unwrap().modified().unwrap(),
         written
@@ -962,8 +980,11 @@ fn a_boot_with_a_wrong_clock_loads_the_book_file_whole() {
         // revocation is in force.
         let o = store::open(&loc(path.clone()), None, &pool, 0).unwrap();
         let a = sim.add_node("a", &node_cfg(&[], &[], ""), ma.clone());
-        sim.node(a).attach_book(o, sim.now);
-        assert!(sim.node(a).flush_book().is_none());
+        {
+            let now = sim.now;
+            sim.node_mut(a).attach_book(o, now);
+        }
+        assert!(sim.node_mut(a).flush_book().is_none());
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "unchanged");
         let snap = sim.node(a).book_snapshot();
         let w = snap.resolve(&pool, ip("10.0.0.9")).unwrap();
@@ -1002,9 +1023,13 @@ fn a_read_only_default_book_is_kept_in_memory() {
 fn a_node_without_a_book_file_never_writes() {
     let (mut sim, _, a, _, _) = pair();
     assert_eq!(sim.node(a).book_path(), None);
-    assert!(sim.node(a).flush_book().is_none());
+    assert!(sim.node_mut(a).flush_book().is_none());
     sim.advance(secs(10), secs(1));
-    assert!(sim.node(a).book_write_deadline(sim.now.mono).is_none());
+    assert!(
+        sim.node(a)
+            .read(|c| c.book_store.next_write(sim.now.mono))
+            .is_none()
+    );
 }
 
 #[test]

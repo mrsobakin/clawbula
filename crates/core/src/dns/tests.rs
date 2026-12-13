@@ -1034,7 +1034,6 @@ fn config_section() {
 #[test]
 fn queries_are_rate_limited_per_client() {
     use crate::node::sim::{Ca, Sim, node_cfg};
-    use std::sync::Arc;
 
     let mut sim = Sim::new();
     let ca = Ca::new(sim.now);
@@ -1044,7 +1043,10 @@ fn queries_are_rate_limited_per_client() {
         &node_cfg(&[], &[], "[lighthouse]\nam_lighthouse = true\n"),
         m,
     );
-    let dns = NodeDns::new(Arc::clone(sim.node(l)), &DnsConfig::default());
+    let dns = NodeDns::new(
+        crate::dns::DnsSource::of(sim.node_mut(l)),
+        &DnsConfig::default(),
+    );
     let t = sim.now;
     let msg = q("lighthouse", TYPE_A).bytes();
     let ask = |client: &str, t| {
@@ -1061,8 +1063,7 @@ fn queries_are_rate_limited_per_client() {
     let later = t.advance(std::time::Duration::from_secs(1));
     let answered = (0..100).filter(|_| ask("10.0.0.1", later)).count();
     assert_eq!(answered, per_sec as usize);
-    let stats = &sim.node(l).stats;
-    assert_eq!(stats.get(&stats.dns_queries_limited), 200 - burst - per_sec);
+    assert_eq!(dns.limited(), 200 - burst - per_sec);
 }
 
 /// Answers a query from `d` at `now` (every query is answered at once).
@@ -1088,7 +1089,6 @@ fn suffixed() -> DnsConfig {
 #[test]
 fn names_resolve_from_the_synced_book() {
     use crate::node::sim::{Ca, Sim, node_cfg};
-    use std::sync::Arc;
 
     let mut sim = Sim::new();
     // IPv4 hosts with derived IPv6 aliases (AAAA) from the CA.
@@ -1107,7 +1107,7 @@ fn names_resolve_from_the_synced_book() {
     let b = sim.add_node("b", &yn, mb);
 
     let cfg = suffixed();
-    let dns = NodeDns::new(Arc::clone(sim.node(l)), &cfg);
+    let dns = NodeDns::new(crate::dns::DnsSource::of(sim.node_mut(l)), &cfg);
     // A lighthouse has no lighthouse to sync with: it is synced at once,
     // and before anyone registered knows only itself.
     assert!(sim.node(l).book_synced());
@@ -1142,7 +1142,7 @@ fn names_resolve_from_the_synced_book() {
     // tunnel or not, from certificates it verified itself.
     assert!(sim.node(b).book_synced());
     assert!(!sim.tunnel(b, a));
-    let dns_b = NodeDns::new(Arc::clone(sim.node(b)), &cfg);
+    let dns_b = NodeDns::new(crate::dns::DnsSource::of(sim.node_mut(b)), &cfg);
     let r = ask_now(&dns_b, sim.now, "lighthouse.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![lh]);
     // A name below the host's, at any depth, finds the host.
@@ -1173,13 +1173,7 @@ fn names_resolve_from_the_synced_book() {
         let r = ask_now(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
         assert_eq!(r.addrs(), vec![ip("10.0.0.3")]);
     }
-    assert!(
-        sim.node(a)
-            .stats
-            .rekeys_started
-            .load(std::sync::atomic::Ordering::Relaxed)
-            >= 2
-    );
+    assert!(sim.node(a).stats().rekeys_started >= 2);
     // A miss for a name nobody has is NXDOMAIN at once; `b` caught up
     // with the lighthouse through the advertised digests alone.
     let r = ask_now(&dns_b, sim.now, "nobody.mynet.internal", TYPE_A);
@@ -1195,7 +1189,7 @@ fn names_resolve_from_the_synced_book() {
     let r = ask_now(&dns, sim.now, "laptop.roam.mynet.internal", TYPE_A);
     assert_eq!(r.addrs(), vec![ip("10.0.0.3")]);
     let other = NodeDns::new(
-        Arc::clone(sim.node(l)),
+        crate::dns::DnsSource::of(sim.node_mut(l)),
         &DnsConfig {
             suffix: "other.lan".into(),
             ..cfg.clone()
@@ -1208,7 +1202,6 @@ fn names_resolve_from_the_synced_book() {
 #[test]
 fn cold_boot_answers_servfail_until_synced() {
     use crate::node::sim::{Ca, Sim, node_cfg};
-    use std::sync::Arc;
 
     let mut sim = Sim::new();
     let ca = Ca::new(sim.now);
@@ -1227,7 +1220,7 @@ fn cold_boot_answers_servfail_until_synced() {
 
     // Before the first sync: misses are SERVFAIL (a stub resolver must not
     // cache them), what we know is answered.
-    let dns_c = NodeDns::new(Arc::clone(sim.node(c)), &cfg);
+    let dns_c = NodeDns::new(crate::dns::DnsSource::of(sim.node_mut(c)), &cfg);
     assert!(!sim.node(c).book_synced());
     let r = ask_now(&dns_c, sim.now, "a.mynet.internal", TYPE_A);
     assert_eq!(r.rcode(), RCODE_SERVFAIL);
@@ -1255,7 +1248,7 @@ fn cold_boot_answers_servfail_until_synced() {
     }));
     let yb = node_cfg(&[(lh, addr_l)], &[lh], "[book]\nsync_timeout = \"5s\"\n");
     let b = sim.add_node("b", &yb, mb);
-    let dns_b = NodeDns::new(Arc::clone(sim.node(b)), &cfg);
+    let dns_b = NodeDns::new(crate::dns::DnsSource::of(sim.node_mut(b)), &cfg);
     sim.tick();
     assert!(sim.tunnel(b, l));
     let r = ask_now(&dns_b, sim.now, "a.mynet.internal", TYPE_A);
@@ -1275,7 +1268,6 @@ fn cold_boot_answers_servfail_until_synced() {
 fn revocations_and_blocklists_remove_names_at_once() {
     use crate::cert::TbsCertificate;
     use crate::node::sim::{Ca, Sim, merged, node_cfg};
-    use std::sync::Arc;
 
     let mut sim = Sim::new();
     let ca = Ca::new(sim.now);
@@ -1294,8 +1286,8 @@ fn revocations_and_blocklists_remove_names_at_once() {
     sim.tick();
     assert!(sim.tunnel(a, l) && sim.tunnel(b, l));
     let cfg = suffixed();
-    let dns_b = NodeDns::new(Arc::clone(sim.node(b)), &cfg);
-    let dns_l = NodeDns::new(Arc::clone(sim.node(l)), &cfg);
+    let dns_b = NodeDns::new(crate::dns::DnsSource::of(sim.node_mut(b)), &cfg);
+    let dns_l = NodeDns::new(crate::dns::DnsSource::of(sim.node_mut(l)), &cfg);
     assert_eq!(
         ask_now(&dns_b, sim.now, "a.mynet.internal", TYPE_A).addrs(),
         vec![ip("10.0.0.1")]
@@ -1337,7 +1329,13 @@ fn revocations_and_blocklists_remove_names_at_once() {
     );
     let material = sim.nodes[b].material.clone();
     sim.rebuild(b, &cfg_b, material).unwrap();
-    let dns_b = NodeDns::new(Arc::clone(sim.node(b)), &cfg);
+    // A query already holding the previous resolver must use the new
+    // blocklist with the new book, even before the runtime swaps resolvers.
+    assert_eq!(
+        ask_now(&dns_b, sim.now, "phone.mynet.internal", TYPE_A).rcode(),
+        RCODE_NXDOMAIN
+    );
+    let dns_b = NodeDns::new(crate::dns::DnsSource::of(sim.node_mut(b)), &cfg);
     let r = ask_now(&dns_b, sim.now, "phone.mynet.internal", TYPE_A);
     assert_eq!(r.rcode(), RCODE_NXDOMAIN);
     let r = ask_now(&dns_b, sim.now, "4.0.0.10.in-addr.arpa", TYPE_PTR);
@@ -1356,7 +1354,6 @@ fn revocations_and_blocklists_remove_names_at_once() {
 #[test]
 fn a_miss_is_answered_at_once_and_resolves_once_synced() {
     use crate::node::sim::{Ca, Sim, node_cfg};
-    use std::sync::Arc;
 
     let mut sim = Sim::new();
     let ca = Ca::new(sim.now);
@@ -1371,7 +1368,7 @@ fn a_miss_is_answered_at_once_and_resolves_once_synced() {
     let b = sim.add_node("b", &yn, mb);
     sim.tick();
     assert!(sim.tunnel(b, l) && sim.node(b).book_synced());
-    let dns_b = NodeDns::new(Arc::clone(sim.node(b)), &suffixed());
+    let dns_b = NodeDns::new(crate::dns::DnsSource::of(sim.node_mut(b)), &suffixed());
     // `d` registers with the lighthouse; `b` has not heard of it yet.
     let _d = sim.add_node("d", &yn, md);
     let mut missed = false;
@@ -1412,7 +1409,6 @@ fn ip6_arpa(addr: &str) -> String {
 #[test]
 fn no_alias_aaaa_without_a_local_alias() {
     use crate::node::sim::{Ca, Sim, node_cfg};
-    use std::sync::Arc;
 
     let mut sim = Sim::new();
     let ca = Ca::with_derived(sim.now, Some("fc00:a::/96"));
@@ -1439,6 +1435,8 @@ fn no_alias_aaaa_without_a_local_alias() {
         suffix: "mynet.internal".into(),
         ..DnsConfig::default()
     };
+    let dns_on = NodeDns::new(crate::dns::DnsSource::of(sim.node_mut(on)), &cfg);
+    let dns_off = NodeDns::new(crate::dns::DnsSource::of(sim.node_mut(off)), &cfg);
     let query = |d: &NodeDns, name: &str, t: u16| {
         let mut out = Vec::new();
         let client = "10.0.0.9".parse().unwrap();
@@ -1453,7 +1451,6 @@ fn no_alias_aaaa_without_a_local_alias() {
         decode(&out)
     };
     // Witness: with the alias on the TUN, both get AAAA answers.
-    let dns_on = NodeDns::new(Arc::clone(sim.node(on)), &cfg);
     assert_eq!(
         query(&dns_on, "on.mynet.internal", TYPE_AAAA).addrs(),
         vec![ip("fc00:a::a00:1")]
@@ -1463,7 +1460,6 @@ fn no_alias_aaaa_without_a_local_alias() {
         vec![ip("fc00:a::a00:64")]
     );
     // Without it, A records only.
-    let dns_off = NodeDns::new(Arc::clone(sim.node(off)), &cfg);
     for name in ["off.mynet.internal", "lighthouse.mynet.internal"] {
         let r = query(&dns_off, name, TYPE_AAAA);
         assert_eq!(r.rcode(), 0, "{name}");

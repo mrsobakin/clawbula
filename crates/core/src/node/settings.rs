@@ -266,49 +266,43 @@ pub struct RuntimeSettings {
 
 /// Test-only overrides of fixed settings, changed while a node runs.
 #[cfg(test)]
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Tweaks {
     /// Runs no path rounds of its own, as a hub.
-    pub no_rounds: std::sync::atomic::AtomicBool,
-    /// Overrides who leads path promotion: 0 computed, 1 follows, 2 leads.
-    pub leads: std::sync::atomic::AtomicU8,
+    pub no_rounds: bool,
+    /// Overrides who leads path promotion: `None` computed.
+    pub leads: Option<bool>,
     /// Per-peer relay packet rate limit (lowered from [`RELAY_MAX_PPS`]).
-    pub relay_pps: std::sync::atomic::AtomicU64,
+    pub relay_pps: u64,
 }
 
 #[cfg(test)]
 impl Default for Tweaks {
     fn default() -> Tweaks {
         Tweaks {
-            no_rounds: Default::default(),
-            leads: Default::default(),
-            relay_pps: std::sync::atomic::AtomicU64::new(RELAY_MAX_PPS),
+            no_rounds: false,
+            leads: None,
+            relay_pps: RELAY_MAX_PPS,
         }
     }
 }
 
 #[cfg(test)]
 impl Tweaks {
-    pub fn set_no_rounds(&self, on: bool) {
-        self.no_rounds
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+    pub fn set_no_rounds(&mut self, on: bool) {
+        self.no_rounds = on;
     }
 
-    pub fn set_leads(&self, leads: bool) {
-        self.leads
-            .store(1 + u8::from(leads), std::sync::atomic::Ordering::Relaxed);
+    pub fn set_leads(&mut self, leads: bool) {
+        self.leads = Some(leads);
     }
 
-    pub fn set_relay_pps(&self, pps: u64) {
-        self.relay_pps
-            .store(pps, std::sync::atomic::Ordering::Relaxed);
+    pub fn set_relay_pps(&mut self, pps: u64) {
+        self.relay_pps = pps;
     }
 
     pub fn leads(&self) -> Option<bool> {
-        match self.leads.load(std::sync::atomic::Ordering::Relaxed) {
-            0 => None,
-            n => Some(n == 2),
-        }
+        self.leads
     }
 }
 

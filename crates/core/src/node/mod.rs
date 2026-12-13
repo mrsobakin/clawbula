@@ -1,47 +1,52 @@
 //! Core node instance: hostmap, handshake manager, connection manager,
 //! lighthouse state, and control API.
 //!
-//! # Threading model
+//! # Ownership model
 //!
-//! `Node` is `Send + Sync` and every method takes `&self`. The driver shares
-//! an `Arc<Node>` across N worker threads (each with its own TUN queue, UDP
-//! socket, and [`Worker`]) plus one timer thread. Configuration reloads build
-//! a new `Node` and retire the old one. State is organized in four layers:
+//! State is split by who may touch it, under two lock levels (both in
+//! [`cells`], whose types carry the contract):
 //!
-//! 1. **Fixed and published state**: PKI, firewall, routes, runtime
-//!    settings and the remote allow list are fixed for the node's life (a
-//!    reload builds a new node); local networks and the address book
-//!    ([`book_io`]) are published as `ArcSwap` snapshots, loaded lock-free
-//!    on the data path.
-//! 2. **Data-plane tables ([`hostmap::HostMap`])**: read-mostly `RwLock` whose
-//!    generation counter bumps on every mutation so each [`Worker`] lookup
-//!    cache avoids locking in steady state.
-//! 3. **Per-peer state ([`peer::PeerEntry`])**: one mutex per peer serializing
-//!    state-machine steps. Each lock acquisition publishes one immutable
-//!    [`path::Snapshot`] that data-path packets load once; actions run after
-//!    unlock using the step's [`peer_io::Decided`] snapshot. Per-packet worker
-//!    atomics are either single-writer or order-independent (`fetch_max`,
-//!    `fetch_add`, one-shot swap flags, or monotonic CAS tied to the snapshot;
-//!    see [`timers`], [`path::SharedPath`], [`session`]).
-//! 4. **Control state (`Mutex<Control>`)**: pending handshakes, timer wheels,
-//!    lighthouse state, the address book, and session-machine transitions. The data path only
-//!    acquires it on rare events; packets waiting on a running handshake join
-//!    the attempt under the peer lock alone (`inside.rs`).
+//! 1. **[`Env`]** (`&self` in internal methods, shared read-only as an
+//!    `Arc`): what is fixed for the node's life: PKI, settings, routes, the
+//!    firewall's rules, the remote allow list, the data padding and the
+//!    index key. A reload builds a new node.
+//! 2. **[`Control`]** (`ctl: &mut Control`, behind the control lock,
+//!    [`ControlLock`]): table membership and everything node-wide: the
+//!    session index ([`hostmap::HostMap`], sessions named by their
+//!    `local_index`), the peer machines ([`peer::PeerState`] by VPN address), pending handshakes, timer wheels, lighthouse state,
+//!    the address book, and the counters.
+//! 3. **[`cells::PeerCell`]** (one lock per peer): the peer's data-path state, its
+//!    sessions (keys, replay windows, send counters, marks), its shared
+//!    timers, traffic and path snapshot. Control
+//!    code reaches a cell through the session index, which locks it on
+//!    first touch for the rest of the control step (control, then peer); the
+//!    data path ([`datapath`]) reaches it through the published table and
+//!    takes only one cell at a time. Firewall flow lookups may take a
+//!    conntrack shard lock last. No shard holder waits for a peer or control.
 //!
-//! Lock order: `control` -> per-peer lock -> `hostmap` -> per-session locks
-//! -> `RemoteList`. Leaves (nothing is acquired while one is held, and none
-//! is held across AEAD or ML-KEM work): `pending_indexes` (written only
-//! under `control`), `orphan_tails`, `msg1_limit`, `last_now`, the
-//! timer, and the book store's `writes` ([`book_io::BookStore`]; its
-//! `writing` lock is held across disk writes and never under `control`). Never acquire `control` while holding a hostmap or peer lock, and
-//! never hold a lock across AEAD encryption/decryption for another tunnel.
+//! A session's first VPN address names its peer within control. Workers
+//! use cell identity and session ordinal across removals and address reuse.
+//! A step borrows one peer's machines mutably while reading
+//! the index, and its actions run afterwards with the whole of `ctl`.
+//!
+//! What is shared outward is the read-only [`keys::KeyTable`], published
+//! through an `ArcSwap` at the end of any control step that changed what it
+//! mirrors (sessions, pending indexes, primaries, the book). The driver
+//! entry points ([`ControlLock::udp`], [`ControlLock::tun`],
+//! [`ControlLock::timer`], and [`ControlLock::lock`] for commands) sequence
+//! everything else ([`datapath`]): session packets are opened against the
+//! table without a lock, committed and planned on their peer's cell by the
+//! same code the node runs, and what a peer cannot take alone goes to the
+//! node under the control lock. Sealing happens after every lock, through
+//! consuming jobs ([`send::TunJob`], [`send::SealJob`]); the caller's sink buffers
+//! every output and does the I/O.
 //!
 //! # Buffers
 //!
-//! `Worker::handle_tun` expects plaintext at `buf[off..off + len]` with at
+//! `Node::handle_tun` expects plaintext at `buf[off..off + len]` with at
 //! least [`HEADROOM`] bytes before and [`TAILROOM`] bytes after so headers,
 //! relay prefixes, and AEAD tags are written in place without allocating.
-//! `Worker::handle_udp_batch` decrypts in place.
+//! Inbound datagrams are decrypted in place.
 //!
 //! # Datagram classification
 //!
@@ -55,14 +60,16 @@
 //! is silently dropped.
 
 mod book_io;
-mod conn_mgr;
+pub(crate) mod cells;
 pub(crate) mod conn_state;
+mod datapath;
 mod events;
 mod halves;
 mod handshake_mgr;
 pub(crate) mod hostmap;
 mod inside;
 pub(crate) mod isolation;
+pub(crate) mod keys;
 mod lh_io;
 mod outside;
 pub mod path;
@@ -72,11 +79,15 @@ mod peer_io;
 pub mod punch;
 mod ratelimit;
 pub mod relay;
+pub(crate) mod released;
 pub(crate) mod replay;
 pub(crate) mod routes;
 mod send;
 pub(crate) mod session;
 pub(crate) mod settings;
+pub(crate) mod shards;
+#[cfg(test)]
+mod shards_tests;
 mod status;
 pub(crate) mod sync;
 pub(crate) mod timer_wheel;
@@ -84,7 +95,6 @@ pub mod timers;
 pub use clawbula_machines::tunnel;
 mod tunnel_io;
 pub(crate) mod window;
-mod worker;
 
 #[cfg(test)]
 mod book_tests;
@@ -92,6 +102,8 @@ mod book_tests;
 mod explore_tests;
 #[cfg(test)]
 mod isolation_tests;
+#[cfg(test)]
+mod many_tests;
 #[cfg(test)]
 mod moved_tests;
 #[cfg(test)]
@@ -109,21 +121,24 @@ mod rekey_tests;
 #[cfg(test)]
 mod relay_tests;
 #[cfg(test)]
+mod released_tests;
+#[cfg(test)]
 pub mod sim;
+#[cfg(test)]
+mod split_tests;
+#[cfg(test)]
+mod stress_tests;
 #[cfg(test)]
 mod sync_tests;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use ipnet::{IpNet, Ipv6Net};
-use parking_lot::Mutex;
 
 use crate::book::{Book, BookSnapshot};
 use crate::cert::Certificate;
@@ -133,17 +148,20 @@ use crate::crypto::PskId;
 use crate::crypto::PskSet;
 use crate::firewall::{Firewall, FirewallError, conntrack_cache_timeout};
 use crate::handshake::{Credential, StaticKeys};
-#[cfg(test)]
-use crate::lighthouse::RemoteList;
 use crate::lighthouse::{Lighthouse, LighthouseError, RemoteAllowList, ResolveNetwork};
 use crate::pki::{PkiError, PkiMaterial, PkiState, load_psks};
 use crate::time::{Instant, Now};
 use punch::PunchReason;
 
-pub(crate) use conn_mgr::ConnManager;
+pub use cells::{ControlGuard, ControlLock};
 pub(crate) use conn_state::MAX_CLOCK_SKEW;
+pub use conn_state::{OpenedHeader, SessionKeys};
+pub(crate) use datapath::Hint;
+pub use datapath::{Lane, Timer, TunIn};
 pub(crate) use handshake_mgr::Handshakes;
 pub(crate) use hostmap::HostMap;
+pub(crate) use keys::KeyTable;
+pub(crate) use keys::{Opened, Raw};
 pub(crate) use routes::RouteTable;
 pub use routes::{Gateway, Route, RouteError};
 pub(crate) use settings::{HandshakeConfig, RuntimeSettings};
@@ -152,20 +170,18 @@ pub use status::{HandshakeStatus, NodeStatus, PeerStatus};
 pub use sync::{
     BookCaStatus, BookEntryStatus, BookStatus, BookWalkStatus, ImportReport, ImportedEntry,
 };
-pub use worker::Worker;
 #[cfg(test)]
 pub(crate) use {
-    conn_mgr::CHECK_INTERVAL,
     conn_state::{
         ConnectionState, REJECT_AFTER, REJECT_AFTER_TIME, REKEY_AFTER_TIME, RX_REKEY_AFTER_TIME,
     },
     handshake_mgr::CachedPacket,
     session::Session,
     settings::{HANDSHAKE_RETRIES, HANDSHAKE_TRY_INTERVAL},
-    tunnel::UNCONFIRMED_TIMEOUT,
+    tunnel::{CHECK_INTERVAL, UNCONFIRMED_TIMEOUT},
 };
 
-/// Required free bytes before a TUN packet handed to [`Worker::handle_tun`]:
+/// Required free bytes before a TUN packet handed to [`Node::handle_tun`]:
 /// session header + relay hop header + type byte + 16-byte overlay address
 /// (16 + 16 + 1 + 16 = 49), rounded up to 8-byte alignment.
 pub const HEADROOM: usize = 56;
@@ -173,6 +189,12 @@ pub const HEADROOM: usize = 56;
 pub const TAILROOM: usize = 32;
 const _: () = assert!(HEADROOM >= crate::wire::HEADER_LEN + crate::wire::RELAY_OVERHEAD - 16);
 const _: () = assert!(TAILROOM >= 2 * crate::crypto::TAG_LEN);
+
+/// Due timer items (peers whose tunnel or path machines are due) one hold
+/// of the timer step takes ([`Node::timer_step`]): the rest wait for the
+/// next, other steps between.
+pub(crate) const TIMER_CHUNK: usize = 32;
+
 /// Maximum packet payload built internally (scratch buffer size).
 pub const MTU: usize = 9001;
 
@@ -183,7 +205,7 @@ pub struct SortKey {
     pub counter: u64,
 }
 
-/// Per-worker packet output sink (owned by one worker thread, so no locking needed).
+/// Packet output sink (owned by the caller of one node entry point).
 pub trait Transmit {
     fn send_udp(&mut self, dst: SocketAddr, data: &[u8]);
     fn write_tun(&mut self, packet: &[u8]);
@@ -216,6 +238,15 @@ pub trait Transmit {
 
     /// Flushes any buffered packets before subsequent sends.
     fn flush(&mut self) {}
+
+    /// The core holds no lock now and is about to fill up to `room` UDP
+    /// buffers ([`Transmit::udp_buffer`]) back to back (the segments of a
+    /// superpacket; 0 for none): a buffering sink may write out what it
+    /// holds. Until the caller's next entry point, every send happens
+    /// outside the locks.
+    fn unlocked(&mut self, room: usize) {
+        let _ = room;
+    }
 }
 
 impl<T: Transmit + ?Sized> Transmit for &mut T {
@@ -240,6 +271,9 @@ impl<T: Transmit + ?Sized> Transmit for &mut T {
     fn flush(&mut self) {
         (**self).flush()
     }
+    fn unlocked(&mut self, room: usize) {
+        (**self).unlocked(room)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -261,15 +295,20 @@ pub enum NodeError {
 
 macro_rules! stats {
     ($($(#[$doc:meta])* $field:ident,)*) => {
-        /// Node diagnostic counters (incremented with `Ordering::Relaxed`).
-        #[derive(Debug, Default)]
+        /// Node diagnostic counters.
+        #[derive(Debug, Default, Clone)]
         pub struct Stats {
-            $($(#[$doc])* pub $field: AtomicU64,)*
+            $($(#[$doc])* pub $field: u64,)*
         }
 
         impl Stats {
             pub fn snapshot(&self) -> Vec<(&'static str, u64)> {
-                vec![$((stringify!($field), self.$field.load(Ordering::Relaxed)),)*]
+                vec![$((stringify!($field), self.$field),)*]
+            }
+
+            /// Adds `o`'s counts (a data lane's, see [`datapath::Lane`]).
+            pub fn add(&mut self, o: &Stats) {
+                $(self.$field += o.$field;)*
             }
         }
     };
@@ -329,18 +368,15 @@ stats! {
     replies_limited,
     /// DNS queries dropped by [`crate::dns::QUERY_RATE`].
     dns_queries_limited,
+    /// Data-path hints beyond a peer's budget ([`datapath::HINT_RATE`]).
+    hints_dropped,
 }
 
 impl Stats {
     #[cfg(test)]
-    pub fn get(&self, c: &AtomicU64) -> u64 {
-        c.load(Ordering::Relaxed)
+    pub fn get(&self, c: &u64) -> u64 {
+        *c
     }
-}
-
-#[inline]
-fn inc(c: &AtomicU64) {
-    c.fetch_add(1, Ordering::Relaxed);
 }
 
 pub(crate) struct PkiSnapshot {
@@ -370,19 +406,86 @@ impl PkiSnapshot {
     }
 }
 
-/// Control-plane state guarded by `Node::control`.
+/// What is fixed for the node's life (borrowed as `&self` by internal
+/// methods, alongside a disjoint `&mut Control`).
+#[cfg_attr(test, derive(Clone))]
+pub struct Env {
+    pub(crate) pki: Arc<PkiSnapshot>,
+    /// Key for unmasking inbound packet indexes (`wire::index_key`).
+    pub(crate) index_key: crate::crypto::HpKey,
+    pub(crate) data_pad: crate::obfs::DataPad,
+    pub(crate) settings: Arc<RuntimeSettings>,
+    /// Test-only overrides of `settings`.
+    #[cfg(test)]
+    pub(crate) tweaks: settings::Tweaks,
+    pub(crate) routes: RouteTable,
+    /// The lighthouse remote allow list, for roaming checks.
+    pub(crate) remote_allow: Arc<RemoteAllowList>,
+    pub(crate) isolation: isolation::Isolation,
+    pub(crate) tun_settings: TunSettings,
+    pub(crate) listen_settings: ListenSettings,
+    pub(crate) conntrack_cache_timeout: Duration,
+    /// The message 1 rate limiter, under its own leaf lock (workers check
+    /// direct heads before the control lock, see [`KeyTable::admit`]).
+    pub(crate) msg1_gate: Arc<cells::Msg1Gate>,
+    /// The firewall's rules (each peer's cell tracks its flows).
+    pub(crate) firewall: Arc<Firewall>,
+    /// Hints data steps posted for the control side (a leaf lock).
+    pub(crate) hints: Arc<cells::HintQueue>,
+    /// The data path's counters (a leaf lock).
+    pub(crate) data_stats: Arc<cells::DataStats>,
+    /// The ids of our trusted CAs (`pki`'s pool), computed once.
+    pub(crate) ca_ids: Box<[crate::book::CaId]>,
+}
+
+/// Every piece of mutable node state, owned (see the module docs).
 pub(crate) struct Control {
     pub lighthouse: Lighthouse,
     pub hs: Handshakes,
     pub tunnels: tunnel_io::Tunnels,
-    pub cm: ConnManager,
-    /// The address book; published to `Node::book` after every change
-    /// ([`Node::publish_book`]).
+    /// Peer VPN addresses with pending path-machine timers.
+    pub probe_timer: timer_wheel::TimerWheel<IpAddr>,
+    /// The address book; published to `book_snap` after every change
+    /// ([`Env::publish_book`]).
     pub book: Book,
+    /// The latest published `book` snapshot (what the persistence writer
+    /// and the key table carry).
+    pub book_snap: Arc<BookSnapshot>,
+    /// The trusted CAs and our digests of them, refreshed with every
+    /// publish of `book` ([`sync::Advert`]).
+    pub advert: Arc<sync::Advert>,
+    /// Every trusted CA counts as synced (mirrors `book_sync`).
+    pub synced_all: bool,
+    /// Where and when the book is written; handed to the node that
+    /// replaces this one on reload.
+    pub book_store: book_io::BookStore,
     pub book_sync: book_io::BookSync,
     /// The book sync requester ([`sync`]).
     pub sync: sync::SyncState,
-    next_fw_purge: Option<Instant>,
+    /// Local interface subnets for on-link LAN path classification.
+    pub local_nets: Vec<IpNet>,
+    /// Peer cells and their data-path indexes.
+    pub hostmap: HostMap,
+    /// Message 1 rate limiter.
+    /// Tails that overtook their head ([`halves::OrphanTails`]).
+    pub orphan_tails: halves::OrphanTails,
+    pub punch_queue: Vec<(IpAddr, PunchReason)>,
+    pub rekeys: Vec<(u32, tunnel::Why)>,
+    pub promotes: Vec<IpAddr>,
+    pub relay_connect_queue: Vec<IpAddr>,
+    /// The last message 1 timestamp we sent (Unix nanoseconds, monotonic).
+    pub hs_time: u64,
+    /// Latest `now.mono` observed, used by `poll_timeout` to signal immediate work.
+    pub last_now: Option<Instant>,
+    /// Set by [`Node::shutdown`]; once true, the node drops all packets and timers.
+    pub retired: bool,
+    pub deaf: bool,
+    pub next_fw_purge: Option<Instant>,
+    /// Due timer items the timer step may still take in this hold
+    /// ([`TIMER_CHUNK`]; unbounded for a node driven bare).
+    pub(crate) timer_left: usize,
+    /// The last timer step stopped at its bound with due items left.
+    pub(crate) timer_more: bool,
     unreachable: events::Unreachable,
     /// Last logged list of excluded local interfaces.
     excluded_ifs: Vec<String>,
@@ -390,12 +493,58 @@ pub(crate) struct Control {
     pub relay_connects: Vec<Instant>,
     /// Peers inherited from a previous node on reload, reconnected on the next timeout.
     reconnect: Vec<(Vec<IpAddr>, Option<SocketAddr>)>,
+    /// Creation sequence numbers of sessions.
+    pub next_seq: u64,
+    /// The published key table, once a driver asked for one.
+    pub keys: Option<keys::Publisher>,
+    /// The driver's armed timer deadline ([`Node::arm_timeout`]).
+    pub timer: TimerArm,
+    pub stats: Stats,
+    /// Public-key work planned by control steps, to run with the control
+    /// lock released ([`released`]).
+    pub released: Vec<released::Job>,
+    /// The last round build's number ([`handshake_mgr::Pending::build`]).
+    pub next_build: u64,
 }
 
-struct TimerCtl {
-    waker: Option<Box<dyn Fn() + Send + Sync>>,
-    /// Deadline the driver was last told to wake at.
+/// What a driver's timer was last armed at ([`Node::arm_timeout`]), and
+/// whether a step since brought the node's next deadline before it
+/// ([`Node::take_timer_wake`]).
+///
+/// Every site that can bring [`Node::poll_timeout`] earlier during a packet
+/// step sets `moved` ([`Control::deadline_moved`]); a packet step re-reads
+/// the deadline only then, every other entry point always. Under test, every
+/// packet step checks that no earlier deadline went unreported.
+#[derive(Debug, Default)]
+pub(crate) struct TimerArm {
+    /// What the driver armed.
     armed: Option<Instant>,
+    /// The earliest deadline reported since (`wake`).
+    reported: Option<Instant>,
+    /// A driver arms the timer (else nothing is tracked).
+    driven: bool,
+    moved: bool,
+    wake: bool,
+}
+
+impl TimerArm {
+    /// The deadline the driver's timer now sleeps toward, or will once
+    /// woken.
+    fn target(&self) -> Option<Instant> {
+        match (self.armed, self.reported) {
+            (Some(a), Some(r)) => Some(a.min(r)),
+            (a, r) => a.or(r),
+        }
+    }
+}
+
+impl Control {
+    /// Something [`Node::poll_timeout`] reads changed and may now be due
+    /// earlier.
+    #[inline]
+    pub(crate) fn deadline_moved(&mut self) {
+        self.timer.moved = true;
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -435,63 +584,49 @@ impl LocalInterface {
     }
 }
 
-pub struct Node {
-    pki: Arc<PkiSnapshot>,
-    /// The ids of the trusted CAs (`pki`'s pool, fixed for the node's life),
-    /// computed once: each is a SHA-256 of its certificate.
-    ca_ids: Box<[crate::book::CaId]>,
-    /// The latest published `Control::book` (written only under `control`).
-    book: ArcSwap<BookSnapshot>,
-    /// The trusted CAs and our digests of them, refreshed with every
-    /// publish of `book` (under `control`) and read lock-free by the sync
-    /// responder and advertisers ([`sync::Advert`]).
-    advert: ArcSwap<sync::Advert>,
-    /// Every trusted CA counts as synced (mirrors `Control::book_sync`,
-    /// written under `control`; read lock-free by DNS and the sync trigger).
-    synced_all: AtomicBool,
-    /// Where and when the book is written; shared with the node that
-    /// replaces this one on reload.
-    book_store: ArcSwap<book_io::BookStore>,
-    /// Key for unmasking inbound packet indexes (`wire::index_key`); fixed per node.
-    index_key: crate::crypto::HpKey,
-    data_pad: crate::obfs::DataPad,
-    firewall: Firewall,
-    settings: Arc<RuntimeSettings>,
-    /// Test-only overrides of `settings`.
+/// The node's data-plane scratch state: buffers and the conntrack cache.
+pub(crate) struct Bufs {
+    /// Room for any packet the core builds itself, with room for a relay hop.
+    pub scratch: Vec<u8>,
+    pub reject: Vec<u8>,
+    pub conntrack: Option<crate::firewall::ConntrackCache>,
+}
+
+pub(crate) struct WorkerState {
+    pub bufs: Bufs,
+    /// The datagram being handled was admitted by a worker's message 1
+    /// gate ([`KeyTable::admit`]): its rate limit is spent.
+    pub admitted: bool,
+    /// The datagram's arrival was observed already (by its classification).
     #[cfg(test)]
-    pub(crate) tweaks: settings::Tweaks,
-    routes: RouteTable,
-    /// The lighthouse remote allow list, for lock-free roaming checks.
-    remote_allow: Arc<RemoteAllowList>,
-    pub(crate) isolation: isolation::Isolation,
-    /// Local interface subnets for on-link LAN path classification.
-    local_nets: ArcSwap<Vec<IpNet>>,
-    pub(crate) hostmap: HostMap,
-    control: Mutex<Control>,
-    /// Pending indexes (our rounds, waiting heads, answered message 1s,
-    /// refused heads) mirrored for lock-free classification; see [`halves`].
-    pub(crate) pending_indexes: halves::Registry,
-    /// Peer entries mirrored so outbound packets can join running attempts without `control`.
-    pub(crate) peers: Arc<parking_lot::RwLock<HashMap<IpAddr, Arc<peer::PeerEntry>>>>,
-    /// Message 1 rate limiter, kept outside `control` so junk traffic never contends on it.
-    pub(crate) msg1_limit: Mutex<ratelimit::RateLimiter>,
-    /// Tails that overtook their head (leaf lock; see [`halves::OrphanTails`]).
-    pub(crate) orphan_tails: Mutex<halves::OrphanTails>,
-    punch_queue: Mutex<Vec<(IpAddr, PunchReason)>>,
-    rekeys: Mutex<Vec<(u32, tunnel::Why)>>,
-    promotes: Mutex<Vec<IpAddr>>,
-    relay_connect_queue: Mutex<Vec<IpAddr>>,
-    hs_time: AtomicU64,
-    timer: Mutex<TimerCtl>,
-    /// Latest `now.mono` observed, used by `poll_timeout` to signal immediate work.
-    last_now: Mutex<Option<Instant>>,
-    tun_settings: TunSettings,
-    listen_settings: ListenSettings,
-    conntrack_cache_timeout: Duration,
-    /// Set by [`Node::shutdown`]; once true, the node drops all packets and timers.
-    retired: AtomicBool,
-    deaf: AtomicBool,
-    pub stats: Stats,
+    pub observed: bool,
+}
+
+impl WorkerState {
+    pub(crate) fn new(conntrack_timeout: Duration) -> WorkerState {
+        WorkerState {
+            bufs: Bufs {
+                scratch: vec![0u8; MTU + HEADROOM + TAILROOM],
+                reject: vec![0u8; crate::packet::MAX_REJECT_PACKET_SIZE],
+                conntrack: (!conntrack_timeout.is_zero())
+                    .then(|| crate::firewall::ConntrackCache::new(conntrack_timeout)),
+            },
+            admitted: false,
+            #[cfg(test)]
+            observed: false,
+        }
+    }
+}
+
+/// A node: fixed environment, mutable state and scratch buffers, all
+/// owned. Single-threaded drivers call it inline; multi-threaded drivers
+/// keep it behind one lock and do the crypto outside it ([`KeyTable`],
+/// [`Node::handle_opened`], [`Node::plan_input`]).
+pub struct Node {
+    /// Shared read-only with the data path (through the key table).
+    pub(crate) env: Arc<Env>,
+    pub(crate) ctl: Control,
+    pub(crate) ws: WorkerState,
 }
 
 impl Node {
@@ -535,9 +670,7 @@ impl Node {
         let hs_cfg = HandshakeConfig::default();
         let hs = Handshakes::new();
         let tunnels = tunnel_io::Tunnels::new(hs_cfg);
-        let pending_indexes = hs.by_index.shared();
-        let peers = tunnels.shared();
-        let cm = ConnManager::new();
+        let probe_timer = path_io::probe_timer();
         let routines = tun.routines;
         let book_sync = book_io::BookSync::new(
             &cfg.book,
@@ -545,8 +678,9 @@ impl Node {
             !settings.relays.is_empty(),
             now.mono,
         );
-        let node = Node {
-            ca_ids: book_io::ca_ids(pki.state.ca_pool()).collect(),
+        let conntrack_cache_timeout = conntrack_cache_timeout(&cfg.firewall, routines);
+        let ca_ids = book_io::ca_ids(pki.state.ca_pool()).collect();
+        let env = Env {
             index_key: crate::wire::index_key(pki.credential.keys.public()),
             data_pad: crate::obfs::DataPad {
                 range: (
@@ -562,298 +696,729 @@ impl Node {
                     .fold(tun.mtu, u32::min) as usize,
             },
             pki: Arc::new(pki),
-            book: ArcSwap::from_pointee(BookSnapshot::default()),
-            advert: ArcSwap::from_pointee(sync::Advert::default()),
-            synced_all: AtomicBool::new(false),
-            book_store: ArcSwap::from_pointee(book_io::BookStore::default()),
-            firewall,
             settings: Arc::new(settings),
             #[cfg(test)]
             tweaks: Default::default(),
             routes,
             remote_allow,
             isolation: isolation::Isolation::new(&cfg.isolation),
-            local_nets: ArcSwap::from_pointee(Vec::new()),
-            hostmap: HostMap::new(),
-            control: Mutex::new(Control {
-                lighthouse,
-                hs,
-                tunnels,
-                cm,
-                book: Book::new(),
-                book_sync,
-                sync: sync::SyncState::default(),
-                next_fw_purge: None,
-                unreachable: Default::default(),
-                excluded_ifs: Vec::new(),
-                relay_connects: Vec::new(),
-                reconnect: Vec::new(),
-            }),
-            pending_indexes,
-            peers,
-            msg1_limit: Mutex::new(ratelimit::RateLimiter::new(now.mono)),
-            orphan_tails: Mutex::new(Default::default()),
-            punch_queue: Mutex::new(Vec::new()),
-            rekeys: Mutex::new(Vec::new()),
-            promotes: Mutex::new(Vec::new()),
-            relay_connect_queue: Mutex::new(Vec::new()),
-            hs_time: AtomicU64::new(0),
-            timer: Mutex::new(TimerCtl {
-                waker: None,
-                armed: None,
-            }),
-            last_now: Mutex::new(Some(now.mono)),
             tun_settings: tun,
             listen_settings: listen,
-            conntrack_cache_timeout: conntrack_cache_timeout(&cfg.firewall, routines),
-            retired: AtomicBool::new(false),
-            deaf: AtomicBool::new(false),
-            stats: Stats::default(),
+            conntrack_cache_timeout,
+            firewall: Arc::new(firewall),
+            msg1_gate: Arc::new(cells::Msg1Gate::new(now.mono)),
+            hints: Arc::default(),
+            data_stats: Arc::default(),
+            ca_ids,
         };
-        {
-            let mut ctl = node.control.lock();
-            node.init_book(&mut ctl, now);
-        }
+        let ctl = Control {
+            lighthouse,
+            hs,
+            tunnels,
+            probe_timer,
+            book: Book::new(),
+            book_snap: Arc::new(BookSnapshot::default()),
+            advert: Arc::new(sync::Advert::default()),
+            synced_all: false,
+            book_store: book_io::BookStore::default(),
+            book_sync,
+            sync: sync::SyncState::default(),
+            local_nets: Vec::new(),
+            hostmap: HostMap::new(),
+            orphan_tails: Default::default(),
+            punch_queue: Vec::new(),
+            rekeys: Vec::new(),
+            promotes: Vec::new(),
+            relay_connect_queue: Vec::new(),
+            hs_time: 0,
+            last_now: Some(now.mono),
+            retired: false,
+            deaf: false,
+            next_fw_purge: None,
+            timer_left: usize::MAX,
+            timer_more: false,
+            unreachable: Default::default(),
+            excluded_ifs: Vec::new(),
+            relay_connects: Vec::new(),
+            reconnect: Vec::new(),
+            next_seq: 0,
+            keys: None,
+            timer: TimerArm::default(),
+            stats: Stats::default(),
+            released: Vec::new(),
+            next_build: 0,
+        };
+        let ws = WorkerState::new(conntrack_cache_timeout);
+        let mut node = Node {
+            env: Arc::new(env),
+            ctl,
+            ws,
+        };
+        node.env.init_book(&mut node.ctl, now);
         Ok(node)
     }
 
-    /// Per-peer relay packet rate limit ([`settings::RELAY_MAX_PPS`],
-    /// lowered in tests).
-    pub(crate) fn relay_pps(&self) -> u64 {
-        #[cfg(test)]
-        return self.tweaks.relay_pps.load(Ordering::Relaxed);
-        #[cfg(not(test))]
-        settings::RELAY_MAX_PPS
+    /// The node's counters.
+    pub fn stats(&self) -> &Stats {
+        &self.ctl.stats
     }
 
     pub fn tun_settings(&self) -> TunSettings {
-        self.tun_settings.clone()
+        self.env.tun_settings.clone()
     }
 
     /// Our derived IPv6 alias as the TUN carries it: `None` without one, with
     /// `tun.ipv6 = false`, or with a `tun.mtu` too small for IPv6.
     pub fn local_alias(&self) -> Option<Ipv6Net> {
-        self.tun_settings.alias
+        self.env.tun_settings.alias
     }
 
     pub fn listen_settings(&self) -> ListenSettings {
-        self.listen_settings.clone()
+        self.env.listen_settings.clone()
     }
 
     /// Per-thread conntrack cache timeout (zero disables per-thread caching).
     pub fn conntrack_cache_timeout(&self) -> Duration {
-        self.conntrack_cache_timeout
+        self.env.conntrack_cache_timeout
     }
 
     /// Short public fingerprint of the primary PSK ([`crate::crypto::PskSet::network_id`]).
     pub fn network_id(&self) -> String {
-        self.pki.credential.psks.network_id()
+        self.env.pki.credential.psks.network_id()
     }
 
     pub fn pki(&self) -> Arc<PkiState> {
-        self.pki.state.clone()
+        self.env.pki.state.clone()
     }
 
     pub fn vpn_addrs(&self) -> Vec<IpAddr> {
-        self.pki.state.vpn_addrs().to_vec()
+        self.env.pki.state.vpn_addrs().to_vec()
     }
 
     pub fn vpn_networks(&self) -> Vec<IpNet> {
-        self.pki.state.vpn_networks().to_vec()
+        self.env.pki.state.vpn_networks().to_vec()
     }
 
-    pub fn new_worker(self: &Arc<Self>) -> Worker {
-        Worker::new(self.clone())
+    /// The published key table for stateless crypto workers, created (and
+    /// kept up to date from then on) by the first call.
+    pub(crate) fn key_table(&mut self) -> Arc<ArcSwap<KeyTable>> {
+        let Node { env, ctl, .. } = self;
+        if ctl.keys.is_none() {
+            ctl.keys = Some(keys::Publisher::new(env, ctl));
+        }
+        let p = ctl.keys.as_ref().expect("just created");
+        p.table()
+    }
+
+    /// Republishes the key table if sessions, pending indexes or the book
+    /// changed. Every entry point calls it before returning.
+    fn publish(&mut self) {
+        keys::Publisher::refresh(&self.env, &self.ctl);
+        self.timer_check(false);
+    }
+
+    /// Ends a control step: releases every peer cell it locked
+    /// ([`cells`]). Drivers call it (through [`cells::ControlGuard`]) when
+    /// they let go of the node.
+    pub fn release_cells(&mut self) {
+        self.ctl.hostmap.release();
+    }
+
+    /// [`Node::publish`] at the end of a packet step: the next deadline is
+    /// re-read only if a site marked it moved.
+    #[inline]
+    fn publish_packet(&mut self) {
+        keys::Publisher::refresh(&self.env, &self.ctl);
+        self.timer_check(true);
+    }
+
+    #[inline]
+    fn timer_check(&mut self, packet: bool) {
+        let t = &self.ctl.timer;
+        if t.driven && (t.moved || !packet) {
+            self.ctl.timer.moved = false;
+            if let Some(d) = self.poll_timeout() {
+                let t = &mut self.ctl.timer;
+                if t.target().is_none_or(|a| d < a) {
+                    t.reported = Some(d);
+                    t.wake = true;
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let t = &self.ctl.timer;
+            if t.driven
+                && !t.wake
+                && let Some(d) = self.poll_timeout()
+            {
+                assert!(
+                    t.target().is_some_and(|a| a <= d),
+                    "a step brought the next deadline before the armed {:?}, unreported: {:?}",
+                    t.armed,
+                    self.deadlines()
+                        .into_iter()
+                        .filter(|(_, x)| x.is_some_and(|x| t.armed.is_none_or(|a| x < a)))
+                        .map(|(n, _)| n)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    /// [`Node::poll_timeout`], remembered as the deadline the driver's
+    /// timer now sleeps toward: from then on [`Node::take_timer_wake`]
+    /// reports any step that brings the deadline before it.
+    pub fn arm_timeout(&mut self) -> Option<Instant> {
+        let d = self.poll_timeout();
+        self.ctl.timer = TimerArm {
+            armed: d,
+            reported: None,
+            driven: true,
+            moved: false,
+            wake: false,
+        };
+        d
+    }
+
+    /// Runs the path checks steps queued for the next timer pass (the
+    /// promotion queue), as the timer would on waking for them: a driver
+    /// holding the node may finish them at the end of its steps instead of
+    /// waking its timer. Drops a pending timer wake that nothing else needs.
+    pub fn handle_queued(&mut self, now: Now, out: &mut impl Transmit) {
+        if self.ctl.retired || self.ctl.promotes.is_empty() {
+            return;
+        }
+        let Node { env, ctl, .. } = self;
+        let mut out: &mut dyn Transmit = out;
+        env.promote_tick(ctl, now, &mut out);
+        self.publish_packet();
+        let t = &self.ctl.timer;
+        if t.wake
+            && self
+                .poll_timeout()
+                .is_none_or(|d| t.armed.is_some_and(|a| a <= d))
+        {
+            let t = &mut self.ctl.timer;
+            t.wake = false;
+            t.reported = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn timer_wake_pending(&self) -> bool {
+        self.ctl.timer.wake
+    }
+
+    /// Whether a step since [`Node::arm_timeout`] brought the next deadline
+    /// before the armed one (cleared by the call): the driver's timer must
+    /// wake and re-arm.
+    #[inline]
+    pub fn take_timer_wake(&mut self) -> bool {
+        std::mem::take(&mut self.ctl.timer.wake)
+    }
+
+    /// Routes a TUN buffer with [`HEADROOM`] before the packet and
+    /// [`TAILROOM`] after it, then seals it in place.
+    pub fn handle_tun(
+        &mut self,
+        now: Now,
+        buf: &mut [u8],
+        off: usize,
+        len: usize,
+        out: &mut impl Transmit,
+    ) {
+        if let Some(job) = self.plan_input(now, inside::Payload::Packet(buf, off..off + len), out) {
+            job.send(&mut self.ws.bufs.scratch, out);
+        }
+    }
+
+    /// Routes and filters once, then seals each segment into the sink's
+    /// buffers for UDP GSO, falling back to scratch when necessary.
+    pub fn handle_tun_segments(
+        &mut self,
+        now: Now,
+        segs: &crate::packet::gso::Segmenter<'_>,
+        out: &mut impl Transmit,
+    ) {
+        if let Some(job) = self.plan_input(now, inside::Payload::Segments(segs.clone()), out) {
+            job.send(&mut self.ws.bufs.scratch, out);
+        }
+    }
+
+    /// Direct sends leave the lock as jobs. Relays, rejects, junk and
+    /// handshakes go to the sink during planning.
+    fn plan_input<'a>(
+        &mut self,
+        now: Now,
+        input: inside::Payload<'a>,
+        out: &mut impl Transmit,
+    ) -> Option<send::TunJob<'a>> {
+        if self.ctl.retired {
+            return None;
+        }
+        let job = self
+            .env
+            .handle_tun(&mut self.ctl, &mut self.ws, now, input, out);
+        self.publish_packet();
+        job
+    }
+
+    #[cfg(test)]
+    fn plan_tun<'a>(
+        &mut self,
+        now: Now,
+        buf: &'a mut [u8],
+        off: usize,
+        len: usize,
+        out: &mut impl Transmit,
+    ) -> Option<send::SealJob<'a>> {
+        match self.plan_input(now, inside::Payload::Packet(buf, off..off + len), out)? {
+            send::TunJob::One(job) => Some(job),
+            send::TunJob::Segments { .. } => unreachable!("ordinary packet"),
+        }
+    }
+
+    /// One raw UDP datagram (public-key work it plans is left queued: see
+    /// [`Node::finish_released`]).
+    #[inline]
+    pub fn handle_udp(
+        &mut self,
+        now: Now,
+        from: SocketAddr,
+        buf: &mut [u8],
+        out: &mut impl Transmit,
+    ) {
+        if self.ctl.retired {
+            return;
+        }
+        self.env
+            .handle_udp(&mut self.ctl, &mut self.ws, now, from, None, buf, out);
+        self.publish_packet();
+    }
+
+    /// A session packet opened with the [`KeyTable`] that its peer could
+    /// not take alone ([`datapath`]): dropped unless the session that
+    /// opened it still holds its index in this node; the replay window and
+    /// everything after it run here.
+    #[inline]
+    pub(crate) fn handle_opened(&mut self, now: Now, opened: Opened<'_>, out: &mut impl Transmit) {
+        if self.ctl.retired {
+            return;
+        }
+        self.env
+            .handle_opened(&mut self.ctl, &mut self.ws, now, opened, out);
+        self.publish_packet();
+    }
+
+    /// The public-key work this node's control steps planned, to run with
+    /// the control lock released ([`released`]).
+    pub(crate) fn take_released(&mut self) -> Vec<released::Job> {
+        std::mem::take(&mut self.ctl.released)
+    }
+
+    /// Finishes the public-key work steps left queued ([`released`]), for a
+    /// node driven bare, without a [`ControlLock`]: a lock's holds leave it
+    /// to the driver, which runs it with the lock released.
+    pub fn finish_released(&mut self, now: Now, out: &mut impl Transmit) {
+        loop {
+            let jobs = self.take_released();
+            if jobs.is_empty() {
+                return;
+            }
+            for job in jobs {
+                self.commit_released(now, job.run(), out);
+            }
+            self.handle_queued(now, out);
+        }
+    }
+
+    /// Commits a released job's result under the control lock (re-checking
+    /// what it read, see [`released`]).
+    pub(crate) fn commit_released(
+        &mut self,
+        now: Now,
+        done: released::Done,
+        out: &mut impl Transmit,
+    ) {
+        if self.ctl.retired {
+            return;
+        }
+        let Node { env, ctl, .. } = self;
+        env.commit(ctl, now, done, out);
+        self.publish_packet();
+    }
+
+    /// Adds data-path counters to the node's (tests driving a lane by hand).
+    #[cfg(test)]
+    pub(crate) fn add_stats(&mut self, s: &Stats) {
+        self.ctl.stats.add(s);
+    }
+
+    /// Applies what data steps left for the control side ([`datapath`]):
+    /// each hint counts only if its session still holds its index with the
+    /// same ordinal; stale ones are ignored. Drains `hints`.
+    pub(crate) fn apply_hints(&mut self, now: Now, hints: &mut Vec<Hint>) {
+        if self.ctl.retired {
+            hints.clear();
+            return;
+        }
+        let Node { env, ctl, .. } = self;
+        for h in hints.drain(..) {
+            let (Hint::Rekey { hid, session } | Hint::Path { hid, session }) = h;
+            let live = ctl
+                .hostmap
+                .entry(hid)
+                .is_some_and(|e| e.installed && e.keys.epoch() == session);
+            if !live {
+                continue;
+            }
+            match h {
+                Hint::Rekey { .. } => env.push_rekey(ctl, hid, tunnel::Why::Age),
+                Hint::Path { .. } => env.queue_path(ctl, now, hid),
+            }
+        }
+        self.publish_packet();
+    }
+
+    /// Drains the hints data steps posted ([`cells::HintQueue`]) and
+    /// applies them ([`Node::apply_hints`]), then finishes the path work
+    /// they queued ([`Node::handle_queued`]). Returns how many it took.
+    pub(crate) fn apply_posted_hints(&mut self, now: Now, out: &mut impl Transmit) -> usize {
+        let mut hints = Vec::new();
+        self.env.hints.take(&mut hints);
+        let n = hints.len();
+        if n > 0 {
+            self.apply_hints(now, &mut hints);
+            self.handle_queued(now, out);
+        }
+        n
+    }
+
+    /// The timer's step ([`ControlLock::timer`]): posted hints, then the
+    /// due timers; the next deadline armed.
+    ///
+    /// One hold takes at most [`TIMER_CHUNK`] due timer items; with more
+    /// left (`more`), the driver lets waiters in and steps again.
+    pub(crate) fn timer_step(&mut self, now: Now, out: &mut impl Transmit) -> datapath::Timer {
+        let drained = self.apply_posted_hints(now, out) > 0;
+        let mut deaf = false;
+        if self.ctl.timer_more || self.poll_timeout().is_some_and(|t| t <= now.mono) {
+            self.ctl.timer_left = TIMER_CHUNK;
+            self.timeout_chunk(now, out);
+            deaf = self.take_deaf();
+        }
+        datapath::Timer {
+            next: self.arm_timeout(),
+            deaf,
+            drained,
+            more: self.ctl.timer_more,
+        }
+    }
+
+    /// A datagram the [`KeyTable`] could not classify ([`keys::Classified::Raw`]).
+    #[inline]
+    pub(crate) fn handle_raw(&mut self, now: Now, raw: Raw<'_>, out: &mut impl Transmit) {
+        // A head the worker admitted already passed the rate limit.
+        self.ws.admitted = raw.admitted;
+        #[cfg(test)]
+        {
+            self.ws.observed = true;
+        }
+        self.handle_udp(now, raw.from, raw.buf, out);
+        self.ws.admitted = false;
+        #[cfg(test)]
+        {
+            self.ws.observed = false;
+        }
     }
 
     /// Notifies lighthouses and all peer path machines of a network change.
     /// The caller should advance [`Transmit::epoch`] on `out` beforehand so
     /// flows are treated as new.
-    pub fn rebind(&self, now: Now, out: &mut impl Transmit) {
-        if self.is_retired() {
+    pub fn rebind(&mut self, now: Now, out: &mut impl Transmit) {
+        if self.ctl.retired {
             return;
         }
-        self.note_now(now);
-        let mut ctl = self.control.lock();
-        self.with_lighthouse(&mut ctl, now, out, |lh, io| lh.network_change(now, io));
-        self.path_event_all(&mut ctl, now, out, path::Event::NetworkChange);
-    }
-
-    /// Returns true if no primary tunnel received a packet at or after `t`.
-    pub(crate) fn heard_nothing_since(&self, t: Instant) -> bool {
-        self.hostmap
-            .primaries()
-            .iter()
-            .all(|hi| hi.last_rx().is_none_or(|rx| rx < t))
+        let Node { env, ctl, .. } = self;
+        let out: &mut dyn Transmit = out;
+        env.note_now(ctl, now);
+        env.with_lighthouse(ctl, now, out, |lh, io| lh.network_change(now, io));
+        env.path_event_all(ctl, now, out, path::Event::NetworkChange);
+        self.publish();
     }
 
     /// Returns and clears the deaf-socket flag, set when a lighthouse handshake
     /// times out while no peer was heard at all (indicating stuck NAT/socket
     /// flows). Drivers with ephemeral ports rebind sockets and call [`Node::rebind`].
-    pub fn take_deaf(&self) -> bool {
-        self.deaf.swap(false, Ordering::Relaxed)
+    pub fn take_deaf(&mut self) -> bool {
+        std::mem::take(&mut self.ctl.deaf)
     }
 
-    /// Installs a callback invoked when data-path activity schedules work
-    /// earlier than the deadline last returned by [`Node::poll_timeout`].
-    pub fn set_timer_waker(&self, waker: Box<dyn Fn() + Send + Sync>) {
-        self.timer.lock().waker = Some(waker);
+    /// Everything [`Node::poll_timeout`] takes the earliest of, by name.
+    fn deadlines(&self) -> [(&'static str, Option<Instant>); 10] {
+        let (env, ctl) = (&self.env, &self.ctl);
+        let asap = ctl.last_now;
+        let queued = !ctl.reconnect.is_empty()
+            || !ctl.punch_queue.is_empty()
+            || !ctl.rekeys.is_empty()
+            || !ctl.promotes.is_empty()
+            || !ctl.relay_connect_queue.is_empty();
+        [
+            ("tunnels", ctl.tunnels.timer.next_tick()),
+            ("probes", ctl.probe_timer.next_tick()),
+            ("lighthouse", ctl.lighthouse.poll_timeout()),
+            ("fw_purge", ctl.next_fw_purge),
+            ("pending", ctl.hs.by_index.next_expiry()),
+            ("orphans", ctl.orphan_tails.next_expiry()),
+            ("book", env.book_deadline(ctl)),
+            ("sync", env.sync_deadline(ctl)),
+            (
+                "book_write",
+                asap.and_then(|now| ctl.book_store.next_write(now)),
+            ),
+            ("queued", asap.filter(|_| queued)),
+        ]
     }
 
     /// Returns the next deadline for [`Node::handle_timeout`], or `None` if idle.
     pub fn poll_timeout(&self) -> Option<Instant> {
-        if self.is_retired() {
+        if self.ctl.retired {
             return None;
         }
-        let ctl = self.control.lock();
-        let asap = || *self.last_now.lock();
-        let mut deadlines: Vec<Option<Instant>> = vec![
-            ctl.tunnels.timer.next_tick(),
-            ctl.cm.probe_timer.next_tick(),
-            ctl.lighthouse.poll_timeout(),
-            ctl.next_fw_purge,
-            ctl.hs.by_index.next_expiry(),
-            self.orphan_tails.lock().next_expiry(),
-            self.book_deadline(&ctl),
-            self.sync_deadline(&ctl),
-        ];
-        if let Some(now) = asap() {
-            deadlines.push(self.book_write_deadline(now));
-        }
-        if !ctl.reconnect.is_empty() {
-            deadlines.push(asap());
-        }
-        if !self.punch_queue.lock().is_empty()
-            || !self.rekeys.lock().is_empty()
-            || !self.promotes.lock().is_empty()
-            || !self.relay_connect_queue.lock().is_empty()
-        {
-            deadlines.push(asap());
-        }
-        let t = deadlines.into_iter().flatten().min();
-        self.timer.lock().armed = t;
-        t
+        // No allocation: drivers call this after steps that moved it.
+        self.deadlines().into_iter().filter_map(|(_, d)| d).min()
     }
 
     /// Runs due timer work: handshake retries, session checks, path probes,
-    /// lighthouse updates, and conntrack expiry.
-    pub fn handle_timeout(&self, now: Now, out: &mut impl Transmit) {
-        if self.is_retired() {
+    /// lighthouse updates, and conntrack expiry (public-key work it plans is
+    /// left queued: see [`Node::finish_released`]).
+    pub fn handle_timeout(&mut self, now: Now, out: &mut impl Transmit) {
+        // Bare: no lock to let waiters in, so every due item at once.
+        self.ctl.timer_left = usize::MAX;
+        self.timeout_chunk(now, out);
+    }
+
+    /// Due timer work, as much as `ctl.timer_left` allows.
+    fn timeout_chunk(&mut self, now: Now, out: &mut impl Transmit) {
+        if self.ctl.retired {
+            self.ctl.timer_more = false;
             return;
         }
-        self.note_now(now);
-        self.timeout_under_control(now, out);
-        // The book is written from its published snapshot, without `control`.
-        self.save_book(now.mono, false);
-    }
-
-    fn timeout_under_control(&self, now: Now, out: &mut impl Transmit) {
-        let mut ctl = self.control.lock();
-        let mut out: &mut dyn Transmit = out;
-        ctl.hs.by_index.expire(now.mono);
-        self.orphan_tails.lock().purge(now.mono);
-
-        for (vpn_addrs, remote) in std::mem::take(&mut ctl.reconnect) {
-            let key = self.tunnel_key(vpn_addrs[0]);
-            if let Some(r) = remote {
-                ctl.lighthouse.inherit_remote(&vpn_addrs, r);
-            }
-            self.tunnel_event(&mut ctl, now, key, tunnel::Event::Want, &mut out);
-        }
-
-        let queued = std::mem::take(&mut *self.punch_queue.lock());
-        for (vpn, reason) in queued {
-            self.request_punch(&mut ctl, now, vpn, reason, &mut out);
-        }
-
-        self.book_tick(&mut ctl, now, &mut out);
-        self.sync_tick(&mut ctl, now, &mut out);
-        self.run_rekey_requests(&mut ctl, now, &mut out);
-        self.tunnels_tick(&mut ctl, now, &mut out);
-        self.promote_tick(&mut ctl, now, &mut out);
-        self.relay_connect_tick(&mut ctl, now, &mut out);
-        self.with_lighthouse(&mut ctl, now, &mut out, |lh, io| lh.handle_timeout(now, io));
-        crate::logging::flush(now.mono);
-
-        match ctl.next_fw_purge {
-            Some(t) if t > now.mono => {}
-            _ => {
-                self.firewall.purge_expired(now.mono);
-                ctl.next_fw_purge = if self.hostmap.is_empty() {
-                    None
-                } else {
-                    Some(now.mono + Duration::from_secs(1))
-                };
-            }
-        }
-        if ctl.next_fw_purge.is_none() && !self.hostmap.is_empty() {
-            ctl.next_fw_purge = Some(now.mono + Duration::from_secs(1));
-        }
-    }
-
-    pub(crate) fn note_now(&self, now: Now) {
-        *self.last_now.lock() = Some(now.mono);
-    }
-
-    /// Wakes the timer thread if `deadline` precedes its currently armed wakeup.
-    pub(crate) fn wake_at(&self, deadline: Instant) {
-        let mut t = self.timer.lock();
-        if t.armed.is_none_or(|a| deadline < a) {
-            t.armed = Some(deadline);
-            if let Some(w) = &t.waker {
-                w();
-            }
-        }
+        let Node { env, ctl, .. } = self;
+        env.note_now(ctl, now);
+        env.timeout(ctl, now, out);
+        env.save_book(ctl, now.mono, false);
+        self.publish();
     }
 
     #[cfg(test)]
-    pub fn set_local_addrs(&self, addrs: Vec<IpAddr>) {
-        self.set_local_nets(addrs.iter().map(|a| IpNet::from(*a)).collect());
-        self.control.lock().lighthouse.set_local_addrs(addrs);
+    pub fn set_local_addrs(&mut self, addrs: Vec<IpAddr>) {
+        let Node { env, ctl, .. } = self;
+        env.set_local_nets(ctl, addrs.iter().map(|a| IpNet::from(*a)).collect());
+        ctl.lighthouse.set_local_addrs(addrs);
     }
 
     /// Updates local interfaces for lighthouse advertisement and on-link LAN
     /// classification ([`path`]). Interface inclusion follows
     /// `lighthouse.local_allow_list.interfaces` if matched, else
     /// [`LocalInterface::default_exclude`]; CIDR rules filter only advertised addresses.
-    pub fn set_local_interfaces(&self, interfaces: Vec<LocalInterface>) {
-        let used: Vec<LocalInterface> = {
-            let mut ctl = self.control.lock();
-            let al = ctl.lighthouse.local_allow_list();
-            let mut excluded = Vec::new();
-            let used = interfaces
-                .into_iter()
-                .filter(|i| {
-                    let reason = match al.interface_rule(&i.name) {
-                        Some(true) => None,
-                        Some(false) => Some("lighthouse.local_allow_list.interfaces"),
-                        None => i.default_exclude.as_deref(),
-                    };
-                    if let Some(reason) = reason {
-                        tracing::debug!(interface = %i.name, reason, "local interface not used");
-                        excluded.push(format!("{}: {reason}", i.name));
-                    }
-                    reason.is_none()
-                })
-                .collect();
-            excluded.sort();
-            if excluded != ctl.excluded_ifs {
-                if !excluded.is_empty() {
-                    tracing::info!(interfaces = %crate::logging::List(&excluded), "local interfaces not used for tunnels");
+    pub fn set_local_interfaces(&mut self, interfaces: Vec<LocalInterface>) {
+        let Node { env, ctl, .. } = self;
+        let al = ctl.lighthouse.local_allow_list();
+        let mut excluded = Vec::new();
+        let used: Vec<LocalInterface> = interfaces
+            .into_iter()
+            .filter(|i| {
+                let reason = match al.interface_rule(&i.name) {
+                    Some(true) => None,
+                    Some(false) => Some("lighthouse.local_allow_list.interfaces"),
+                    None => i.default_exclude.as_deref(),
+                };
+                if let Some(reason) = reason {
+                    tracing::debug!(interface = %i.name, reason, "local interface not used");
+                    excluded.push(format!("{}: {reason}", i.name));
                 }
-                ctl.excluded_ifs = excluded;
+                reason.is_none()
+            })
+            .collect();
+        excluded.sort();
+        if excluded != ctl.excluded_ifs {
+            if !excluded.is_empty() {
+                tracing::info!(interfaces = %crate::logging::List(&excluded), "local interfaces not used for tunnels");
             }
-            used
-        };
-        self.set_local_nets(used.iter().flat_map(|i| i.nets.iter().copied()).collect());
+            ctl.excluded_ifs = excluded;
+        }
+        env.set_local_nets(
+            ctl,
+            used.iter().flat_map(|i| i.nets.iter().copied()).collect(),
+        );
         let addrs = used
             .into_iter()
             .map(|i| (i.name, i.nets.iter().map(IpNet::addr).collect()))
             .collect();
-        self.control.lock().lighthouse.set_local_interfaces(addrs);
+        ctl.lighthouse.set_local_interfaces(addrs);
     }
 
-    fn set_local_nets(&self, nets: Vec<IpNet>) {
+    /// Reports the actual bound UDP port; call before the first [`Node::handle_timeout`].
+    pub fn set_listen_port(&mut self, port: u16) {
+        self.ctl.lighthouse.set_listen_port(port);
+    }
+
+    /// Hostnames the driver must resolve along with their refresh intervals.
+    pub fn hostnames_to_resolve(&self) -> Vec<(String, Duration)> {
+        self.ctl.lighthouse.hostnames_to_resolve()
+    }
+
+    pub fn static_map_lookup_timeout(&self) -> Duration {
+        self.ctl.lighthouse.static_map_lookup_timeout()
+    }
+
+    pub fn static_map_network(&self) -> ResolveNetwork {
+        self.ctl.lighthouse.static_map_network()
+    }
+
+    /// Reports resolved addresses for a hostname from [`Node::hostnames_to_resolve`].
+    pub fn set_resolved(&mut self, name: &str, addrs: Vec<IpAddr>) {
+        if self.ctl.retired {
+            return;
+        }
+        self.ctl.lighthouse.set_resolved(name, addrs);
+    }
+
+    /// Retires this node so it drops all subsequent packets and schedules no timers.
+    /// Returns the number of active tunnels.
+    pub fn shutdown(&mut self) -> usize {
+        self.ctl.retired = true;
+        self.ctl.hostmap.retire();
+        self.ctl.hostmap.primaries().len()
+    }
+
+    /// Takes over from `old` prior to a reload swap: its address book
+    /// (reconciled with our CA pool, see [`Env::inherit_book`]) and book
+    /// file, the replay table, the monotonic handshake timestamp, and its
+    /// active peers whose certificates still stand under our CA pool,
+    /// blocklist and book. Inherited peers are re-handshaked on the first
+    /// timeout so tunnels migrate immediately; the rest are dropped with the
+    /// old node (and its connection tracking). `old` gives up its book file.
+    pub fn inherit(&mut self, old: &mut Node, now: Now) {
+        let old_time = old.ctl.hs_time;
+        let Node { env, ctl, .. } = self;
+        if old_time.saturating_sub(now.unix_nanos) <= MAX_CLOCK_SKEW.as_nanos() as u64 {
+            ctl.hs_time = ctl.hs_time.max(old_time);
+        }
+        let book = book_io::InheritedBook::of(old);
+        env.inherit_book(ctl, book, now);
+        ctl.hs.replay = old.ctl.hs.replay.clone();
+        let reconnect: Vec<_> = old
+            .ctl
+            .hostmap
+            .primaries()
+            .into_iter()
+            .filter_map(|id| old.ctl.hostmap.get(id))
+            .filter(|h| env.carries_over(ctl, &h.cs.peer_cert, now))
+            .map(|h| (h.vpn_addrs.clone(), old.ctl.hostmap.remote_of(h).addr()))
+            .collect();
+        ctl.reconnect = reconnect;
+        if let Some(k) = old.ctl.keys.take() {
+            ctl.keys = Some(k.handover(env, ctl));
+        }
+        self.publish();
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.ctl.retired
+    }
+}
+
+impl Env {
+    /// Whether an underlay datagram came from an address in our VPN
+    /// networks (never a peer's underlay address: dropped).
+    #[inline]
+    pub(crate) fn is_overlay_source(&self, from: SocketAddr) -> bool {
+        self.pki.state.in_vpn_networks_canonical(from.ip())
+    }
+
+    /// Per-peer relay packet rate limit ([`settings::RELAY_MAX_PPS`],
+    /// lowered in tests).
+    pub(crate) fn relay_pps(&self) -> u64 {
+        #[cfg(test)]
+        return self.tweaks.relay_pps;
+        #[cfg(not(test))]
+        settings::RELAY_MAX_PPS
+    }
+
+    pub(crate) fn vpn_networks(&self) -> &[IpNet] {
+        self.pki.state.vpn_networks()
+    }
+
+    /// Returns true if no primary tunnel received a packet at or after `t`.
+    pub(crate) fn heard_nothing_since(&self, ctl: &Control, t: Instant) -> bool {
+        ctl.hostmap
+            .primaries()
+            .into_iter()
+            .filter_map(|id| ctl.hostmap.get(id))
+            .all(|hi| hi.last_rx().is_none_or(|rx| rx < t))
+    }
+
+    fn timeout(&self, ctl: &mut Control, now: Now, out: &mut impl Transmit) {
+        let mut out: &mut dyn Transmit = out;
+        ctl.hs.by_index.expire(now.mono);
+        ctl.orphan_tails.purge(now.mono);
+
+        // The timer visits many peers: each peer's cell is released as soon
+        // as its part is done (`release`; the borrow checker sees that
+        // nothing it holds is still borrowed), so no data step on a peer
+        // waits for the whole pass.
+        for (vpn_addrs, remote) in std::mem::take(&mut ctl.reconnect) {
+            let key = self.tunnel_key(ctl, vpn_addrs[0]);
+            if let Some(r) = remote {
+                ctl.lighthouse.inherit_remote(&vpn_addrs, r);
+            }
+            self.tunnel_event(ctl, now, key, tunnel::Event::Want, &mut out);
+            ctl.hostmap.release();
+        }
+
+        let queued = std::mem::take(&mut ctl.punch_queue);
+        for (vpn, reason) in queued {
+            self.request_punch(ctl, now, vpn, reason, &mut out);
+            ctl.hostmap.release();
+        }
+
+        self.book_tick(ctl, now, &mut out);
+        ctl.hostmap.release();
+        self.sync_tick(ctl, now, &mut out);
+        ctl.hostmap.release();
+        self.run_rekey_requests(ctl, now, &mut out);
+        ctl.hostmap.release();
+        // The passes over due peers take at most `timer_left` of them; the
+        // rest wait in their wheels for the next hold (each step before is
+        // a no-op until its next deadline).
+        self.tunnels_tick(ctl, now, &mut out);
+        self.promote_tick(ctl, now, &mut out);
+        if ctl.timer_left == 0 {
+            ctl.timer_more = true;
+            return;
+        }
+        self.relay_connect_tick(ctl, now, &mut out);
+        ctl.hostmap.release();
+        self.with_lighthouse(ctl, now, &mut out, |lh, io| lh.handle_timeout(now, io));
+        ctl.hostmap.release();
+        crate::logging::flush(now.mono);
+
+        if ctl.next_fw_purge.is_none_or(|t| t <= now.mono) {
+            self.firewall.purge_expired(now.mono);
+            ctl.next_fw_purge =
+                (!ctl.hostmap.is_empty()).then(|| now.mono + Duration::from_secs(1));
+        }
+        ctl.timer_more = false;
+    }
+
+    pub(crate) fn note_now(&self, ctl: &mut Control, now: Now) {
+        ctl.last_now = Some(now.mono);
+    }
+
+    fn set_local_nets(&self, ctl: &mut Control, nets: Vec<IpNet>) {
         let vpn = self.vpn_networks();
         let mut nets: Vec<IpNet> = nets
             .into_iter()
@@ -864,186 +1429,289 @@ impl Node {
             .collect();
         nets.sort();
         nets.dedup();
-        if **self.local_nets.load() != nets {
-            self.local_nets.store(Arc::new(nets));
-        }
+        ctl.local_nets = nets;
+    }
+}
+
+/// Tests read the environment (`settings`, `tweaks`, `index_key`...)
+/// straight through the node.
+#[cfg(test)]
+impl std::ops::Deref for Node {
+    type Target = Env;
+    fn deref(&self) -> &Env {
+        &self.env
+    }
+}
+
+#[cfg(test)]
+impl std::ops::DerefMut for Node {
+    fn deref_mut(&mut self) -> &mut Env {
+        // Copy on write, and republish so the data path sees the tweak.
+        Arc::make_mut(&mut self.env)
+    }
+}
+
+#[cfg(test)]
+impl Node {
+    /// The primary session of `vpn`, mutably.
+    pub(crate) fn session_mut(&mut self, vpn: IpAddr) -> Option<&mut session::Session> {
+        let id = self.ctl.hostmap.by_vpn_addr(vpn)?;
+        self.ctl.hostmap.get_mut(id)
     }
 
-    /// Reports the actual bound UDP port; call before the first [`Node::handle_timeout`].
-    pub fn set_listen_port(&self, port: u16) {
-        self.control.lock().lighthouse.set_listen_port(port);
+    /// The data-path snapshot of `vpn`'s peer.
+    pub(crate) fn snap(&self, vpn: IpAddr) -> Option<path::Snapshot> {
+        self.ctl.snap_of(self.ctl.hostmap.by_vpn_addr(vpn)?)
     }
 
-    /// Hostnames the driver must resolve along with their refresh intervals.
-    pub fn hostnames_to_resolve(&self) -> Vec<(String, Duration)> {
-        self.control.lock().lighthouse.hostnames_to_resolve()
+    /// The data-path snapshot of session `id`'s peer.
+    pub(crate) fn snap_of(&self, id: u32) -> Option<path::Snapshot> {
+        self.ctl.snap_of(id)
     }
 
-    pub fn static_map_lookup_timeout(&self) -> Duration {
-        self.control.lock().lighthouse.static_map_lookup_timeout()
+    /// The current remote of session `id`'s peer.
+    pub(crate) fn remote_of(&self, id: u32) -> path::Remote {
+        self.ctl
+            .hostmap
+            .get(id)
+            .map_or(path::Remote::None, |h| self.ctl.hostmap.remote_of(h))
     }
 
-    pub fn static_map_network(&self) -> ResolveNetwork {
-        self.control.lock().lighthouse.static_map_network()
+    /// The timers of `vpn`'s peer.
+    pub(crate) fn timers(&self, vpn: IpAddr) -> Option<&session::PeerTimers> {
+        let id = self.ctl.hostmap.by_vpn_addr(vpn)?;
+        Some(&self.ctl.shared_of(id)?.timers)
     }
 
-    /// Reports resolved addresses for a hostname from [`Node::hostnames_to_resolve`].
-    pub fn set_resolved(&self, name: &str, addrs: Vec<IpAddr>) {
-        if self.is_retired() {
+    /// The timers of `vpn`'s peer, mutably.
+    pub(crate) fn timers_mut(&mut self, vpn: IpAddr) -> Option<&mut session::PeerTimers> {
+        let id = self.ctl.hostmap.by_vpn_addr(vpn)?;
+        Some(&mut self.ctl.shared_of_mut(id)?.timers)
+    }
+
+    /// The path machine of session `id`'s peer.
+    pub(crate) fn path_of<R>(&self, id: u32, f: impl FnOnce(&path::PeerPath) -> R) -> Option<R> {
+        self.env.with_path(&self.ctl, id, f)
+    }
+
+    /// Tails held in case their head comes next.
+    pub(crate) fn orphan_tails(&self) -> &halves::OrphanTails {
+        &self.ctl.orphan_tails
+    }
+
+    pub(crate) fn on_book_block(
+        &mut self,
+        now: Now,
+        hid: u32,
+        block: &[(crate::book::CaId, crate::codec::book::Digest)],
+        out: &mut dyn Transmit,
+    ) {
+        self.env.on_book_block(&mut self.ctl, now, hid, block, out)
+    }
+
+    pub(crate) fn on_book_summary(
+        &mut self,
+        now: Now,
+        hid: u32,
+        body: &[u8],
+        out: &mut dyn Transmit,
+    ) {
+        self.env.on_book_summary(&mut self.ctl, now, hid, body, out)
+    }
+
+    pub(crate) fn on_book_certs(
+        &mut self,
+        now: Now,
+        hid: u32,
+        body: &[u8],
+        out: &mut dyn Transmit,
+    ) {
+        self.env.on_book_certs(&mut self.ctl, now, hid, body, out)
+    }
+
+    pub(crate) fn answer_book_list(
+        &mut self,
+        now: Now,
+        hid: u32,
+        body: &[u8],
+        buf: &mut Vec<u8>,
+        out: &mut dyn Transmit,
+    ) {
+        self.env.answer_book(
+            &mut self.ctl,
+            now,
+            hid,
+            crate::wire::Inner::BookList,
+            body,
+            buf,
+            out,
+        )
+    }
+
+    pub(crate) fn send_test_request(
+        &mut self,
+        now: Now,
+        hid: u32,
+        buf: &mut Vec<u8>,
+        out: &mut dyn Transmit,
+    ) {
+        let snap = self.ctl.snap_of(hid).expect("a snapshot");
+        self.env
+            .send_test_request(&mut self.ctl, now, hid, &snap, buf, out)
+    }
+
+    pub(crate) fn send_keepalive(
+        &mut self,
+        now: Now,
+        hid: u32,
+        buf: &mut Vec<u8>,
+        out: &mut dyn Transmit,
+    ) {
+        let snap = self.ctl.snap_of(hid).expect("a snapshot");
+        self.env
+            .send_keepalive(&mut self.ctl, now, hid, &snap, buf, out)
+    }
+
+    /// The node's environment and state, borrowed disjointly.
+    pub(crate) fn parts(&mut self) -> (&Env, &mut Control) {
+        (&self.env, &mut self.ctl)
+    }
+
+    /// Runs `f` on the node's state as an entry point would, republishing
+    /// the key table afterwards.
+    /// How the published key table differs from one built whole now.
+    #[cfg(test)]
+    pub(crate) fn table_differs(&self) -> Option<String> {
+        let table = self.ctl.keys.as_ref()?.table().load_full();
+        keys::differs_from_full(&self.env, &self.ctl, &table)
+    }
+
+    pub(crate) fn with_control<R>(&mut self, f: impl FnOnce(&Env, &mut Control) -> R) -> R {
+        let r = f(&self.env, &mut self.ctl);
+        self.publish();
+        r
+    }
+
+    /// Reads the node's state.
+    pub(crate) fn read<R>(&self, f: impl FnOnce(&Control) -> R) -> R {
+        f(&self.ctl)
+    }
+
+    pub(crate) fn hostmap(&self) -> &HostMap {
+        &self.ctl.hostmap
+    }
+
+    pub(crate) fn hostmap_mut(&mut self) -> &mut HostMap {
+        &mut self.ctl.hostmap
+    }
+
+    pub fn query_lighthouse(&self, vpn: IpAddr) -> Option<Vec<SocketAddr>> {
+        self.ctl.lighthouse.query(vpn)
+    }
+
+    pub fn create_tunnel(&mut self, now: Now, vpn: IpAddr, out: &mut impl Transmit) {
+        if self.ctl.retired {
             return;
         }
-        self.control.lock().lighthouse.set_resolved(name, addrs);
+        let Node { env, ctl, .. } = self;
+        env.note_now(ctl, now);
+        env.start_handshake(ctl, now, vpn, out, |_, _| {});
+        self.publish();
     }
 
-    #[cfg(test)]
-    pub fn query_lighthouse(&self, vpn: IpAddr) -> Option<Arc<RemoteList>> {
-        self.control.lock().lighthouse.query(vpn)
-    }
-
-    #[cfg(test)]
-    pub fn create_tunnel(&self, now: Now, vpn: IpAddr, out: &mut impl Transmit) {
-        if self.is_retired() {
-            return;
-        }
-        self.note_now(now);
-        let mut ctl = self.control.lock();
-        self.start_handshake(&mut ctl, now, vpn, out, |_| {});
-    }
-
-    #[cfg(test)]
     pub fn tunnels(&self) -> Vec<HostSummary> {
-        self.hostmap
+        self.ctl
+            .hostmap
             .primaries()
-            .iter()
+            .into_iter()
             .map(|h| self.summary(h))
             .collect()
     }
 
-    #[cfg(test)]
     pub(crate) fn unmask_index(&self, pkt: &mut [u8]) -> u32 {
         assert!(
-            crate::wire::mask_index(&self.index_key, pkt),
+            crate::wire::mask_index(&self.env.index_key, pkt),
             "a masked index"
         );
         crate::wire::index(pkt).expect("an index")
     }
 
-    #[cfg(test)]
     pub fn tunnels_by_index(&self) -> Vec<HostSummary> {
-        self.hostmap.all().iter().map(|h| self.summary(h)).collect()
+        self.ctl
+            .hostmap
+            .all()
+            .into_iter()
+            .map(|h| self.summary(h))
+            .collect()
     }
 
-    #[cfg(test)]
     pub fn pending_handshakes(&self) -> Vec<HostSummary> {
-        let ctl = self.control.lock();
-        self.pending_summaries(&ctl, None)
+        self.env.pending_summaries(&self.ctl, None)
     }
 
-    #[cfg(test)]
     pub fn tunnel(&self, vpn: IpAddr) -> Option<HostSummary> {
-        self.hostmap.by_vpn_addr(vpn).map(|h| self.summary(&h))
+        self.ctl.hostmap.by_vpn_addr(vpn).map(|h| self.summary(h))
     }
 
-    #[cfg(test)]
     pub fn pending_handshake(&self, vpn: IpAddr) -> Option<HostSummary> {
-        let ctl = self.control.lock();
-        self.pending_summaries(&ctl, Some(vpn)).pop()
+        self.env.pending_summaries(&self.ctl, Some(vpn)).pop()
     }
 
-    #[cfg(test)]
     pub fn cert_by_vpn_addr(&self, vpn: IpAddr) -> Option<Arc<Certificate>> {
-        let pki = &self.pki;
+        let pki = &self.env.pki;
         if pki.state.is_vpn_addr(vpn) {
             return Some(pki.cert.clone());
         }
-        self.hostmap
-            .by_vpn_addr(vpn)
+        self.ctl
+            .hostmap
+            .session_by_vpn(vpn)
             .map(|h| h.cs.peer_cert.certificate.clone())
     }
 
-    #[cfg(test)]
-    pub fn close_tunnel(&self, now: Now, vpn: IpAddr, out: &mut impl Transmit) -> bool {
-        self.note_now(now);
-        let Some(h) = self.hostmap.by_vpn_addr(vpn) else {
+    pub fn close_tunnel(&mut self, now: Now, vpn: IpAddr, out: &mut impl Transmit) -> bool {
+        let Node { env, ctl, .. } = self;
+        env.note_now(ctl, now);
+        let Some(h) = ctl.hostmap.session_by_vpn(vpn) else {
             return false;
         };
-        let mut ctl = self.control.lock();
-        self.tunnel_event(
-            &mut ctl,
+        let key = h.vpn_addrs[0];
+        let mut out: &mut dyn Transmit = out;
+        env.tunnel_event(
+            ctl,
             now,
-            h.vpn_addrs[0],
+            key,
             tunnel::Event::Close {
                 why: tunnel::Why::Closed,
             },
-            out,
+            &mut out,
         );
+        self.publish();
         true
     }
 
-    /// Retires this node so it drops all subsequent packets and schedules no timers.
-    /// Returns the number of active tunnels.
-    pub fn shutdown(&self) -> usize {
-        self.retired.store(true, Ordering::Release);
-        self.hostmap.primaries().len()
-    }
-
-    /// Takes over from `old` prior to a reload swap: its address book
-    /// (reconciled with our CA pool, see [`Node::inherit_book`]) and book
-    /// file, the replay table, the monotonic handshake timestamp, and its
-    /// active peers whose certificates still stand under our CA pool,
-    /// blocklist and book. Inherited peers are re-handshaked on the first
-    /// timeout so tunnels migrate immediately; the rest are dropped with the
-    /// old node (and its connection tracking).
-    pub fn inherit(&self, old: &Node, now: Now) {
-        let old_time = old.hs_time.load(Ordering::Relaxed);
-        if old_time.saturating_sub(now.unix_nanos) <= MAX_CLOCK_SKEW.as_nanos() as u64 {
-            self.hs_time.fetch_max(old_time, Ordering::Relaxed);
-        }
-        let replay = old.control.lock().hs.replay.clone();
-        let book = book_io::InheritedBook::of(old);
-        let mut c = self.control.lock();
-        self.inherit_book(&mut c, book, now);
-        c.hs.replay = replay;
-        c.reconnect = old
-            .hostmap
-            .primaries()
-            .iter()
-            .filter(|h| self.carries_over(&c, &h.cs.peer_cert, now))
-            .map(|h| (h.vpn_addrs.clone(), h.remote().addr()))
-            .collect();
-    }
-
-    pub fn is_retired(&self) -> bool {
-        self.retired.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    fn summary(&self, h: &Session) -> HostSummary {
+    fn summary(&self, id: u32) -> HostSummary {
+        let h = self.ctl.hostmap.get(id).expect("a live session");
+        let remote = self.ctl.hostmap.remote_of(h);
         HostSummary {
             vpn_addrs: h.vpn_addrs.clone(),
             local_index: h.local_index,
             remote_index: h.remote_index,
-            remote_addrs: h.remotes.copy_addrs(),
+            remote_addrs: self.ctl.lighthouse.remote_addrs(&h.vpn_addrs),
             cert: Some(h.cs.peer_cert.certificate.clone()),
             message_counter: h.cs.message_counter(),
-            current_remote: h.remote().addr(),
-            current_relay: h.remote().relay(),
+            current_remote: remote.addr(),
+            current_relay: remote.relay(),
             current_relays_through_me: h.relay.seen(crate::time::Instant::now()),
             psk_id: h.cs.psk_id,
         }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_control<R>(&self, f: impl FnOnce(&mut Control) -> R) -> R {
-        f(&mut self.control.lock())
     }
 }
 
 impl std::fmt::Debug for Node {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Node")
-            .field("vpn_addrs", &self.pki.state.vpn_addrs())
-            .field("tunnels", &self.hostmap.len())
+            .field("vpn_addrs", &self.env.pki.state.vpn_addrs())
+            .field("tunnels", &self.ctl.hostmap.len())
             .finish_non_exhaustive()
     }
 }
